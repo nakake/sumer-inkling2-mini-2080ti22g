@@ -4,6 +4,7 @@
 #include "inkling/json.hpp"
 #include "inkling/logprobs.hpp"
 #include "inkling/openai_api.hpp"
+#include "inkling/prefix_plan.hpp"
 #include "inkling/server_auth.hpp"
 #include "inkling/server_metrics.hpp"
 
@@ -347,7 +348,7 @@ public:
 
     // Caller must hold mutex(). The engine is reset before and after so no KV/conv state leaks
     // between requests even when generation throws or the client disconnects; prompt prefixes are reused only
-    // through host checkpoints, which hold the exact state of a prefill at a chunk boundary.
+    // through host checkpoints, which hold the exact state of a prefill at some prompt position.
     GenResult run(const PromptInput& pi, const GenParams& gp,
                   const std::function<EmitAction(int32_t, const TokenLogprob*)>& emit) {
         struct BusyGuard {
@@ -390,14 +391,26 @@ public:
             return res;
         }
 
-        // Checkpoints sit on prefill chunk boundaries: a cold prefill of any prompt runs the same chunks up to
-        // there, and the prefill after a restore continues on the same boundaries, so a cached request computes
-        // bit for bit what the cold one does (a mid-chunk checkpoint would change the suffix's batch shapes).
+        // Checkpoints sit at any prompt position (prefix_plan.hpp). A restore or a split moves the following
+        // chunk boundaries off the cold prefill's, which changes the prefill batch shapes: a cached request
+        // computes bit for bit what a prefill split at the same position does, and the cold prefill only to
+        // rounding (no closer than two chunk sizes agree with each other; see test_kernels (p2)).
         const int L = static_cast<int>(prompt.size());
-        const int Lc = L / engine_.prefill_chunk() * engine_.prefill_chunk();
-        const bool keep_prompt = prefix_slots_ > 0 && Lc >= kMinCheckpointTokens && !has_checkpoint(pi, Lc);
+        const PrefixCheckpoint* cp = prefix_slots_ > 0 ? find_prefix(pi) : nullptr;
+        if (prefix_slots_ > 0 && metrics_) metrics_->record_prefix_cache(cp != nullptr);
+        const int restored = cp ? static_cast<int>(cp->tokens.size()) : 0;
+        std::vector<int> targets;
+        if (prefix_slots_ > 0) {
+            targets = plan_prefix_checkpoints(L, restored, recent_prompts_.longest_match(pi.tokens, pi.image_tags),
+                                              kMinCheckpointTokens, pi.image_tags,
+                                              [&](int n) { return has_checkpoint(pi, n); });
+            limit_checkpoints_to_slots(targets, prefix_slots_);
+            recent_prompts_.record(pi.tokens, pi.image_tags);
+        }
+        const int split_k = !targets.empty() && targets.front() < L ? targets.front() : 0;
+        const bool keep_full = !targets.empty() && targets.back() == L;
         std::vector<float> draft_extra;
-        BusyGuard guard(*this, keep_prompt ? Lc : -1, &draft_extra);
+        BusyGuard guard(*this, keep_full ? L : -1, &draft_extra);
         SamplerParams sp;
         sp.temperature = gp.temperature;
         sp.top_k = gp.top_k;
@@ -409,18 +422,13 @@ public:
         sp.frequency_penalty = has_gpu_pen ? gp.frequency_penalty : 0.0f;
 
         auto t0 = std::chrono::steady_clock::now();
-        if (prefix_slots_ > 0) {
-            const PrefixCheckpoint* cp = find_prefix(pi);
-            if (metrics_) metrics_->record_prefix_cache(cp != nullptr);
-            if (cp) {
-                engine_.restore_checkpoint(*cp);
-                if (draft_) draft_->restore_context(static_cast<int>(cp->tokens.size()), cp->draft);
-                res.cached_tokens = static_cast<int>(cp->tokens.size());
-                res.restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            }
+        if (cp) {
+            engine_.restore_checkpoint(*cp);
+            if (draft_) draft_->restore_context(restored, cp->draft);
+            res.cached_tokens = restored;
+            res.restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
         std::vector<EncodedImage> encs(pi.images.size());
-        std::vector<EmbedOverride> ovs;
         if (!pi.images.empty()) {
             if (!vision_) throw RequestError(400, "vision encoder is not loaded");
             for (size_t i = 0; i < pi.images.size(); ++i) {
@@ -428,14 +436,27 @@ public:
                     encs[i] = vcache_ ? vcache_->get_or_encode(*vision_, pi.images[i]) : vision_->encode(pi.images[i]);
                 }
             }
-            ovs = build_range_overrides(res.cached_tokens, L, pi.image_tags, encs);
         }
+        const auto prefill_range = [&](int a, int b, std::vector<float>* last_logits) {
+            const std::vector<int32_t> part(prompt.begin() + a, prompt.begin() + b);
+            const auto ovs = pi.images.empty() ? std::vector<EmbedOverride>{}
+                                               : build_range_overrides(a, b, pi.image_tags, encs);
+            if (ovs.empty()) {
+                engine_.prefill(part, last_logits);
+            } else {
+                engine_.prefill_multimodal(part, ovs, last_logits);
+            }
+        };
         std::vector<float> logits;
-        const std::vector<int32_t> suffix(prompt.begin() + res.cached_tokens, prompt.end());
-        if (ovs.empty()) {
-            engine_.prefill(suffix, &logits);
+        if (split_k > 0) {
+            // The shared prefix is checkpointed on the way (engine and draft both sit exactly at split_k), at the
+            // cost of one extra prefill forward on this request's time to first token.
+            prefill_range(res.cached_tokens, split_k, nullptr);
+            try_store_checkpoint(std::vector<int32_t>(prompt.begin(), prompt.begin() + split_k),
+                                 tags_before(pi.image_tags, split_k), nullptr, false);
+            prefill_range(split_k, L, &logits);
         } else {
-            engine_.prefill_multimodal(suffix, ovs, &logits);
+            prefill_range(res.cached_tokens, L, &logits);
         }
         int32_t tok = gp.policy ? gp.policy->sample(logits, gp, gp.seed) : sample_host(logits, gp, gp.seed);
         std::optional<TokenLogprob> cur_lp;
@@ -443,15 +464,12 @@ public:
         auto t1 = std::chrono::steady_clock::now();
         res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        // Store the prompt checkpoint at the end of the request (off the time-to-first-token path) unless decoding
-        // could overwrite the kept SWA K/V by then.
-        const std::vector<int32_t> cp_tokens(prompt.begin(), prompt.begin() + Lc);
-        std::vector<ImageSpanTag> cp_tags;
-        for (const auto& t : pi.image_tags) {
-            if (t.offset < Lc) cp_tags.push_back(t);
-        }
-        const bool defer = keep_prompt && engine_.kept_kv_intact(Lc, L + max_new + InklingEngine::kMaxVerify);
-        if (keep_prompt && !defer) try_store_checkpoint(cp_tokens, cp_tags, draft_extra);
+        // Store the full-prompt checkpoint at the end of the request (off the time-to-first-token path) unless
+        // decoding could overwrite the kept SWA K/V by then. Either way the conv state is BusyGuard's snapshot at L.
+        const std::vector<int32_t>& cp_tokens = prompt;
+        const std::vector<ImageSpanTag>& cp_tags = pi.image_tags;
+        const bool defer = keep_full && engine_.kept_kv_intact(L, L + max_new + InklingEngine::kMaxVerify);
+        if (keep_full && !defer) try_store_checkpoint(cp_tokens, cp_tags, &draft_extra, true);
         struct DeferredCapture {
             Generator& g;
             const std::vector<int32_t>& tokens;
@@ -461,7 +479,7 @@ public:
             // Unwinding (a failed decode step) leaves the engine state suspect: never checkpoint it then.
             int uncaught;
             ~DeferredCapture() {
-                if (armed && std::uncaught_exceptions() <= uncaught) g.try_store_checkpoint(tokens, tags, extra);
+                if (armed && std::uncaught_exceptions() <= uncaught) g.try_store_checkpoint(tokens, tags, &extra, true);
             }
         } deferred{*this, cp_tokens, cp_tags, draft_extra, defer, std::uncaught_exceptions()};
 
@@ -573,26 +591,35 @@ private:
         return false;
     }
 
+    static std::vector<ImageSpanTag> tags_before(const std::vector<ImageSpanTag>& tags, int n) {
+        std::vector<ImageSpanTag> out;
+        for (const auto& t : tags) {
+            if (t.offset < n) out.push_back(t);
+        }
+        return out;
+    }
+
     // A failed checkpoint (e.g. no pinned host memory left) only costs the reuse, never the request.
     void try_store_checkpoint(const std::vector<int32_t>& tokens,
                               const std::vector<ImageSpanTag>& tags,
-                              const std::vector<float>& draft_extra) noexcept {
+                              const std::vector<float>* draft_extra, bool from_snapshot) noexcept {
         try {
-            store_checkpoint(tokens, tags, draft_ ? &draft_extra : nullptr);
+            store_checkpoint(tokens, tags, draft_extra, from_snapshot);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[server] prefix checkpoint failed: %s\n", e.what());
         }
     }
 
-    // tokens: a chunk-aligned prompt prefix whose conv state was snapshotted during this request's prefill
+    // tokens: a prompt prefix. from_snapshot: the engine has moved past it and the conv state (and draft_extra)
+    // were snapshotted when this request's prefill reached it; otherwise the engine and draft sit exactly there.
     void store_checkpoint(const std::vector<int32_t>& tokens,
                           const std::vector<ImageSpanTag>& tags,
-                          const std::vector<float>* draft_extra) {
+                          const std::vector<float>* draft_extra, bool from_snapshot) {
         const auto t0 = std::chrono::steady_clock::now();
         PrefixCheckpoint cp;
-        engine_.capture_checkpoint(tokens, cp, true);
-        cp.image_tags = tags;
-        if (draft_) draft_->capture_context(static_cast<int>(tokens.size()), cp.draft, draft_extra);
+        engine_.capture_checkpoint(tokens, cp, from_snapshot);
+        cp.image_tags = tags_before(tags, static_cast<int>(tokens.size()));
+        if (draft_) draft_->capture_context(static_cast<int>(tokens.size()), cp.draft, from_snapshot ? draft_extra : nullptr);
         std::fprintf(stderr, "[server] prefix checkpoint: %zu tokens, %.1f MB in %.1f ms\n", tokens.size(),
                      static_cast<double>(cp.bytes()) / (1 << 20),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -615,6 +642,7 @@ private:
     VisionEmbedCache* vcache_ = nullptr;
     ServerMetrics* metrics_ = nullptr;
     std::list<PrefixCheckpoint> prefix_cache_;  // most recently used first
+    RecentPrompts recent_prompts_;              // shared-prefix detection for checkpoint placement
     std::vector<float> step_logits_;           // host logits row of TokenPolicy requests
     std::mutex mu_;
     std::atomic<bool> busy_{false};
@@ -624,8 +652,9 @@ private:
 // Continuous batching (engine.max_batch() > 1)
 // ---------------------------------------------------------------------------------------------
 
-// Host checkpoints of chunk-aligned prompt prefixes for the batch scheduler (same policy as Generator's cache:
-// longest strict prefix wins, LRU order, slot count and byte bound). Only the GPU worker thread touches it.
+// Host checkpoints of prompt prefixes for the batch scheduler (same policy as Generator's cache: longest strict
+// prefix wins, LRU order, slot count and byte bound), plus the recent prompts that place them. Only the GPU worker
+// thread touches it.
 class SlotPrefixCache {
 public:
     explicit SlotPrefixCache(int slots, ServerMetrics* metrics = nullptr)
@@ -674,19 +703,24 @@ public:
         if (metrics_) metrics_->set_prefix_cache_usage(entries_.size(), total);
     }
 
+    int longest_recent_match(const PromptInput& pi) const { return recent_.longest_match(pi.tokens, pi.image_tags); }
+    void record_recent(const PromptInput& pi) { recent_.record(pi.tokens, pi.image_tags); }
+
 private:
     static constexpr size_t kMaxBytes = size_t(3) << 30;
     int slots_;
     ServerMetrics* metrics_ = nullptr;
     std::list<PrefixCheckpoint> entries_;
+    RecentPrompts recent_;
 };
 
 // One GPU worker thread owns the engine. Each step it admits queued requests into free slots (restoring a prefix
 // checkpoint when one matches), prefills one chunk of one admitted request, then decodes every decoding slot in a
 // single decode_batch. Tokens travel to the request's connection thread through a per-request queue, so socket
 // writes never block the GPU loop; a client that stops reading or disconnects cancels its request, and the slot
-// is released on the next step. Prefill chunks keep the boundaries of a cold single-sequence prefill and every
-// decode row computes exactly what decode_step would, so a request's tokens do not depend on its neighbours.
+// is released on the next step. Prefill chunks are those of a single-sequence prefill of the same request (ending
+// at each checkpoint it takes) and every decode row computes exactly what decode_step would, so a request's tokens
+// do not depend on its neighbours.
 class BatchScheduler {
 public:
     BatchScheduler(InklingEngine& engine, const InklingTokenizer& tok, int prefix_slots,
@@ -791,7 +825,7 @@ private:
         int emitted = 0;
         int32_t next = 0;
         bool decoding = false;
-        int keep_len = 0; // chunk-aligned prefix to checkpoint once prefilled (0: none)
+        std::vector<int> keep_lens; // prompt prefixes to checkpoint once prefilled, increasing
         std::chrono::steady_clock::time_point t_submit, t_admit, t_first;
         // shared with the connection thread (mu)
         std::mutex mu;
@@ -858,10 +892,6 @@ private:
     void admit(const JobPtr& j) {
         j->t_admit = std::chrono::steady_clock::now();
         engine_.reset_slot(j->slot);
-        const int L = static_cast<int>(j->pi.tokens.size());
-        const int chunk = engine_.prefill_chunk();
-        const int Lc = L / chunk * chunk;
-        if (cache_.slots() > 0 && Lc >= kMinCheckpointTokens && !cache_.has(j->pi, Lc)) j->keep_len = Lc;
         if (const PrefixCheckpoint* cp = cache_.find(j->pi)) {
             const auto t0 = std::chrono::steady_clock::now();
             engine_.restore_checkpoint_slot(j->slot, *cp);
@@ -870,6 +900,13 @@ private:
             j->restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
         j->prefilled = j->cached;
+        if (cache_.slots() > 0) {
+            j->keep_lens = plan_prefix_checkpoints(static_cast<int>(j->pi.tokens.size()), j->cached,
+                                                   cache_.longest_recent_match(j->pi), kMinCheckpointTokens,
+                                                   j->pi.image_tags, [&](int n) { return cache_.has(j->pi, n); });
+            limit_checkpoints_to_slots(j->keep_lens, cache_.slots());
+            cache_.record_recent(j->pi);
+        }
         if (!j->pi.images.empty()) {
             if (!vision_) throw std::runtime_error("vision encoder is not loaded");
             j->encoded_images.resize(j->pi.images.size());
@@ -888,34 +925,23 @@ private:
             if (j->decoding || j->slot < 0) continue;
             const auto& prompt = j->pi.tokens;
             const int L = static_cast<int>(prompt.size());
-            const int n = std::min(engine_.prefill_chunk(), L - j->prefilled);
+            // chunks end at every planned checkpoint, where the slot then holds exactly that prefix's state
+            const int next_cap = j->keep_lens.empty() ? L : j->keep_lens.front();
+            const int n = std::min(engine_.prefill_chunk(), next_cap - j->prefilled);
+            const bool is_end = j->prefilled + n == L;
+            // on_token may finish the job (EOS, max_new == 1) and clear j->slot; the slot is not reused before the
+            // next loop() iteration admits, so the checkpoint below can still read it
+            const int slot = j->slot;
             std::vector<EmbedOverride> ovs;
             if (!j->pi.image_tags.empty()) {
                 ovs = build_range_overrides(j->prefilled, j->prefilled + n, j->pi.image_tags, j->encoded_images);
             }
             std::vector<float> logits;
-            engine_.prefill_slot_chunk(j->slot, prompt.data() + j->prefilled, n,
-                                       j->prefilled + n == L ? &logits : nullptr,
+            engine_.prefill_slot_chunk(slot, prompt.data() + j->prefilled, n, is_end ? &logits : nullptr,
                                        ovs.empty() ? nullptr : &ovs);
             j->prefilled += n;
-            if (j->keep_len > 0 && j->prefilled == j->keep_len && !cache_.has(j->pi, j->keep_len)) {
-                // the slot is exactly at the chunk boundary now: K/V and conv state are those of the prefix
-                try {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    PrefixCheckpoint cp;
-                    engine_.capture_checkpoint_slot(j->slot, std::vector<int32_t>(prompt.begin(), prompt.begin() + j->keep_len), cp);
-                    for (const auto& tag : j->pi.image_tags) {
-                        if (tag.offset < j->keep_len) cp.image_tags.push_back(tag);
-                    }
-                    std::fprintf(stderr, "[server] prefix checkpoint: %d tokens, %.1f MB in %.1f ms (slot %d)\n", j->keep_len,
-                                 static_cast<double>(cp.bytes()) / (1 << 20),
-                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), j->slot);
-                    cache_.store(std::move(cp));
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[server] prefix checkpoint failed: %s\n", e.what());
-                }
-            }
-            if (j->prefilled == L) {
+            if (is_end) {
+                // the first token goes out before the checkpoint's device-to-host copy
                 const int32_t t = j->gp.policy ? j->gp.policy->sample(logits, j->gp, j->gp.seed) : sample_host(logits, j->gp, j->gp.seed);
                 record_gpu_penalty(j, t);
                 std::optional<TokenLogprob> lp;
@@ -927,9 +953,32 @@ private:
                 }
                 on_token(j, t, std::move(lp));
             }
+            if (!j->keep_lens.empty() && j->prefilled == j->keep_lens.front()) {
+                const int target = j->keep_lens.front();
+                j->keep_lens.erase(j->keep_lens.begin());
+                if (!cache_.has(j->pi, target)) capture_prefix(*j, slot, target);
+            }
             return n;
         }
         return 0;
+    }
+
+    // The slot sits exactly at position target (no decode step has run on it yet).
+    void capture_prefix(const Job& j, int slot, int target) {
+        try {
+            const auto t0 = std::chrono::steady_clock::now();
+            PrefixCheckpoint cp;
+            engine_.capture_checkpoint_slot(slot, std::vector<int32_t>(j.pi.tokens.begin(), j.pi.tokens.begin() + target), cp);
+            for (const auto& tag : j.pi.image_tags) {
+                if (tag.offset < target) cp.image_tags.push_back(tag);
+            }
+            std::fprintf(stderr, "[server] prefix checkpoint: %d tokens, %.1f MB in %.1f ms (slot %d)\n", target,
+                         static_cast<double>(cp.bytes()) / (1 << 20),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), slot);
+            cache_.store(std::move(cp));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[server] prefix checkpoint failed: %s\n", e.what());
+        }
     }
 
     bool decode_step() {

@@ -2690,6 +2690,57 @@ int main() {
                        pass_fail(intact && e == 0.0f && cp.kv_type == eng.kv_type()));
                 eng.reset();
             };
+            // (p2) prefix checkpoint at an arbitrary position (700 of 850, not a chunk multiple), captured both live
+            //      and from a conv snapshot after decoding on: restore + suffix prefill is bit for bit the
+            //      uninterrupted prefill split at 700. Against the cold prefill only chunk shapes differ, and this
+            //      repetitive prompt is that sensitive to them: the cold 512-token chunking itself is at cos ~0.976
+            //      from token-by-token decode, and splits at 256..849 land at cos 0.96..0.996 from it (0.996+ on
+            //      natural text) for every KV format, with or without --prefill-fp32-accum; argmax always agrees.
+            auto cosine = [](const std::vector<float>& x, const std::vector<float>& y) {
+                double dot = 0, na = 0, nb = 0;
+                for (size_t i = 0; i < x.size(); ++i) {
+                    dot += double(x[i]) * y[i]; na += double(x[i]) * x[i]; nb += double(y[i]) * y[i];
+                }
+                return dot / std::sqrt(na * nb);
+            };
+            auto argmax = [](const std::vector<float>& v) { return std::max_element(v.begin(), v.end()) - v.begin(); };
+            auto arbitrary_checkpoint_test = [&](InklingEngine& eng) {
+                std::vector<int32_t> lt;
+                while (lt.size() < 850) lt.insert(lt.end(), toks.begin(), toks.end());
+                lt.resize(850);
+                const int K = 700;
+                const std::vector<int32_t> head(lt.begin(), lt.begin() + K), tail(lt.begin() + K, lt.end());
+                std::vector<float> cold, split, warm_live, warm_snap;
+                eng.reset();
+                eng.prefill(lt, &cold);
+                eng.reset();
+                eng.prefill(head);
+                PrefixCheckpoint live, snap;
+                eng.capture_checkpoint(head, live);
+                eng.snapshot_conv();
+                eng.prefill(tail, &split);
+                for (int i = 0; i < 20; ++i) eng.decode_step(1000 + i);
+                const bool intact = eng.kept_kv_intact(K, eng.current_pos());
+                eng.capture_checkpoint(head, snap, true);
+                const bool same_bytes = live.kv.size() == snap.kv.size() &&
+                                        std::memcmp(live.kv.data(), snap.kv.data(), live.kv.size()) == 0 &&
+                                        live.conv.size() == snap.conv.size() &&
+                                        std::memcmp(live.conv.data(), snap.conv.data(), live.conv.size()) == 0;
+                for (int v = 0; v < 2; ++v) {
+                    eng.reset();
+                    eng.prefill(std::vector<int32_t>(lt.rbegin(), lt.rend()));  // overwrite every cache row in use
+                    eng.restore_checkpoint(v == 0 ? live : snap);
+                    eng.prefill(tail, v == 0 ? &warm_live : &warm_snap);
+                }
+                const float e_split = std::max(max_abs_diff(split, warm_live), max_abs_diff(split, warm_snap));
+                const double c = cosine(cold, warm_live);
+                const bool ok = intact && same_bytes && e_split == 0.0f && c > 0.95 && argmax(cold) == argmax(warm_live);
+                printf("[Test prefix checkpoint restore kv=%s at arbitrary L=%d of %zu (%.1f MB)] live==snapshot=%d "
+                       "vs split prefill max_abs=%.3e, vs cold cos=%.7f argmax %ld/%ld %s\n",
+                       kv_cache_type_name(eng.kv_type()), K, lt.size(), live.bytes() / 1048576.0, (int)same_bytes, e_split, c,
+                       (long)argmax(warm_live), (long)argmax(cold), pass_fail(ok));
+                eng.reset();
+            };
             // (q) quantized caches on the real model: checkpoints, and the prefill logits vs the F16 cache
             {
                 std::vector<float> lg[3];
@@ -2698,7 +2749,10 @@ int main() {
                     eq.max_context = 4096;
                     eq.kv_type = kAllKV[ti];
                     InklingEngine e(mw, eq);
-                    if (ti > 0) checkpoint_test(e);
+                    if (ti > 0) {
+                        checkpoint_test(e);
+                        arbitrary_checkpoint_test(e);
+                    }
                     e.reset();
                     e.prefill(toks, &lg[ti]);
                 }
@@ -2720,6 +2774,54 @@ int main() {
             eo.max_context = 4096;
             InklingEngine eng(mw, eo);
             checkpoint_test(eng);
+            arbitrary_checkpoint_test(eng);
+            // (p3) DSpark context checkpoint at an arbitrary position: draft K/V + extra feature captured live at 700
+            //      (as the server's shared-prefix split does), restored after clobbering both models
+            if (std::ifstream(draft_path).good()) {
+                std::vector<int32_t> lt;
+                while (lt.size() < 850) lt.insert(lt.end(), toks.begin(), toks.end());
+                lt.resize(850);
+                const int K = 700;
+                const std::vector<int32_t> head(lt.begin(), lt.begin() + K), tail(lt.begin() + K, lt.end());
+                DSparkOptions o;
+                o.max_draft = 3;
+                DSparkDraft dsp(draft_path, eng, o);
+                eng.set_chunk_callback([&](int pos0, int n) { dsp.inject(pos0, 0, n); });
+                auto draft_after = [&](const std::vector<float>& lg) {
+                    const int32_t a = static_cast<int32_t>(argmax(lg));
+                    return dsp.draft_block(a, eng.current_pos()).tokens;
+                };
+                std::vector<float> lg_cold, lg_split, lg_warm;
+                eng.reset();
+                eng.prefill(lt, &lg_cold);
+                const auto d_cold = draft_after(lg_cold);
+                eng.reset();
+                eng.prefill(head);
+                PrefixCheckpoint cp;
+                eng.capture_checkpoint(head, cp);
+                dsp.capture_context(K, cp.draft, nullptr);
+                eng.prefill(tail, &lg_split);
+                const auto d_split = draft_after(lg_split);
+                const auto extra_split = dsp.extra_feature();
+                eng.reset();
+                eng.prefill(std::vector<int32_t>(lt.rbegin(), lt.rend()));  // clobbers the draft context too
+                eng.restore_checkpoint(cp);
+                dsp.restore_context(K, cp.draft);
+                eng.prefill(tail, &lg_warm);
+                const auto d_warm = draft_after(lg_warm);
+                const auto extra_warm = dsp.extra_feature();
+                eng.set_chunk_callback(nullptr);
+                eng.reset();
+                const bool ok = d_warm == d_split && max_abs_diff(extra_split, extra_warm) == 0.0f &&
+                                max_abs_diff(lg_split, lg_warm) == 0.0f && d_warm == d_cold &&
+                                argmax(lg_warm) == argmax(lg_cold);
+                printf("[Test DSpark context checkpoint at arbitrary L=%d of %zu (%.1f MB draft)] draft==split=%d "
+                       "extra max_abs=%.3e, draft==cold=%d (%zu tokens) %s\n",
+                       K, lt.size(), cp.draft.size() / 1048576.0, (int)(d_warm == d_split),
+                       max_abs_diff(extra_split, extra_warm), (int)(d_warm == d_cold), d_warm.size(), pass_fail(ok));
+            } else {
+                printf("[Test DSpark context checkpoint at arbitrary L] SKIP (no draft at %s)\n", draft_path.c_str());
+            }
             // (b) verify_tokens_logits: same argmax as verify_tokens, rows equal to decode_step logits
             {
                 std::vector<float> lg;
