@@ -40,7 +40,7 @@ cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"
 cmake --build build -j8
 
 # 単体カーネル精度・帯域テスト
-CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 219 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元 / 連続バッチ / KV 量子化 / 長文脈ビット一致 / DSpark Graph / Vision mmproj 統合テストも実行）
+CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 219 項目（218 [Test] + Tokenizer 検証; 実モデルがあれば prefill 競合 / verify logits / プレフィックス復元 / 連続バッチ / KV 量子化 / 長文脈ビット一致 / DSpark Graph / Tensor Core ViT Attention・mmproj 統合テストも実行）
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
 ./build/test_server_api                         # 243 項目: chat template / tool_calls / JSON 文法 / stop / chunked / Vision API・画像デコード
 ```
@@ -172,7 +172,7 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 - 受信側の `Transfer-Encoding: chunked`（上限 64 MiB、不正なフレーミングは 400）
 - `content: null`・テキスト / 画像 part 配列・`developer` ロール・`user` / `store` / `metadata` / `service_tier` を受け付ける。
 - **Vision 画像入力**（`--mmproj /path/to/mmproj-F16.gguf`、`inkling2v` projector、VRAM ~610 MiB）:
-  - Inkling 2 仕様準拠: アルファ透過の 8×8 チェッカーボード（`204`/`153`）合成、40px 単位（`patch=20 × merge=2`）のネイティブ解像度右・下パディング（`-1.0` fill）、CHW パッチ抽出、2D axial RoPE、双方向オンラインソフトマックス attention、2×2 空間マージ、LM `tok_norm` 後の直接埋め込み注入。
+  - Inkling 2 仕様準拠: アルファ透過の 8×8 チェッカーボード（`204`/`153`）合成、40px 単位（`patch=20 × merge=2`）のネイティブ解像度右・下パディング（`-1.0` fill）、CHW パッチ抽出、2D axial RoPE、Turing+ Tensor Core（`mma.sync m16n8k8`）タイル化双方向オンラインソフトマックス FlashAttention、2×2 空間マージ、LM `tok_norm` 後の直接埋め込み注入（既定 FP32 GEMM 累積、`--vision-fp16-accum` で ViT ブロック GEMM の FP16 累積を有効化）。
   - CLI (`--mode run --mmproj ... --image a.png`)・DSpark 併用・HTTP `/v1/chat/completions`（`image_url` / `input_image` / `image` の `data:image/...;base64,...` URI、PNG/JPEG/BMP/GIF/WebP）・連続バッチ処理（`--max-batch`）・プレフィックスキャッシュ（画像ハッシュタグ付きで同解像度別画像の誤一致を防止）に対応。`--mmproj` 未指定時や `system`/`assistant` ロール・非 data URI 画像は HTTP 400 を返す。
 ```bash
 curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/json' \

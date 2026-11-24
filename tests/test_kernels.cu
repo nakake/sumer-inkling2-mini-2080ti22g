@@ -2689,7 +2689,7 @@ int main() {
             cudaFree(dx); cudaFree(dw); cudaFree(db); cudaFree(dh);
         }
 
-        // 8c. launch_vision_qkv_bias_rope2d_split + launch_vision_flash_attn_f16 (N=65, H=16, hd=64)
+        // 8c. launch_vision_qkv_bias_rope2d_split + launch_vision_flash_attn_f16 (MMA vs scalar vs CPU ref)
         {
             const int hp = 8, wp = 8, n_seq = hp * wp + 1, H = 16, hd = 64, D = H * hd;
             const float rope_theta = 10000.0f;
@@ -2722,13 +2722,15 @@ int main() {
                 }
             }
             float *dqkv = dev_upload(qkv), *dbqkv = dev_upload(bqkv);
-            half *dq = nullptr, *dk = nullptr, *dv = nullptr, *do_h = nullptr;
+            half *dq = nullptr, *dk = nullptr, *dv = nullptr, *do_h = nullptr, *do_sc = nullptr;
             CUDA_CHECK(cudaMalloc(&dq, n_seq * D * sizeof(half)));
             CUDA_CHECK(cudaMalloc(&dk, n_seq * D * sizeof(half)));
             CUDA_CHECK(cudaMalloc(&dv, n_seq * D * sizeof(half)));
             CUDA_CHECK(cudaMalloc(&do_h, n_seq * D * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&do_sc, n_seq * D * sizeof(half)));
             cuda::launch_vision_qkv_bias_rope2d_split(dqkv, dbqkv, dq, dk, dv, n_seq, wp, H, hd, rope_theta, 0);
-            cuda::launch_vision_flash_attn_f16(dq, dk, dv, do_h, n_seq, H, hd, 0);
+            cuda::launch_vision_flash_attn_f16(dq, dk, dv, do_h, n_seq, H, hd, 0, true);
+            cuda::launch_vision_flash_attn_f16(dq, dk, dv, do_sc, n_seq, H, hd, 0, false);
             CUDA_CHECK(cudaDeviceSynchronize());
 
             auto dl16 = [&](const half* ptr, size_t n) {
@@ -2739,8 +2741,8 @@ int main() {
             };
             const auto q_got = dl16(dq, n_seq * D);
             const auto k_got = dl16(dk, n_seq * D);
-            const auto v_got = dl16(dv, n_seq * D);
             const auto a_got = dl16(do_h, n_seq * D);
+            const auto a_sc = dl16(do_sc, n_seq * D);
 
             std::vector<float> a_ref(n_seq * D, 0.0f);
             const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
@@ -2763,11 +2765,67 @@ int main() {
                     }
                 }
             }
-            const float eq = max_abs_diff(q_ref, q_got), ek = max_abs_diff(k_ref, k_got), ea = max_abs_diff(a_ref, a_got);
-            (void)v_got;
-            printf("[Test vision 2D-RoPE + bidirectional flash_attn N=%d] rope_err=%.2e attn_err=%.2e %s\n",
-                   n_seq, std::max(eq, ek), ea, pass_fail(eq < 2e-3f && ek < 2e-3f && ea < 2e-3f));
-            cudaFree(dqkv); cudaFree(dbqkv); cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(do_h);
+            const float eq = max_abs_diff(q_ref, q_got), ek = max_abs_diff(k_ref, k_got);
+            const float ea_mma = max_abs_diff(a_ref, a_got), ea_sc = max_abs_diff(a_ref, a_sc);
+            printf("[Test vision 2D-RoPE + flash_attn N=%d] rope_err=%.2e mma_err=%.2e scalar_err=%.2e %s\n",
+                   n_seq, std::max(eq, ek), ea_mma, ea_sc,
+                   pass_fail(eq < 2e-3f && ek < 2e-3f && ea_mma < 2e-3f && ea_sc < 2e-3f));
+            cudaFree(dqkv); cudaFree(dbqkv); cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(do_h); cudaFree(do_sc);
+
+            // Edge/tail sequence lengths for Tensor Core MMA (N=1, 5, 17, 257) + speed benchmark at N=2305
+            bool edge_ok = true;
+            float worst_edge = 0.0f;
+            for (int N_test : {1, 5, 17, 257}) {
+                const auto hq = rand_f32(N_test * D), hk = rand_f32(N_test * D), hv = rand_f32(N_test * D);
+                std::vector<uint16_t> uq(N_test * D), uk(N_test * D), uv(N_test * D);
+                for (size_t i = 0; i < uq.size(); ++i) {
+                    uq[i] = f32_to_f16(hq[i]); uk[i] = f32_to_f16(hk[i]); uv[i] = f32_to_f16(hv[i]);
+                }
+                uint16_t *dq2 = dev_upload(uq), *dk2 = dev_upload(uk), *dv2 = dev_upload(uv);
+                half *dm = nullptr, *ds = nullptr;
+                CUDA_CHECK(cudaMalloc(&dm, N_test * D * sizeof(half)));
+                CUDA_CHECK(cudaMalloc(&ds, N_test * D * sizeof(half)));
+                cuda::launch_vision_flash_attn_f16(reinterpret_cast<const half*>(dq2), reinterpret_cast<const half*>(dk2),
+                                                   reinterpret_cast<const half*>(dv2), dm, N_test, H, hd, 0, true);
+                cuda::launch_vision_flash_attn_f16(reinterpret_cast<const half*>(dq2), reinterpret_cast<const half*>(dk2),
+                                                   reinterpret_cast<const half*>(dv2), ds, N_test, H, hd, 0, false);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                const auto gm = dl16(dm, N_test * D), gs = dl16(ds, N_test * D);
+                const float diff = max_abs_diff(gm, gs);
+                worst_edge = std::max(worst_edge, diff);
+                edge_ok &= (diff < 2e-3f);
+                cudaFree(dq2); cudaFree(dk2); cudaFree(dv2); cudaFree(dm); cudaFree(ds);
+            }
+            // Speedup check at N = 2305 (1280x720 patches + CLS)
+            const int N_spd = 2305;
+            half *sq = nullptr, *sk = nullptr, *sv = nullptr, *so = nullptr;
+            CUDA_CHECK(cudaMalloc(&sq, N_spd * D * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&sk, N_spd * D * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&sv, N_spd * D * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&so, N_spd * D * sizeof(half)));
+            CUDA_CHECK(cudaMemset(sq, 0x3C, N_spd * D * sizeof(half)));
+            CUDA_CHECK(cudaMemset(sk, 0x3C, N_spd * D * sizeof(half)));
+            CUDA_CHECK(cudaMemset(sv, 0x3C, N_spd * D * sizeof(half)));
+            cuda::launch_vision_flash_attn_f16(sq, sk, sv, so, N_spd, H, hd, 0, true);
+            cuda::launch_vision_flash_attn_f16(sq, sk, sv, so, N_spd, H, hd, 0, false);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            cudaEvent_t ev0, ev1;
+            cudaEventCreate(&ev0); cudaEventCreate(&ev1);
+            const int reps = 23;
+            cudaEventRecord(ev0);
+            for (int r = 0; r < reps; ++r) cuda::launch_vision_flash_attn_f16(sq, sk, sv, so, N_spd, H, hd, 0, true);
+            cudaEventRecord(ev1);
+            cudaEventSynchronize(ev1);
+            float ms_mma = 0.0f; cudaEventElapsedTime(&ms_mma, ev0, ev1);
+            cudaEventRecord(ev0);
+            for (int r = 0; r < reps; ++r) cuda::launch_vision_flash_attn_f16(sq, sk, sv, so, N_spd, H, hd, 0, false);
+            cudaEventRecord(ev1);
+            cudaEventSynchronize(ev1);
+            float ms_sc = 0.0f; cudaEventElapsedTime(&ms_sc, ev0, ev1);
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            cudaFree(sq); cudaFree(sk); cudaFree(sv); cudaFree(so);
+            printf("[Test vision flash_attn MMA edge N=1..257 & 23xN=2305 speed] mma_vs_scalar=%.2e | mma=%.1fms scalar=%.1fms (%.1fx) %s\n",
+                   worst_edge, ms_mma, ms_sc, ms_sc / std::max(ms_mma, 1e-4f), pass_fail(edge_ok && ms_mma < ms_sc));
         }
 
         // 8d. launch_vision_bias_gelu_f16 & launch_vision_spatial_merge_f16
@@ -2814,7 +2872,7 @@ int main() {
             cudaFree(dhid); cudaFree(dbias); cudaFree(dmrg); cudaFree(dgelu);
         }
 
-        // 8e. Real mmproj-F16.gguf smoke encode
+        // 8e. Real mmproj-F16.gguf smoke encode & FP16-accum vs FP32-accum parity
         {
             const char* vp = std::getenv("INKLING_TEST_MMPROJ");
             const std::string mmproj_path = vp ? vp : "/home/ryota/models/Inkling-2-Mini/mmproj-F16.gguf";
@@ -2822,26 +2880,35 @@ int main() {
                 printf("[Test mmproj smoke encode] SKIP (no file at %s)\n", mmproj_path.c_str());
             } else {
                 InklingVision vis(mmproj_path, 2304);
+                const bool default_fp32 = !vis.fp16_accum();
                 DecodedImage di;
-                di.width = 320;
-                di.height = 240;
+                di.width = 640;
+                di.height = 640;
                 di.rgb.assign(static_cast<size_t>(di.width) * di.height * 3, 255);
-                for (int y = 40; y < 200; ++y) {
-                    for (int x = 80; x < 240; ++x) {
+                for (int y = 80; y < 560; ++y) {
+                    for (int x = 120; x < 520; ++x) {
                         const size_t idx = (static_cast<size_t>(y) * di.width + x) * 3;
                         di.rgb[idx] = 220; di.rgb[idx + 1] = 20; di.rgb[idx + 2] = 20;
                     }
                 }
-                const EncodedImage enc = vis.encode(di);
-                bool finite = enc.rows == 6 && enc.cols == 8 && enc.n_tokens == 48 && enc.hidden_dim == 2304 &&
-                              enc.embeds.size() == 48ULL * 2304;
-                double sq = 0.0;
-                for (float v : enc.embeds) {
-                    finite &= std::isfinite(v);
-                    sq += double(v) * v;
+                const EncodedImage ref32 = vis.encode(di);
+                vis.set_fp16_accum(true);
+                const EncodedImage enc16 = vis.encode(di);
+                bool finite = enc16.rows == 16 && enc16.cols == 16 && enc16.n_tokens == 256 && enc16.hidden_dim == 2304 &&
+                              enc16.embeds.size() == 256ULL * 2304 && enc16.embeds.size() == ref32.embeds.size();
+                double sq32 = 0.0, sq16 = 0.0, dot = 0.0;
+                float mabs = 0.0f;
+                for (size_t i = 0; i < enc16.embeds.size(); ++i) {
+                    const float a = ref32.embeds[i], b = enc16.embeds[i];
+                    finite &= std::isfinite(a) && std::isfinite(b);
+                    dot += double(a) * b;
+                    sq32 += double(a) * a;
+                    sq16 += double(b) * b;
+                    mabs = std::max(mabs, std::fabs(a - b));
                 }
-                printf("[Test mmproj smoke encode 320x240 -> %dx%d] finite=%d l2=%.2f %s\n",
-                       enc.n_tokens, enc.hidden_dim, (int)finite, std::sqrt(sq), pass_fail(finite && sq > 1.0));
+                const double cosv = dot / (std::sqrt(sq32 * sq16) + 1e-12);
+                printf("[Test mmproj 640x640 -> 256x2304 fp16_accum vs fp32_accum] default_fp32=%d finite=%d cos=%.6f max_abs=%.4f %s\n",
+                       (int)default_fp32, (int)finite, cosv, mabs, pass_fail(default_fp32 && finite && sq16 > 1.0 && cosv > 0.999));
             }
         }
     }

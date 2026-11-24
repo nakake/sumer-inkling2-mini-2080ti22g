@@ -48,7 +48,7 @@ public:
     // Caps native ViT patches per image (8192 patches = 2048 LM tokens) so huge images cannot OOM VRAM.
     static constexpr int kMaxPatches = 8192;
 
-    InklingVision(const std::string& mmproj_path, int expected_text_dim = 0);
+    InklingVision(const std::string& mmproj_path, int expected_text_dim = 0, bool fp16_accum = false);
     ~InklingVision();
 
     InklingVision(const InklingVision&) = delete;
@@ -56,6 +56,8 @@ public:
 
     const VisionConfig& config() const { return cfg_; }
     size_t vram_bytes() const { return weights_vram_bytes_; }
+    void set_fp16_accum(bool enabled) { fp16_accum_ = enabled; }
+    bool fp16_accum() const { return fp16_accum_; }
 
     // Throws std::runtime_error if width/height produces more than kMaxPatches ViT patches.
     void validate_image_size(int width, int height) const;
@@ -104,6 +106,7 @@ private:
 
     // Dynamic workspace (retained up to kRetainedScratchBytes)
     static constexpr size_t kRetainedScratchBytes = 64ULL * 1024 * 1024;
+    bool fp16_accum_ = false;
     void* d_scratch_ = nullptr;
     size_t scratch_cap_ = 0;
 

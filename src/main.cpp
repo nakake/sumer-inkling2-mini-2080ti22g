@@ -95,7 +95,8 @@ void print_usage(const char* prog) {
         "  --dspark-prenorm          RMS-normalize target features before fusing\n"
         "  --dspark-embnorm          Apply target tok_norm to the anchor embedding\n"
         "  --mmproj <path>           Vision projector GGUF path (mmproj-F16.gguf)\n"
-        "  --image <path>            Input image file for multimodal run / verify-logits (repeatable)\n",
+        "  --image <path>            Input image file for multimodal run / verify-logits (repeatable)\n"
+        "  --vision-fp16-accum       Enable FP16 accumulation for ViT block GEMMs (default: FP32)\n",
         prog);
 }
 
@@ -137,6 +138,7 @@ struct CliArgs {
     int port = 8089;
     std::string mmproj;
     std::vector<std::string> images;
+    bool vision_fp16_accum = false;
 };
 
 CliArgs parse_args(int argc, char** argv) {
@@ -215,6 +217,7 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--port") a.port = std::stoi(next());
         else if (k == "--mmproj") a.mmproj = next();
         else if (k == "--image") a.images.push_back(next());
+        else if (k == "--vision-fp16-accum") a.vision_fp16_accum = true;
         else throw std::runtime_error("Unknown option: " + k);
     }
     if (a.model.empty()) throw std::runtime_error("--model is required");
@@ -555,11 +558,12 @@ int main(int argc, char** argv) {
         std::unique_ptr<InklingVision> vision;
         if (!args.mmproj.empty()) {
             auto tv0 = std::chrono::steady_clock::now();
-            vision = std::make_unique<InklingVision>(args.mmproj, m.cfg.n_embd);
+            vision = std::make_unique<InklingVision>(args.mmproj, m.cfg.n_embd, args.vision_fp16_accum);
             double vms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             if (!args.quiet) {
-                std::printf("[Vision] %s (%.1f ms, VRAM=%.1f MiB)\n",
-                            vision->config().summary().c_str(), vms, vision->vram_bytes() / (1024.0 * 1024.0));
+                std::printf("[Vision] %s (%.1f ms, VRAM=%.1f MiB, accum=%s)\n",
+                            vision->config().summary().c_str(), vms, vision->vram_bytes() / (1024.0 * 1024.0),
+                            vision->fp16_accum() ? "fp16" : "fp32");
             }
         }
         size_t free0 = 0, total0 = 0;

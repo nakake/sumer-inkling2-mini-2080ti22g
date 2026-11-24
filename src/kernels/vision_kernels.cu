@@ -308,6 +308,180 @@ __global__ void k_vision_flash_attn_f16(const half* __restrict__ Q,
     }
 }
 
+// Tensor-core bidirectional FlashAttention for head_dim == 64 (sm_75+):
+// 4 warps/CTA = 64 query rows/CTA (16 per warp), Bc = 32 keys/tile in shared memory.
+__global__ void __launch_bounds__(128) k_vision_flash_attn_mma_hd64(const half* __restrict__ Q,
+                                                                    const half* __restrict__ K,
+                                                                    const half* __restrict__ V,
+                                                                    half* __restrict__ out,
+                                                                    int n_seq,
+                                                                    int num_heads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr int HD = 64;
+    constexpr int LD = HD + 8; // 144 B row stride keeps ldmatrix banks distinct
+    constexpr int Bc = 32;
+    constexpr int WARPS = 4;
+
+    __shared__ __align__(16) half sK[Bc * LD];
+    __shared__ __align__(16) half sV[Bc * LD];
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = lane >> 2;  // 0..7
+    const int qd = lane & 3;  // 0..3
+    const int h = static_cast<int>(blockIdx.y);
+    const int q_base = static_cast<int>(blockIdx.x) * (WARPS * 16) + warp * 16;
+
+    const int tA = min(q_base + g, n_seq - 1);
+    const int tB = min(q_base + g + 8, n_seq - 1);
+
+    uint32_t q[8][2];
+    {
+        const half* qa = Q + (static_cast<size_t>(tA) * num_heads + h) * HD + 2 * qd;
+        const half* qb = Q + (static_cast<size_t>(tB) * num_heads + h) * HD + 2 * qd;
+#pragma unroll
+        for (int kc = 0; kc < 8; ++kc) {
+            q[kc][0] = *reinterpret_cast<const uint32_t*>(qa + kc * 8);
+            q[kc][1] = *reinterpret_cast<const uint32_t*>(qb + kc * 8);
+        }
+    }
+
+    float o[8][4];
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        o[n][0] = 0.0f;
+        o[n][1] = 0.0f;
+        o[n][2] = 0.0f;
+        o[n][3] = 0.0f;
+    }
+    float mA = -INFINITY;
+    float mB = -INFINITY;
+    float lA = 0.0f;
+    float lB = 0.0f;
+    constexpr float kScale = 0.125f; // 1 / sqrt(64)
+
+    for (int k0 = 0; k0 < n_seq; k0 += Bc) {
+        // Cooperatively load K and V [32, 64] tiles (32 * 8 = 256 int4s).
+        for (int i = static_cast<int>(threadIdx.x); i < Bc * 8; i += WARPS * 32) {
+            const int r = i >> 3;
+            const int c = (i & 7) * 8;
+            const int pk = min(k0 + r, n_seq - 1);
+            const size_t off = (static_cast<size_t>(pk) * num_heads + h) * HD + c;
+            *reinterpret_cast<int4*>(sK + r * LD + c) = *reinterpret_cast<const int4*>(K + off);
+            *reinterpret_cast<int4*>(sV + r * LD + c) = *reinterpret_cast<const int4*>(V + off);
+        }
+        __syncthreads();
+
+        float s[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            s[j][0] = 0.0f;
+            s[j][1] = 0.0f;
+            s[j][2] = 0.0f;
+            s[j][3] = 0.0f;
+        }
+#pragma unroll
+        for (int kc4 = 0; kc4 < 8; kc4 += 4) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t b[4];
+                ldmatrix_x4(b, sK + (8 * j + (lane & 7)) * LD + 8 * (kc4 + (lane >> 3)));
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    mma_m16n8k8_f32(s[j], q[kc4 + i][0], q[kc4 + i][1], b[i]);
+                }
+            }
+        }
+
+        float mxA = -INFINITY;
+        float mxB = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int key_even = k0 + 8 * j + 2 * qd;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int key = key_even + (e & 1);
+                const float v = (key < n_seq) ? (s[j][e] * kScale) : -INFINITY;
+                s[j][e] = v;
+                if (e < 2) mxA = fmaxf(mxA, v);
+                else mxB = fmaxf(mxB, v);
+            }
+        }
+        mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffff, mxA, 1));
+        mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffff, mxA, 2));
+        mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffff, mxB, 1));
+        mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffff, mxB, 2));
+
+        const float mnA = fmaxf(mA, mxA);
+        const float mnB = fmaxf(mB, mxB);
+        const float alA = (k0 == 0 || !isfinite(mA)) ? 0.0f : expf(mA - mnA);
+        const float alB = (k0 == 0 || !isfinite(mB)) ? 0.0f : expf(mB - mnB);
+        mA = mnA;
+        mB = mnB;
+
+        float sumA = 0.0f;
+        float sumB = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            s[j][0] = expf(s[j][0] - mnA);
+            s[j][1] = expf(s[j][1] - mnA);
+            s[j][2] = expf(s[j][2] - mnB);
+            s[j][3] = expf(s[j][3] - mnB);
+            sumA += s[j][0] + s[j][1];
+            sumB += s[j][2] + s[j][3];
+        }
+        lA = lA * alA + sumA;
+        lB = lB * alB + sumB;
+
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            o[n][0] *= alA;
+            o[n][1] *= alA;
+            o[n][2] *= alB;
+            o[n][3] *= alB;
+        }
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const half2 h0 = __floats2half2_rn(s[j][0], s[j][1]);
+            const half2 h1 = __floats2half2_rn(s[j][2], s[j][3]);
+            const uint32_t p0 = *reinterpret_cast<const uint32_t*>(&h0);
+            const uint32_t p1 = *reinterpret_cast<const uint32_t*>(&h1);
+#pragma unroll
+            for (int n4 = 0; n4 < 8; n4 += 4) {
+                uint32_t b[4];
+                ldmatrix_x4_trans(b, sV + (8 * j + (lane & 7)) * LD + 8 * (n4 + (lane >> 3)));
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    mma_m16n8k8_f32(o[n4 + i], p0, p1, b[i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    lA += __shfl_xor_sync(0xffffffff, lA, 1);
+    lA += __shfl_xor_sync(0xffffffff, lA, 2);
+    lB += __shfl_xor_sync(0xffffffff, lB, 1);
+    lB += __shfl_xor_sync(0xffffffff, lB, 2);
+    const float invA = (lA > 0.0f) ? (1.0f / lA) : 0.0f;
+    const float invB = (lB > 0.0f) ? (1.0f / lB) : 0.0f;
+
+#pragma unroll
+    for (int rsel = 0; rsel < 2; ++rsel) {
+        const int t = q_base + g + 8 * rsel;
+        if (t >= n_seq) continue;
+        const float inv = rsel ? invB : invA;
+        half* out_row = out + (static_cast<size_t>(t) * num_heads + h) * HD + 2 * qd;
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            const half2 hv = __floats2half2_rn(o[n][2 * rsel] * inv, o[n][2 * rsel + 1] * inv);
+            *reinterpret_cast<half2*>(out_row + 8 * n) = hv;
+        }
+    }
+#endif
+}
+
 __global__ void k_vision_residual_bias_layerscale(float* __restrict__ hidden,
                                                   const float* __restrict__ proj,
                                                   const float* __restrict__ bias,
@@ -461,10 +635,19 @@ void launch_vision_flash_attn_f16(const half* q,
                                   int n_seq,
                                   int num_heads,
                                   int head_dim,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream,
+                                  bool allow_mma) {
     if (n_seq <= 0 || num_heads <= 0 || head_dim <= 0 || (head_dim & 1) != 0 || head_dim > 256) {
         throw std::runtime_error("launch_vision_flash_attn_f16: unsupported shape head_dim=" +
                                  std::to_string(head_dim));
+    }
+    auto aligned16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15) == 0; };
+    auto aligned4 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 3) == 0; };
+    if (allow_mma && head_dim == 64 && aligned16(q) && aligned16(k) && aligned16(v) && aligned4(out)) {
+        const dim3 grid(static_cast<unsigned int>((n_seq + 63) / 64), static_cast<unsigned int>(num_heads));
+        k_vision_flash_attn_mma_hd64<<<grid, 128, 0, stream>>>(q, k, v, out, n_seq, num_heads);
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
     constexpr int Br = 4;
     constexpr int Bc = 32;

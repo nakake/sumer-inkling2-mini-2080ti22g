@@ -52,6 +52,7 @@ void launch_vision_qkv_bias_rope2d_split(const float* qkv_f32,
                                          cudaStream_t stream);
 
 // Bidirectional online-softmax tiled attention over [n_seq, num_heads, head_dim] FP16 tensors.
+// Uses Turing+ Tensor Core mma.sync m16n8k8 when head_dim == 64, 16-byte aligned pointers, and allow_mma == true.
 void launch_vision_flash_attn_f16(const half* q,
                                   const half* k,
                                   const half* v,
@@ -59,7 +60,8 @@ void launch_vision_flash_attn_f16(const half* q,
                                   int n_seq,
                                   int num_heads,
                                   int head_dim,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  bool allow_mma = true);
 
 // hidden[i, d] += ls[d] * (proj[i, d] + bias[d]) (bias or ls may be nullptr, treating bias=0 / ls=1).
 void launch_vision_residual_bias_layerscale(float* hidden,

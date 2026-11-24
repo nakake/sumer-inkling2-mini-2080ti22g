@@ -2,6 +2,7 @@
 
 #include "inkling/gguf.hpp"
 #include "inkling/types.hpp"
+#include "kernels.cuh"
 #include "vision_kernels.cuh"
 
 #include <algorithm>
@@ -87,15 +88,44 @@ int64_t tensor_ne(const GGUFTensorInfo* t) {
 }
 
 void gemm_f16_f32(cublasHandle_t handle,
+                  cudaStream_t stream,
                   int M_rows,
                   int N_out,
                   int K,
                   const half* X_f16,
                   const half* W_f16,
-                  float* Y_f32) {
+                  float* Y_f32,
+                  half* scratch_out_f16) {
+    // Row-major Y[M_rows, N_out] = X[M_rows, K] * W[N_out, K]^T
+    if (scratch_out_f16 != nullptr && (static_cast<int64_t>(M_rows) * N_out) % 2 == 0) {
+        const half alpha16 = __float2half(1.0f);
+        const half beta16 = __float2half(0.0f);
+        CUBLAS_CHECK(cublasGemmEx(
+            handle,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            N_out,
+            M_rows,
+            K,
+            &alpha16,
+            W_f16,
+            CUDA_R_16F,
+            K,
+            X_f16,
+            CUDA_R_16F,
+            K,
+            &beta16,
+            scratch_out_f16,
+            CUDA_R_16F,
+            N_out,
+            CUBLAS_COMPUTE_16F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        cuda::launch_f16_to_f32(scratch_out_f16, Y_f32, static_cast<int64_t>(M_rows) * N_out, stream);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    // Row-major Y[M_rows, N_out] = X[M_rows, K] * W[N_out, K]^T
     CUBLAS_CHECK(cublasGemmEx(
         handle,
         CUBLAS_OP_T,
@@ -159,7 +189,8 @@ void InklingVision::release_oversized_scratch() {
     }
 }
 
-InklingVision::InklingVision(const std::string& mmproj_path, int expected_text_dim) {
+InklingVision::InklingVision(const std::string& mmproj_path, int expected_text_dim, bool fp16_accum)
+    : fp16_accum_(fp16_accum) {
     try {
         GGUFFile gguf(mmproj_path);
         const std::string gtype = gguf.get_str("general.type", "");
@@ -407,6 +438,10 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
         return cur;
     };
 
+    const size_t max_gemm_elems = std::max<size_t>(
+        static_cast<size_t>(n_seq) * 3 * D,
+        static_cast<size_t>(n_seq) * I
+    );
     const size_t off_patches = reserve(h_patches.size() * sizeof(uint16_t));
     const size_t off_hidden = reserve(static_cast<size_t>(n_seq) * D * sizeof(float));
     const size_t off_x_f16 = reserve(static_cast<size_t>(n_seq) * D * sizeof(half));
@@ -419,6 +454,7 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
     const size_t off_ffn_mid = reserve(static_cast<size_t>(std::max(n_seq * I, g.n_tokens * proj_hid)) * sizeof(float));
     const size_t off_ffn_act = reserve(static_cast<size_t>(std::max(n_seq * I, g.n_tokens * proj_hid)) * sizeof(half));
     const size_t off_merged = reserve(static_cast<size_t>(g.n_tokens) * merged_dim * sizeof(half));
+    const size_t off_gemm_f16 = fp16_accum_ ? reserve(max_gemm_elems * sizeof(half)) : 0;
 
     ensure_scratch(off);
     uint8_t* base = reinterpret_cast<uint8_t*>(d_scratch_);
@@ -435,6 +471,7 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
     float* d_ffn_mid = reinterpret_cast<float*>(base + off_ffn_mid);
     half* d_ffn_act = reinterpret_cast<half*>(base + off_ffn_act);
     half* d_merged = reinterpret_cast<half*>(base + off_merged);
+    half* d_gemm_f16 = fp16_accum_ ? reinterpret_cast<half*>(base + off_gemm_f16) : nullptr;
 
     EncodedImage out;
     out.rows = g.rows;
@@ -449,8 +486,8 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
         CUDA_CHECK(cudaMemcpyAsync(d_patches, h_patches.data(), h_patches.size() * sizeof(uint16_t),
                                    cudaMemcpyHostToDevice, stream_));
 
-        // 1. Patch embedding into rows [1..n_patches]
-        gemm_f16_f32(cublas_, g.n_patches, D, patch_elems, d_patches, d_patch_embd_w_, d_hidden + D);
+        // 1. Patch embedding into rows [1..n_patches] (keep FP32 accum for input projection precision)
+        gemm_f16_f32(cublas_, stream_, g.n_patches, D, patch_elems, d_patches, d_patch_embd_w_, d_hidden + D, nullptr);
 
         // 2. Write CLS token into row 0 & add bilinearly interpolated 2D position embeddings to patch rows
         cuda::launch_vision_add_pos_and_cls(d_hidden, d_cls_embd_, d_pos_embd_, cfg_.posemb_grid_size,
@@ -466,19 +503,19 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
 
             cuda::launch_vision_layernorm_f16(d_hidden, lw.ln1_w, lw.ln1_b, d_x_f16, n_seq, D,
                                               cfg_.layer_norm_eps, stream_);
-            gemm_f16_f32(cublas_, n_seq, 3 * D, D, d_x_f16, lw.wqkv, d_qkv);
+            gemm_f16_f32(cublas_, stream_, n_seq, 3 * D, D, d_x_f16, lw.wqkv, d_qkv, d_gemm_f16);
             cuda::launch_vision_qkv_bias_rope2d_split(d_qkv, lw.bqkv, d_q, d_k, d_v, n_seq, g.wp,
                                                       cfg_.num_heads, cfg_.head_dim, cfg_.rope_theta, stream_);
             cuda::launch_vision_flash_attn_f16(d_q, d_k, d_v, d_attn_out, n_seq,
                                                cfg_.num_heads, cfg_.head_dim, stream_);
-            gemm_f16_f32(cublas_, n_seq, D, D, d_attn_out, lw.wout, d_proj);
+            gemm_f16_f32(cublas_, stream_, n_seq, D, D, d_attn_out, lw.wout, d_proj, d_gemm_f16);
             cuda::launch_vision_residual_bias_layerscale(d_hidden, d_proj, lw.bout, lw.ls1, n_seq, D, stream_);
 
             cuda::launch_vision_layernorm_f16(d_hidden, lw.ln2_w, lw.ln2_b, d_x_f16, n_seq, D,
                                               cfg_.layer_norm_eps, stream_);
-            gemm_f16_f32(cublas_, n_seq, I, D, d_x_f16, lw.w_up, d_ffn_mid);
+            gemm_f16_f32(cublas_, stream_, n_seq, I, D, d_x_f16, lw.w_up, d_ffn_mid, d_gemm_f16);
             cuda::launch_vision_bias_gelu_f16(d_ffn_mid, lw.b_up, d_ffn_act, n_seq, I, stream_);
-            gemm_f16_f32(cublas_, n_seq, D, I, d_ffn_act, lw.w_down, d_proj);
+            gemm_f16_f32(cublas_, stream_, n_seq, D, I, d_ffn_act, lw.w_down, d_proj, d_gemm_f16);
             cuda::launch_vision_residual_bias_layerscale(d_hidden, d_proj, lw.b_down, lw.ls2, n_seq, D, stream_);
         }
 
@@ -486,10 +523,10 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
         cuda::launch_vision_spatial_merge_f16(d_hidden, d_merged, g.rows, g.cols,
                                               cfg_.spatial_merge_size, D, stream_);
 
-        // 6. Projector MLP: mm.1 -> GELU -> mm.2 -> [n_tokens, proj_dim]
-        gemm_f16_f32(cublas_, g.n_tokens, proj_hid, merged_dim, d_merged, d_mm1_w_, d_ffn_mid);
+        // 6. Projector MLP: mm.1 -> GELU -> mm.2 -> [n_tokens, proj_dim] (keep FP32 accum for output precision)
+        gemm_f16_f32(cublas_, stream_, g.n_tokens, proj_hid, merged_dim, d_merged, d_mm1_w_, d_ffn_mid, nullptr);
         cuda::launch_vision_bias_gelu_f16(d_ffn_mid, d_mm1_b_, d_ffn_act, g.n_tokens, proj_hid, stream_);
-        gemm_f16_f32(cublas_, g.n_tokens, proj_dim, proj_hid, d_ffn_act, d_mm2_w_, d_proj);
+        gemm_f16_f32(cublas_, stream_, g.n_tokens, proj_dim, proj_hid, d_ffn_act, d_mm2_w_, d_proj, nullptr);
         if (d_mm2_b_) {
             cuda::launch_vision_add_bias_f32(d_proj, d_mm2_b_, g.n_tokens, proj_dim, stream_);
         }
