@@ -420,11 +420,33 @@ prefill は逆量子化の分 1〜5% 遅く、decode は長文脈ほど読む KV
 | `--top-k 6` | 784.49 t/s | 94.93 t/s |
 | `--top-k 8` | 721.64 t/s | 86.21 t/s |
 
+### Vision（inkling2v）実装・Tensor Core 最適化（2026-11-24, GPU 1 = RTX 2080 Ti）
+
+- **Attention カーネル単体**（23 層 × `N=2305`, `head_dim=64`, Tensor Core `mma.sync m16n8k8`）: `525.3 ms → 12.6 ms`（**41.6×**）
+- **ViT 画像エンコード（ウォーム平均, `--ctrl-dtype fp16`）**:
+  - `320×320` (64 tok): `13.9 → 7.7 ms`（`--vision-fp16-accum`: `6.8 ms`）
+  - `640×480` (192 tok): `68.4 → 19.0 ms`（`--vision-fp16-accum`: `16.9 ms`）
+  - `640×640` (256 tok): `123.0 → 30.6 ms`（`--vision-fp16-accum`: `23.4 ms`）
+  - `1024×768` (520 tok): `431.6 → 50.0 ms`（`--vision-fp16-accum`: `48.3 ms`）
+  - `1280×720` (576 tok): `526.4 → 61.1 ms`（`--vision-fp16-accum`: `53.4 ms`）
+  - `1600×1200` (1200 tok): `2155.3 → 138.4 ms`（**15.6×**, `--vision-fp16-accum`: `132.3 ms`）
+- **HTTP `/v1/chat/completions` E2E TTFT（`--ctx 4096 --ctrl-dtype fp16`, 既定 FP32 累積, VRAM `18921 / 22528 MiB`）**:
+  - `640×640`: `300.0 → 200.0 ms` / `1024×768`: `755.1 → 372.1 ms` / `1280×720`: `866.6 → 399.4 ms`（キャッシュヒット時 `141.1 ms`） / `1600×1200`: `2808.7 → 771.6 ms`（**3.6×**）
+- **テスト・認識検証**: `test_kernels` 219 項目 PASS（`8e` `640×640` FP16/FP32 累積一致 `cos=0.999718`）、`test_server_api` 243 / 243 PASS、HTTP 実画像認識（赤丸・青四角・`"42"`）確認済み
+
+#### Vision 今後の改良点（バックログ）
+
+1. **超大画像の自動リサイズ（ダウンサンプリング）**: 現状は `kMaxPatches = 8192`（2048 LM トークン、およそ `1920×1680` 相当）超過時に縮小せず HTTP 400 エラーを返す仕様。4K スクリーンショット等を透過的に通すためのアスペクト比維持リサイズ追加。
+2. **JPEG の EXIF Orientation 回転補正**: `stb_image` は EXIF 回転タグを適用しないため、スマホ縦撮り写真などの向き補正を追加。
+3. **`llama.cpp` とのマルチモーダル logit 数値照合**: 同一画像入力での `verify-logits` による cosine / argmax の厳密照合。
+4. **量子化 `mmproj`（Q8_0 等）対応・外部 `http(s)://` 画像 URL オプション**: 現状は `mmproj` が `F16` / `F32` / `BF16` のみ、画像 URL は SSRF 回避のため `data:image/...;base64,...` のみ許可。用途に応じて明示フラグ付きで拡張検討。
+
 ---
 
 ## ディレクトリ構成
-- `include/inkling/`: `gguf.hpp`, `config.hpp`, `tokenizer.hpp`, `weights.hpp`, `engine.hpp`, `dspark.hpp`, `sampling.hpp`, `server.hpp`, `types.hpp`, `json.hpp`, `json_grammar.hpp`, `openai_api.hpp`
-- `src/`: `gguf.cpp`, `config.cpp`, `tokenizer.cpp`, `weights.cpp`, `engine.cpp`, `dspark.cpp`, `sampling.cpp`, `server.cpp`, `json.cpp`（JSON DOM / Python 互換 dump）, `json_grammar.cpp`（JSON Schema 文法・トークンマスク）, `openai_api.cpp`（リクエスト解析・チャネル分割・stop・chunked・ホストサンプリング）, `main.cpp`
-- `src/kernels/`: `common.cuh`, `kernels.cuh`, `kv_quant.cuh`, `repack.cu`, `gemv_quant.cu`, `gemm_prefill.cu`, `inkling_ops.cu`, `flash_attn.cu`, `moe.cu`, `moe_prefill.cu`, `sampler.cu`, `dspark_kernels.cu`, `dspark_kernels.cuh`
+- `include/inkling/`: `gguf.hpp`, `config.hpp`, `tokenizer.hpp`, `weights.hpp`, `engine.hpp`, `dspark.hpp`, `sampling.hpp`, `server.hpp`, `types.hpp`, `json.hpp`, `json_grammar.hpp`, `openai_api.hpp`, `image_decode.hpp`, `vision.hpp`
+- `src/`: `gguf.cpp`, `config.cpp`, `tokenizer.cpp`, `weights.cpp`, `engine.cpp`, `dspark.cpp`, `sampling.cpp`, `server.cpp`, `json.cpp`（JSON DOM / Python 互換 dump）, `json_grammar.cpp`（JSON Schema 文法・トークンマスク）, `openai_api.cpp`（リクエスト解析・チャネル分割・stop・chunked・ホストサンプリング）, `image_decode.cpp`, `stb_image_impl.cpp`, `vision.cpp`, `main.cpp`
+- `src/kernels/`: `common.cuh`, `kernels.cuh`, `kv_quant.cuh`, `repack.cu`, `gemv_quant.cu`, `gemm_prefill.cu`, `inkling_ops.cu`, `flash_attn.cu`, `moe.cu`, `moe_prefill.cu`, `sampler.cu`, `dspark_kernels.cu`, `dspark_kernels.cuh`, `vision_kernels.cu`, `vision_kernels.cuh`
 - `tests/`: `test_kernels.cu`, `test_server_api.cpp`
+- `third_party/`: `stb_image.h`
 - `tools/`: `hf_to_inkling_gguf.py`
