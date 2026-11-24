@@ -183,7 +183,10 @@ bool launch_qkv_post_proj(
         const PackedWeight* w_sink = nullptr, const PackedWeight* w_kc = nullptr, const PackedWeight* w_vc = nullptr,
         const float* x0 = nullptr, const float* x1 = nullptr, const float* x2 = nullptr, float* sinks_out = nullptr,
         // Optional per-row record of the K / V conv inputs [n_tokens, n_head_kv*head_dim] (speculative rollback)
-        float* k_hist = nullptr, float* v_hist = nullptr, KVCacheType kv_type = KVCacheType::F16);
+        float* k_hist = nullptr, float* v_hist = nullptr, KVCacheType kv_type = KVCacheType::F16,
+        // Paged K/V: k_cache / v_cache are pool bases and block_table the sequence's row of max_blocks entries
+        // (kv_phys_row in kv_quant.cuh). nullptr keeps the contiguous [cache_len] layout.
+        const int32_t* block_table = nullptr, int max_blocks = 0);
 
 // Multi-sequence decode form of launch_qkv_post_proj: token b belongs to sequence slot_ids[b] (distinct) at its own
 // position d_pos[b]. Its K/V conv states are k_conv_state / v_conv_state + slot_ids[b] * slot_conv_floats and its
@@ -201,7 +204,14 @@ bool launch_qkv_post_proj_slots(
         float qk_clip, float rel_clip_val, float rms_eps, int log_floor, float log_alpha, cudaStream_t stream,
         const PackedWeight* w_sink = nullptr, const PackedWeight* w_kc = nullptr, const PackedWeight* w_vc = nullptr,
         const float* x0 = nullptr, const float* x1 = nullptr, const float* x2 = nullptr, float* sinks_out = nullptr,
-        KVCacheType kv_type = KVCacheType::F16);
+        KVCacheType kv_type = KVCacheType::F16,
+        // Paged: token b's table row is block_table + slot_ids[b] * max_blocks (pass slot_kv_bytes = 0).
+        const int32_t* block_table = nullptr, int max_blocks = 0);
+
+// Paged K/V copy-on-write: rows [0, n_rows) of block src_blk -> dst_blk in K and V of n_layers layers (device
+// arrays of the layers' pool bases), one launch.
+void launch_kv_copy_block(uint8_t* const* d_k_ptrs, uint8_t* const* d_v_ptrs, int n_layers, int src_blk, int dst_blk,
+                          int n_rows, size_t kv_row_bytes, cudaStream_t stream);
 
 // Multi-sequence decode form of launch_conv_residual_add: row b advances the conv state of sequence slot_ids[b]
 // (conv_state + slot_ids[b] * slot_stride) by one step. Grid (ceil(n_embd / 256), n_tokens).
@@ -239,7 +249,8 @@ void launch_inkling2_flash_attn(
         int max_ctx_hint, int cache_len,
         bool is_swa, int n_swa,
         int n_head, int n_head_kv, int head_dim, int n_rel, int n_extent,
-        cudaStream_t stream, KVCacheType kv_type = KVCacheType::F16);
+        cudaStream_t stream, KVCacheType kv_type = KVCacheType::F16,
+        const int32_t* block_table = nullptr, int max_blocks = 0); // paged: one sequence's table row
 
 // GQA attention with fused split-combine (atomic ticket in split_counter[n_tokens * n_head],
 // share_kv: one CTA serves all query heads of a kv head (long context), else one head per CTA;
@@ -283,7 +294,8 @@ bool launch_attn_prefill_tiled(
         const void* K_cache, const void* V_cache, const float* rel_bias,
         const float* gate, int64_t gate_stride, float* out_f32, block_q8_1* out_q8,
         const int32_t* d_pos, int64_t n_tokens, int cache_len, bool is_swa, int n_swa,
-        int n_head, int n_head_kv, int n_extent, cudaStream_t stream, KVCacheType kv_type = KVCacheType::F16);
+        int n_head, int n_head_kv, int n_extent, cudaStream_t stream, KVCacheType kv_type = KVCacheType::F16,
+        const int32_t* block_table = nullptr, int max_blocks = 0); // paged: one sequence's table row
 
 void launch_attn_gqa_gated(
         const float* Q, const float* R, const float* sinks,
@@ -296,7 +308,9 @@ void launch_attn_gqa_gated(
         int n_head, int n_head_kv, int n_extent,
         cudaStream_t stream, const AttnSplitPolicy& policy = AttnSplitPolicy{},
         // Multi-sequence decode: token t reads the cache of sequence d_slot_ids[t] at K/V_cache + id * slot_kv_bytes.
-        const int32_t* d_slot_ids = nullptr, int64_t slot_kv_bytes = 0, KVCacheType kv_type = KVCacheType::F16);
+        const int32_t* d_slot_ids = nullptr, int64_t slot_kv_bytes = 0, KVCacheType kv_type = KVCacheType::F16,
+        // Paged: the table row of the sequence (with d_slot_ids: block_table + d_slot_ids[t] * max_blocks).
+        const int32_t* block_table = nullptr, int max_blocks = 0);
 
 // moe.cu
 void launch_moe_router_topk(

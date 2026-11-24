@@ -13,6 +13,7 @@
 #include "inkling/server_metrics.hpp"
 #include "inkling/tokenizer.hpp"
 #include "test_logprobs.hpp"
+#include "test_paged_kv.hpp"
 #include "test_prefix_plan.hpp"
 #include "test_server_auth.hpp"
 #include "test_server_metrics.hpp"
@@ -1050,6 +1051,8 @@ int main(int argc, char** argv) {
     test_logprobs(tok, check);
     std::printf("[prefix checkpoint planning]\n");
     test_prefix_plan(check);
+    std::printf("[paged K/V block manager]\n");
+    test_paged_kv(check);
 
     {
         std::printf("[chat logprobs & channel integration]\n");

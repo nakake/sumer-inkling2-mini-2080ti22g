@@ -12,6 +12,15 @@
 namespace inkling {
 namespace cuda {
 
+// Cache row of logical position pos. Contiguous caches: the position (full) or its ring slot (SWA). Paged caches
+// (slot_bt = the sequence's block table row, include/inkling/paged_kv.hpp): 16-row blocks, SWA tables are rings of
+// max_blocks entries.
+__device__ __forceinline__ int kv_phys_row(int pos, int cache_len, bool is_swa, const int32_t* slot_bt, int max_blocks) {
+    if (!slot_bt) return is_swa ? (pos % cache_len) : pos;
+    const int blk_idx = is_swa ? ((pos >> 4) % max_blocks) : (pos >> 4);
+    return (slot_bt[blk_idx] << 4) + (pos & 15);
+}
+
 __device__ __forceinline__ float warp_reduce_min(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) v = fminf(v, __shfl_xor_sync(0xffffffff, v, offset));

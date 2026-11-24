@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "gguf.hpp"
+#include "paged_kv.hpp"
 #include "tokenizer.hpp"
 #include "types.hpp"
 #include "weights.hpp"
@@ -9,6 +10,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -40,6 +42,13 @@ struct EngineOptions {
     // Element format of the main K/V cache (the DSpark draft keeps its own FP16 cache). F16 is bit-exact with the
     // engine before quantized caches existed; INT8 / INT4 hold 1.9x / 3.2x the tokens per byte.
     KVCacheType kv_type = KVCacheType::F16;
+    // Paged K/V (paged_kv.hpp): every layer's rows live in one pool of 16-row blocks shared by all slots instead of
+    // a fixed [max_batch][max_context] region, and prompt prefixes are shared between slots on the GPU
+    // (paged_register_prefix / paged_restore_prefix). Off keeps the contiguous caches exactly as before.
+    bool paged_kv = false;
+    // Pool size: 0 sizes it from the free VRAM after every other allocation (minus a 512 MiB margin), capped at what
+    // max_batch full-length sequences need.
+    int kv_pool_mb = 0;
 
     // Optional steering vector (loads raw float32 [n_embd] or 1D .npy float32/float16)
     std::string steering_vec_path;
@@ -82,16 +91,6 @@ struct PrefillSegment {
     int n_tokens = 0;
     bool want_last_logits = false;
     const std::vector<EmbedOverride>* overrides = nullptr; // offsets relative to this segment's tokens
-};
-
-struct ImageSpanTag {
-    int offset = 0;
-    int n_tokens = 0;
-    uint64_t hash0 = 0;
-    uint64_t hash1 = 0;
-    bool operator==(const ImageSpanTag& o) const {
-        return offset == o.offset && n_tokens == o.n_tokens && hash0 == o.hash0 && hash1 == o.hash1;
-    }
 };
 
 struct PrefixCheckpoint {
@@ -212,6 +211,32 @@ public:
     void snapshot_conv_slot(int slot);
     bool kept_kv_intact_slot(int slot, int L, int max_written_pos) const;
     size_t kv_cache_bytes() const { return kv_cache_bytes_; }
+
+    // ---- Paged K/V (EngineOptions::paged_kv) ----
+    bool is_paged_kv() const { return paged_ != nullptr; }
+    PagedKVStats paged_kv_stats() const;
+    // Blocks a request with cached_tokens restored from the prefix cache needs for its prompt plus a little decode
+    // headroom fit in the free + evictable blocks.
+    bool paged_can_admit(int prompt_tokens, int cached_tokens) const;
+    // New blocks the slot needs to reach target_pos (copy-on-write included) / a not yet admitted sequence needs.
+    PagedBlockNeed paged_need_to_reach(int slot, int target_pos) const;
+    PagedBlockNeed paged_need_fresh(int cached_tokens, int target_pos) const;
+    // need fits in the free + evictable blocks; blocks of the entry keep_tokens / keep_tags would restore excluded.
+    bool paged_can_allocate(const PagedBlockNeed& need, const std::vector<int32_t>* keep_tokens = nullptr,
+                            const std::vector<ImageSpanTag>* keep_tags = nullptr) const;
+    // Length of the longest registered strict prefix of tokens (no LRU / stats side effects).
+    int paged_match_prefix(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) const;
+    bool paged_has_prefix(const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags) const;
+    // Maps the longest matching prefix's blocks into the (reset) slot and restores its short-conv state; returns
+    // the restored length (0: miss). No K/V bytes move.
+    int paged_restore_prefix(int slot, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags);
+    // Registers tokens[0, len) of a slot sitting at position len: references its blocks and snapshots the
+    // short-conv state to pinned host memory. No K/V bytes move. False if already registered.
+    bool paged_register_prefix(int slot, const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags);
+    bool paged_check_invariants(std::string* why = nullptr) const;
+    void paged_clear_prefixes();
+    int paged_swa_ring_blocks() const { return paged_swa_ring_; }
+    size_t conv_state_bytes() const { return conv_slab_bytes_; } // one slot's short-conv state
     KVCacheType kv_type() const { return opts_.kv_type; }
     size_t kv_row_bytes() const { return kv_row_bytes_; }
     int swa_cache_len() const { return swa_cache_len_; }
@@ -453,6 +478,33 @@ private:
     // Calls fn(kv_state, first_pos, n_pos, slot0) for each contiguous slot run of the positions a checkpoint at
     // position L keeps.
     template <typename Fn> void for_each_kept_run(int L, Fn&& fn) const;
+    // Paged form: fn(kv_state, first_pos, n_pos, pool_row) per run inside one block of the slot.
+    template <typename Fn> void for_each_kept_run_paged(int slot, int L, Fn&& fn) const;
+
+    // Paged K/V state (nullptr when contiguous).
+    std::unique_ptr<PagedKVManager> paged_;
+    int paged_max_full_blocks_ = 0;        // block table width of full layers (ceil(max_context / 16))
+    int paged_swa_ring_ = 0;               // block table width of SWA layers
+    int n_full_layers_ = 0, n_swa_layers_ = 0;
+    int32_t* d_full_bt_ = nullptr;         // [max_batch][paged_max_full_blocks_]
+    int32_t* d_swa_bt_ = nullptr;          // [max_batch][paged_swa_ring_]
+    uint8_t** d_full_kv_ptrs_ = nullptr;   // [2][n_full_layers_] pool bases (K then V), copy-on-write kernel
+    uint8_t** d_swa_kv_ptrs_ = nullptr;    // [2][n_swa_layers_]
+    static constexpr int kTableStages = 4;
+    int32_t* h_bt_stage_[kTableStages] = {}; // pinned staging for table uploads, reused once its event completed
+    cudaEvent_t bt_stage_ev_[kTableStages] = {};
+    int bt_stage_next_ = 0;
+    std::vector<CowCopyOp> cow_ops_;
+    std::unordered_map<uint64_t, PinnedBytes> paged_conv_; // prefix entry id -> short-conv snapshot
+    std::vector<PinnedBytes> paged_conv_spare_;
+    void init_paged_pools();
+    // Maps blocks for [pos, pos + n) of a slot and queues the copy-on-write launches (tables not uploaded yet).
+    void paged_prepare(int slot, int pos, int n);
+    void paged_upload_tables();
+    const int32_t* paged_table(bool is_swa, int slot) const {
+        return is_swa ? d_swa_bt_ + static_cast<size_t>(slot) * paged_swa_ring_
+                      : d_full_bt_ + static_cast<size_t>(slot) * paged_max_full_blocks_;
+    }
     int decode_hint_ = 0; // decode_batch: largest position + 1 (attention plan of the fallback kernel)
 };
 

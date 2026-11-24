@@ -41,7 +41,8 @@ __global__ void k_inkling2_flash_attn_split(
         int n_head,
         int n_head_kv,
         int n_extent,
-        int n_splits) {
+        int n_splits,
+        const int32_t* __restrict__ block_table, int max_blocks) {
     // Grid: (n_head, n_splits, n_tokens)
     const int h = blockIdx.x;
     const int split_id = blockIdx.y;
@@ -87,7 +88,7 @@ __global__ void k_inkling2_flash_attn_split(
     const int64_t kv_data = kv_data_bytes_per_row(KV_T, static_cast<int64_t>(n_head_kv) * HEAD_DIM);
 
     for (int32_t pos_k = j0 + warp; pos_k < j1; pos_k += nwarps) {
-        const int32_t slot = is_swa ? (pos_k % cache_len) : pos_k;
+        const int32_t slot = kv_phys_row(pos_k, cache_len, is_swa, block_table, max_blocks);
         const uint8_t* Kr = K_cache + static_cast<int64_t>(slot) * kv_row;
         const uint8_t* Vr = V_cache + static_cast<int64_t>(slot) * kv_row;
 
@@ -210,7 +211,8 @@ __global__ void k_inkling2_flash_attn_generic(
         float* __restrict__ out,
         const int32_t* __restrict__ d_pos,
         int cache_len, bool is_swa, int n_swa,
-        int n_head, int n_head_kv, int head_dim, int n_rel, int n_extent) {
+        int n_head, int n_head_kv, int head_dim, int n_rel, int n_extent,
+        const int32_t* __restrict__ block_table, int max_blocks) {
     const int h = blockIdx.x;
     const int64_t t = blockIdx.y;
     const int hk = h / (n_head / n_head_kv);
@@ -239,7 +241,7 @@ __global__ void k_inkling2_flash_attn_generic(
     const int64_t kv_data = kv_data_bytes_per_row(KV_T, static_cast<int64_t>(n_head_kv) * head_dim);
 
     for (int32_t pos_k = k_start; pos_k < k_end; ++pos_k) {
-        const int32_t slot = is_swa ? (pos_k % cache_len) : pos_k;
+        const int32_t slot = kv_phys_row(pos_k, cache_len, is_swa, block_table, max_blocks);
         const uint8_t* Kr = K_cache + static_cast<int64_t>(slot) * kv_row;
         const uint8_t* Vr = V_cache + static_cast<int64_t>(slot) * kv_row;
 
@@ -298,7 +300,9 @@ __host__ __device__ inline int attn_policy_splits(const AttnSplitPolicy& p, int 
     return s > cap ? cap : s;
 }
 
-template <int G, bool SLOTS, KVCacheType KV_T>
+// PAGED: rows come from a block table (kv_phys_row); a separate instantiation so the contiguous kernels keep their
+// code and register allocation.
+template <int G, bool SLOTS, KVCacheType KV_T, bool PAGED>
 __global__ void __launch_bounds__(128) k_attn_gqa(
         const float* __restrict__ Q,
         const float* __restrict__ R,
@@ -315,7 +319,8 @@ __global__ void __launch_bounds__(128) k_attn_gqa(
         const int32_t* __restrict__ d_pos,
         int cache_len, bool is_swa, int n_swa,
         int n_head, int n_head_kv, int n_extent, int n_splits_grid,
-        AttnSplitPolicy policy, const int32_t* __restrict__ slot_ids, int64_t slot_kv_bytes) {
+        AttnSplitPolicy policy, const int32_t* __restrict__ slot_ids, int64_t slot_kv_bytes,
+        const int32_t* __restrict__ block_table, int max_blocks) {
     constexpr int HD = 128;
     constexpr int NGRP = 16;
     // G = heads handled by this CTA (all heads of one kv head, or 1 at short context for more CTAs)
@@ -330,7 +335,9 @@ __global__ void __launch_bounds__(128) k_attn_gqa(
     const int sl = lane & 7;
 
     const int32_t pos_q = d_pos[t];
-    if constexpr (SLOTS && KV_T == KVCacheType::F16) {
+    if constexpr (PAGED) {
+        if constexpr (SLOTS) block_table += slot_ids[t] * max_blocks;
+    } else if constexpr (SLOTS && KV_T == KVCacheType::F16) {
         // Offset in halves, as before quantized caches: the byte form costs this instantiation 8 registers.
         const int64_t off = slot_ids[t] * (slot_kv_bytes >> 1);
         K_cache = reinterpret_cast<const uint8_t*>(reinterpret_cast<const half*>(K_cache) + off);
@@ -408,7 +415,9 @@ __global__ void __launch_bounds__(128) k_attn_gqa(
     for (int32_t pkw = j0 + warp * 4; pkw < j1; pkw += NGRP) {
         const bool valid = (pkw + (lane >> 3)) < j1;
         const int32_t pk = valid ? (pkw + (lane >> 3)) : j0;
-        const int32_t slot = is_swa ? (pk % cache_len) : pk;
+        int32_t slot;
+        if constexpr (PAGED) slot = kv_phys_row(pk, cache_len, is_swa, block_table, max_blocks);
+        else slot = is_swa ? (pk % cache_len) : pk;
         float kf[16], vf[16];
         float2 ksm = make_float2(1.0f, 0.0f), vsm = ksm; // quantized: (scale, min) of the codes in kf / vf
         if constexpr (KV_T == KVCacheType::F16) {
@@ -619,14 +628,16 @@ void launch_attn_gqa_gated(
         int cache_len, bool is_swa, int n_swa,
         int n_head, int n_head_kv, int n_extent,
         cudaStream_t stream, const AttnSplitPolicy& policy, const int32_t* d_slot_ids, int64_t slot_kv_bytes,
-        KVCacheType kv_type) {
+        KVCacheType kv_type, const int32_t* block_table, int max_blocks) {
     const int G = share_kv ? n_head / n_head_kv : 1;
     dim3 grid(static_cast<unsigned int>(n_head / G), static_cast<unsigned int>(n_splits), static_cast<unsigned int>(n_tokens));
     const uint8_t* Kc = static_cast<const uint8_t*>(K_cache);
     const uint8_t* Vc = static_cast<const uint8_t*>(V_cache);
-#define INK_ATTN_GQA_T(GG, T) (d_slot_ids ? k_attn_gqa<GG, true, T> : k_attn_gqa<GG, false, T>)<<<grid, 128, 0, stream>>>(Q, R, sinks, Kc, Vc, rel_bias, gate, gate_stride, \
+#define INK_ATTN_GQA_T(GG, T) (block_table ? (d_slot_ids ? k_attn_gqa<GG, true, T, true> : k_attn_gqa<GG, false, T, true>) \
+                                           : (d_slot_ids ? k_attn_gqa<GG, true, T, false> : k_attn_gqa<GG, false, T, false>)) \
+        <<<grid, 128, 0, stream>>>(Q, R, sinks, Kc, Vc, rel_bias, gate, gate_stride, \
         out_f32, out_q8, split_partial, split_meta, split_counter, d_pos, cache_len, is_swa, n_swa, n_head, n_head_kv, n_extent, n_splits, policy, \
-        d_slot_ids, slot_kv_bytes)
+        d_slot_ids, slot_kv_bytes, block_table, max_blocks)
 #define INK_ATTN_GQA(GG) \
     switch (kv_type) { \
         case KVCacheType::F16: INK_ATTN_GQA_T(GG, KVCacheType::F16); break; \
@@ -672,13 +683,14 @@ __device__ __forceinline__ void tq_split(float a, float b, uint32_t& hi, uint32_
     lo = tq_pack(a - hf.x, b - hf.y);
 }
 
-template <int G, KVCacheType KV_T>
+template <int G, KVCacheType KV_T, bool PAGED>
 __global__ void __launch_bounds__(G * 32) k_attn_prefill_tiled(
         const float* __restrict__ Q, const float* __restrict__ R, const float* __restrict__ sinks,
         const uint8_t* __restrict__ K_cache, const uint8_t* __restrict__ V_cache, const float* __restrict__ rel_bias,
         const float* __restrict__ gate, int64_t gate_stride, float* __restrict__ out_f32,
         const int32_t* __restrict__ d_pos, int n_tokens,
-        int cache_len, bool is_swa, int n_swa, int n_head, int n_head_kv, int n_extent) {
+        int cache_len, bool is_swa, int n_swa, int n_head, int n_head_kv, int n_extent,
+        const int32_t* __restrict__ block_table, int max_blocks) {
     constexpr int HD = 128;
     __shared__ __align__(16) half sK[kTqKeys * kTqLd];
     __shared__ __align__(16) half sV[kTqKeys * kTqLd];
@@ -727,7 +739,9 @@ __global__ void __launch_bounds__(G * 32) k_attn_prefill_tiled(
         for (int i = threadIdx.x; i < kTqKeys * 16; i += G * 32) {
             const int r = i >> 4, c = (i & 15) * 8;
             const int32_t pk = min(k0 + r, k_hi);
-            const int32_t slot = is_swa ? (pk % cache_len) : pk;
+            int32_t slot;
+            if constexpr (PAGED) slot = kv_phys_row(pk, cache_len, is_swa, block_table, max_blocks);
+            else slot = is_swa ? (pk % cache_len) : pk;
             if constexpr (KV_T == KVCacheType::F16) {
                 const half* Kh = reinterpret_cast<const half*>(K_cache);
                 const half* Vh = reinterpret_cast<const half*>(V_cache);
@@ -859,7 +873,8 @@ bool launch_attn_prefill_tiled(
         const void* K_cache, const void* V_cache, const float* rel_bias,
         const float* gate, int64_t gate_stride, float* out_f32, block_q8_1* out_q8,
         const int32_t* d_pos, int64_t n_tokens, int cache_len, bool is_swa, int n_swa,
-        int n_head, int n_head_kv, int n_extent, cudaStream_t stream, KVCacheType kv_type) {
+        int n_head, int n_head_kv, int n_extent, cudaStream_t stream, KVCacheType kv_type,
+        const int32_t* block_table, int max_blocks) {
     if (n_tokens <= 0 || !attn_gqa_supported(n_head, n_head_kv, 128, 16)) return false;
     // float2 gate loads need an even stride
     if (gate && (gate_stride & 1)) return false;
@@ -867,8 +882,10 @@ bool launch_attn_prefill_tiled(
     dim3 grid(static_cast<unsigned int>(n_head_kv), static_cast<unsigned int>((n_tokens + kTqTok - 1) / kTqTok));
     const uint8_t* Kc = static_cast<const uint8_t*>(K_cache);
     const uint8_t* Vc = static_cast<const uint8_t*>(V_cache);
-#define INK_ATTN_TILED_T(GG, T) k_attn_prefill_tiled<GG, T><<<grid, GG * 32, 0, stream>>>(Q, R, sinks, Kc, Vc, rel_bias, \
-        gate, gate_stride, out_f32, d_pos, static_cast<int>(n_tokens), cache_len, is_swa, n_swa, n_head, n_head_kv, n_extent)
+#define INK_ATTN_TILED_T(GG, T) (block_table ? k_attn_prefill_tiled<GG, T, true> : k_attn_prefill_tiled<GG, T, false>) \
+        <<<grid, GG * 32, 0, stream>>>(Q, R, sinks, Kc, Vc, rel_bias, \
+        gate, gate_stride, out_f32, d_pos, static_cast<int>(n_tokens), cache_len, is_swa, n_swa, n_head, n_head_kv, n_extent, \
+        block_table, max_blocks)
 #define INK_ATTN_TILED(GG) \
     switch (kv_type) { \
         case KVCacheType::F16: INK_ATTN_TILED_T(GG, KVCacheType::F16); break; \
@@ -898,7 +915,7 @@ void launch_inkling2_flash_attn(
         int max_ctx_hint, int cache_len,
         bool is_swa, int n_swa,
         int n_head, int n_head_kv, int head_dim, int n_rel, int n_extent,
-        cudaStream_t stream, KVCacheType kv_type) {
+        cudaStream_t stream, KVCacheType kv_type, const int32_t* block_table, int max_blocks) {
     if (kv_type != KVCacheType::F16 && head_dim % kKVQuantGroup != 0) {
         throw std::runtime_error("launch_inkling2_flash_attn: quantized K/V needs head_dim % 32 == 0");
     }
@@ -919,7 +936,7 @@ void launch_inkling2_flash_attn(
                   static_cast<unsigned int>(n_tokens));
 #define INK_FA_SPLIT(T) k_inkling2_flash_attn_split<128, 16, THREADS, T><<<grid, THREADS, 0, stream>>>( \
             Q, R, sinks, Kc, Vc, rel_bias, out, split_partial, split_meta, d_pos, n_tokens, cache_len, \
-            is_swa, n_swa, n_head, n_head_kv, n_extent, n_splits)
+            is_swa, n_swa, n_head, n_head_kv, n_extent, n_splits, block_table, max_blocks)
         switch (kv_type) {
             case KVCacheType::F16: INK_FA_SPLIT(KVCacheType::F16); break;
             case KVCacheType::INT8: INK_FA_SPLIT(KVCacheType::INT8); break;
@@ -935,7 +952,8 @@ void launch_inkling2_flash_attn(
         dim3 grid(static_cast<unsigned int>(n_head), static_cast<unsigned int>(n_tokens));
         size_t smem = static_cast<size_t>(head_dim + 4) * sizeof(float);
 #define INK_FA_GENERIC(T) k_inkling2_flash_attn_generic<T><<<grid, 128, smem, stream>>>( \
-            Q, R, sinks, Kc, Vc, rel_bias, out, d_pos, cache_len, is_swa, n_swa, n_head, n_head_kv, head_dim, n_rel, n_extent)
+            Q, R, sinks, Kc, Vc, rel_bias, out, d_pos, cache_len, is_swa, n_swa, n_head, n_head_kv, head_dim, n_rel, n_extent, \
+            block_table, max_blocks)
         switch (kv_type) {
             case KVCacheType::F16: INK_FA_GENERIC(KVCacheType::F16); break;
             case KVCacheType::INT8: INK_FA_GENERIC(KVCacheType::INT8); break;

@@ -3131,6 +3131,286 @@ int main() {
                            "slot_range=%d untouched=%d %s\n", dup, big, nul, oob, emp, rng, untouched, pass_fail(vok));
                 }
             }
+
+            // (q) Paged K/V: the same work on a contiguous engine and on a paged one (pool of 16-row blocks, block
+            //     tables) must give bitwise equal logits and tokens in every K/V format, for chunked prefill past the
+            //     SWA window (old SWA blocks recycled, ring wrap at unaligned chunk starts), packed prefill and
+            //     decode_batch across block boundaries. GPU prefix sharing restores a non-aligned prefix into several
+            //     slots without copying K/V (copy-on-write of the partial tail block) and must match independent
+            //     uncached runs bit for bit, with every block reference returned after reset_slot.
+            {
+                auto argmax = [](const std::vector<float>& v) {
+                    return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
+                };
+                auto make_prompt = [&](int n, int salt) {
+                    std::vector<int32_t> p;
+                    for (int i = 0; static_cast<int>(p.size()) < n; ++i) p.push_back(toks[(i * (salt + 1) + salt * 7) % toks.size()]);
+                    return p;
+                };
+                auto bit_eq = [](const std::vector<float>& a, const std::vector<float>& b) {
+                    return !a.empty() && a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+                };
+                // Scenario: slot 1 prefills 1700 tokens in unaligned chunks (crosses n_swa = 1024 and the ring), slot 3
+                // 1015 tokens, slots 0 / 2 packed together; then 40 greedy decode_batch steps over all four.
+                struct Run {
+                    std::vector<std::vector<float>> prefill_lg;
+                    std::vector<std::vector<int32_t>> gen;
+                    std::vector<std::vector<float>> last_rows;
+                    PagedKVStats st;
+                    bool inv = true;
+                };
+                auto scenario = [&](InklingEngine& e) {
+                    Run r;
+                    const std::vector<int32_t> p1 = make_prompt(1700, 1), p3 = make_prompt(1015, 3);
+                    const std::vector<int32_t> p0 = make_prompt(77, 5), p2 = make_prompt(150, 6);
+                    e.reset();
+                    const int ch1[] = {300, 512, 77, 512, 299};
+                    std::vector<float> lg;
+                    int off = 0;
+                    for (int n : ch1) {
+                        e.prefill_slot_chunk(1, p1.data() + off, n, off + n == 1700 ? &lg : nullptr);
+                        off += n;
+                    }
+                    r.prefill_lg.push_back(lg);
+                    e.prefill_slot_chunk(3, p3.data(), 509, nullptr);
+                    e.prefill_slot_chunk(3, p3.data() + 509, 506, &lg);
+                    r.prefill_lg.push_back(lg);
+                    std::vector<std::vector<float>> plg;
+                    e.prefill_slots_packed({{2, p2.data(), 150, true}, {0, p0.data(), 77, true}}, &plg);
+                    r.prefill_lg.insert(r.prefill_lg.end(), plg.begin(), plg.end());
+                    std::vector<int> sl = {3, 0, 2, 1};
+                    std::vector<int32_t> cur = {argmax(r.prefill_lg[1]), argmax(r.prefill_lg[3]), argmax(r.prefill_lg[2]), argmax(r.prefill_lg[0])};
+                    r.gen.assign(4, {});
+                    for (int step = 0; step < 40; ++step) {
+                        std::vector<int32_t> out;
+                        std::vector<bool> want(4, step == 39);
+                        std::vector<std::vector<float>> rows;
+                        e.decode_batch(sl, cur, std::vector<SamplerParams>(4), out, &want, &rows);
+                        if (step == 39) r.last_rows = rows;
+                        for (int i = 0; i < 4; ++i) r.gen[i].push_back(out[i]);
+                        cur = out;
+                    }
+                    r.st = e.paged_kv_stats();
+                    std::string why;
+                    r.inv = e.paged_check_invariants(&why);
+                    if (!r.inv) printf("  invariants: %s\n", why.c_str());
+                    return r;
+                };
+                for (KVCacheType kvt : kAllKV) {
+                    EngineOptions ceo;
+                    ceo.max_context = 2048;
+                    ceo.max_batch = 4;
+                    ceo.kv_type = kvt;
+                    Run rc, rp;
+                    {
+                        InklingEngine ec(mw, ceo);
+                        rc = scenario(ec);
+                    }
+                    EngineOptions peo = ceo;
+                    peo.paged_kv = true;
+                    peo.kv_pool_mb = 768;
+                    {
+                        InklingEngine ep(mw, peo);
+                        rp = scenario(ep);
+                    }
+                    bool pf = rc.prefill_lg.size() == rp.prefill_lg.size();
+                    for (size_t i = 0; pf && i < rc.prefill_lg.size(); ++i) pf &= bit_eq(rc.prefill_lg[i], rp.prefill_lg[i]);
+                    bool dec = rc.gen == rp.gen && rc.last_rows.size() == 4;
+                    for (size_t i = 0; dec && i < 4; ++i) dec &= bit_eq(rc.last_rows[i], rp.last_rows[i]);
+                    // 1740 positions -> 109 full blocks for slot 1; SWA keeps <= ring blocks per slot.
+                    const bool used = rp.st.full_used == kv_blocks_for(1740) + kv_blocks_for(1055) + kv_blocks_for(117) + kv_blocks_for(190) &&
+                                      rp.st.swa_used <= 4 * paged_swa_ring_blocks(mc.n_swa, 512) && rp.st.swa_used < rp.st.full_used;
+                    printf("[Test paged K/V vs contiguous kv=%s (chunks 300/512/77/512/299 to 1700, 1015, packed 150+77, 40 decode steps)] "
+                           "prefill bitwise=%d decode bitwise=%d blocks full=%d swa=%d of %d/%d invariants=%d %s\n",
+                           kv_cache_type_name(kvt), (int)pf, (int)dec, rp.st.full_used, rp.st.swa_used, rp.st.full_total,
+                           rp.st.swa_total, (int)rp.inv, pass_fail(pf && dec && used && rp.inv));
+                }
+
+                // GPU prefix sharing + copy-on-write: prefix P (non-aligned length) prefilled in slot 0 and registered,
+                // restored into slots 1..3 with different suffixes; every logit row and decoded token must equal an
+                // uncached run of the same tokens (same chunking of P) on a contiguous engine.
+                struct ShareCase {
+                    KVCacheType kvt;
+                    int plen;
+                };
+                const ShareCase share_cases[] = {{KVCacheType::F16, 58}, {KVCacheType::F16, 634}, {KVCacheType::INT8, 634},
+                                                 {KVCacheType::INT4, 634}};
+                for (const ShareCase& sc : share_cases) {
+                    const std::vector<int32_t> P = make_prompt(sc.plen, 11);
+                    std::vector<std::vector<int32_t>> full(4);
+                    for (int q = 0; q < 4; ++q) {
+                        full[q] = P;
+                        const std::vector<int32_t> suf = make_prompt(22 + q, 20 + q);
+                        full[q].insert(full[q].end(), suf.begin(), suf.end());
+                    }
+                    auto prefill_P = [&](InklingEngine& e, int slot) {
+                        for (int off = 0; off < sc.plen; off += 256) e.prefill_slot_chunk(slot, P.data() + off, std::min(256, sc.plen - off));
+                    };
+                    auto decode_all = [&](InklingEngine& e, std::vector<int32_t> cur, std::vector<std::vector<int32_t>>& gen) {
+                        gen.assign(4, {});
+                        for (int step = 0; step < 20; ++step) {
+                            std::vector<int32_t> out;
+                            e.decode_batch({0, 1, 2, 3}, cur, std::vector<SamplerParams>(4), out);
+                            for (int q = 0; q < 4; ++q) gen[q].push_back(out[q]);
+                            cur = out;
+                        }
+                    };
+                    EngineOptions ceo;
+                    ceo.max_context = 2048;
+                    ceo.max_batch = 4;
+                    ceo.kv_type = sc.kvt;
+                    std::vector<std::vector<float>> ref_lg(4);
+                    std::vector<std::vector<int32_t>> ref_gen;
+                    {
+                        InklingEngine ec(mw, ceo);
+                        std::vector<int32_t> cur(4);
+                        for (int q = 0; q < 4; ++q) {
+                            ec.reset_slot(q);
+                            prefill_P(ec, q);
+                            ec.prefill_slot_chunk(q, full[q].data() + sc.plen, 22 + q, &ref_lg[q]);
+                            cur[q] = argmax(ref_lg[q]);
+                        }
+                        decode_all(ec, cur, ref_gen);
+                    }
+                    EngineOptions peo = ceo;
+                    peo.paged_kv = true;
+                    peo.kv_pool_mb = 512;
+                    InklingEngine ep(mw, peo);
+                    std::vector<std::vector<float>> lg(4);
+                    std::vector<int32_t> cur(4);
+                    prefill_P(ep, 0);
+                    const bool reg = ep.paged_register_prefix(0, full[0], sc.plen, {});
+                    const bool reg_again = ep.paged_register_prefix(0, full[0], sc.plen, {});
+                    const PagedKVStats st_reg = ep.paged_kv_stats();
+                    int restored = 0;
+                    for (int q = 1; q < 4; ++q) {
+                        ep.reset_slot(q);
+                        restored += ep.paged_restore_prefix(q, full[q], {}) == sc.plen;
+                    }
+                    const PagedKVStats st_res = ep.paged_kv_stats();
+                    // the suffixes: slot 0 alone, slots 1..3 packed (copy-on-write of the shared tail in both paths)
+                    ep.prefill_slot_chunk(0, full[0].data() + sc.plen, 22, &lg[0]);
+                    std::vector<std::vector<float>> plg;
+                    ep.prefill_slots_packed({{1, full[1].data() + sc.plen, 23, true}}, &plg);
+                    lg[1] = plg[0];
+                    ep.prefill_slot_chunk(2, full[2].data() + sc.plen, 24, &lg[2]);
+                    ep.prefill_slot_chunk(3, full[3].data() + sc.plen, 25, &lg[3]);
+                    const PagedKVStats st_cow = ep.paged_kv_stats();
+                    for (int q = 0; q < 4; ++q) cur[q] = argmax(lg[q]);
+                    std::vector<std::vector<int32_t>> gen;
+                    decode_all(ep, cur, gen);
+                    bool bit = true;
+                    for (int q = 0; q < 4; ++q) bit &= bit_eq(ref_lg[q], lg[q]);
+                    const bool tok_eq = gen == ref_gen;
+                    // nothing allocated by the restores; one copy per pool per writer of the shared tail
+                    const bool zero_copy = restored == 3 && st_res.full_used == st_reg.full_used && st_res.swa_used == st_reg.swa_used;
+                    const uint64_t want_cow = (sc.plen % 16) ? 8 : 0;
+                    const bool cow_ok = st_cow.cow_copies == want_cow;
+                    for (int q = 0; q < 4; ++q) ep.reset_slot(q);
+                    const PagedKVStats st_end = ep.paged_kv_stats();
+                    std::string why;
+                    const bool inv = ep.paged_check_invariants(&why);
+                    const bool no_leak = inv && st_end.full_used == 0 && st_end.swa_used == 0 &&
+                                         st_end.full_cached == kv_blocks_for(sc.plen) && st_end.prefix_entries == 1;
+                    ep.paged_clear_prefixes();
+                    const PagedKVStats st_clr = ep.paged_kv_stats();
+                    const bool cleared = st_clr.full_cached == 0 && st_clr.swa_cached == 0 && ep.paged_check_invariants();
+                    printf("[Test paged prefix sharing kv=%s (P=%d restored into 3 slots, suffixes 22-25, 20 decode steps)] "
+                           "logits bitwise=%d tokens=%d zero_copy_restore=%d cow=%llu refs_after_reset_ok=%d%s %s\n",
+                           kv_cache_type_name(sc.kvt), sc.plen, (int)bit, (int)tok_eq, (int)zero_copy,
+                           (unsigned long long)st_cow.cow_copies, (int)no_leak, inv ? "" : (" (" + why + ")").c_str(),
+                           pass_fail(reg && !reg_again && bit && tok_eq && zero_copy && cow_ok && no_leak && cleared));
+                }
+
+                // Host checkpoints still work on a paged engine (rows gathered / scattered through the block table).
+                {
+                    EngineOptions peo;
+                    peo.max_context = 2048;
+                    peo.max_batch = 2;
+                    peo.paged_kv = true;
+                    peo.kv_pool_mb = 512;
+                    InklingEngine ep(mw, peo);
+                    const std::vector<int32_t> p = make_prompt(1300, 4);
+                    std::vector<float> direct, restored;
+                    ep.prefill_slot_chunk(0, p.data(), 512);
+                    ep.prefill_slot_chunk(0, p.data() + 512, 588);
+                    PrefixCheckpoint cp;
+                    ep.capture_checkpoint_slot(0, std::vector<int32_t>(p.begin(), p.begin() + 1100), cp);
+                    ep.prefill_slot_chunk(0, p.data() + 1100, 200, &direct);
+                    ep.reset_slot(0);
+                    ep.restore_checkpoint_slot(1, cp);
+                    ep.prefill_slot_chunk(1, p.data() + 1100, 200, &restored);
+                    std::string why;
+                    const bool inv = ep.paged_check_invariants(&why);
+                    printf("[Test paged host checkpoint L=1100 -> other slot, continue 200] bitwise=%d invariants=%d %s\n",
+                           (int)bit_eq(direct, restored), (int)inv, pass_fail(bit_eq(direct, restored) && inv));
+                }
+
+                // Small pool: cached prefixes are evicted (LRU) when one long sequence and three short ones need the
+                // blocks; results equal a contiguous engine and every block returns afterwards.
+                {
+                    EngineOptions ceo;
+                    ceo.max_context = 2048;
+                    ceo.max_batch = 4;
+                    ceo.kv_type = KVCacheType::INT8;
+                    const std::vector<int32_t> lp = make_prompt(1600, 9);
+                    std::vector<std::vector<int32_t>> sp(3);
+                    for (int q = 0; q < 3; ++q) sp[q] = make_prompt(100 + 30 * q, 30 + q);
+                    auto run = [&](InklingEngine& e, std::vector<std::vector<float>>& lgs, std::vector<std::vector<int32_t>>& gen) {
+                        lgs.assign(4, {});
+                        for (int off = 0; off < 1600; off += 512) {
+                            e.prefill_slot_chunk(0, lp.data() + off, std::min(512, 1600 - off), off + 512 >= 1600 ? &lgs[0] : nullptr);
+                        }
+                        for (int q = 0; q < 3; ++q) e.prefill_slot_chunk(q + 1, sp[q].data(), static_cast<int>(sp[q].size()), &lgs[q + 1]);
+                        std::vector<int32_t> cur(4);
+                        for (int q = 0; q < 4; ++q) cur[q] = argmax(lgs[q]);
+                        gen.assign(4, {});
+                        for (int step = 0; step < 24; ++step) {
+                            std::vector<int32_t> out;
+                            e.decode_batch({0, 1, 2, 3}, cur, std::vector<SamplerParams>(4), out);
+                            for (int q = 0; q < 4; ++q) gen[q].push_back(out[q]);
+                            cur = out;
+                        }
+                    };
+                    std::vector<std::vector<float>> lc, lpg;
+                    std::vector<std::vector<int32_t>> gc, gp;
+                    {
+                        InklingEngine ec(mw, ceo);
+                        run(ec, lc, gc);
+                    }
+                    EngineOptions peo = ceo;
+                    peo.paged_kv = true;
+                    peo.kv_pool_mb = 300; // ~180 blocks per pool: the run needs ~135 full, plus 114 cached -> evictions
+                    InklingEngine ep(mw, peo);
+                    const PagedKVStats st0 = ep.paged_kv_stats();
+                    // Fill the pool's cached part with prefixes of unrelated prompts.
+                    int registered = 0;
+                    for (int k = 0; k < 6; ++k) {
+                        const std::vector<int32_t> fp = make_prompt(300, 50 + k);
+                        ep.reset_slot(1);
+                        ep.prefill_slot_chunk(1, fp.data(), 300);
+                        registered += ep.paged_register_prefix(1, fp, 300, {});
+                    }
+                    ep.reset_slot(1);
+                    const PagedKVStats st1 = ep.paged_kv_stats();
+                    run(ep, lpg, gp);
+                    const PagedKVStats st2 = ep.paged_kv_stats();
+                    bool bit = true;
+                    for (int q = 0; q < 4; ++q) bit &= bit_eq(lc[q], lpg[q]);
+                    const bool tok_eq = gc == gp;
+                    const bool evicted = st2.prefix_entries < st1.prefix_entries;
+                    for (int q = 0; q < 4; ++q) ep.reset_slot(q);
+                    ep.paged_clear_prefixes();
+                    const PagedKVStats st3 = ep.paged_kv_stats();
+                    std::string why;
+                    const bool inv = ep.paged_check_invariants(&why);
+                    const bool clean = inv && st3.full_used == 0 && st3.swa_used == 0 && st3.full_cached == 0 && st3.swa_cached == 0;
+                    printf("[Test paged pool eviction kv=int8 (pool %d full / %d swa blocks, %d cached prefixes, 1600 + 3 short "
+                           "sequences)] entries %d -> %d, logits bitwise=%d tokens=%d no_leak=%d %s\n",
+                           st0.full_total, st0.swa_total, registered, st1.prefix_entries, st2.prefix_entries, (int)bit,
+                           (int)tok_eq, (int)clean, pass_fail(registered == 6 && evicted && bit && tok_eq && clean));
+                }
+            }
         }
     }
     // Host-side guards: shapes the kernels' fixed register arrays / launch shapes cannot take must throw before launch.

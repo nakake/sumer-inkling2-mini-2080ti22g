@@ -29,6 +29,11 @@ struct MetricsSnapshot {
     uint64_t speculative_accepted_tokens_total = 0, speculative_steps_total = 0;
     bool has_gpu_vram = false;
     uint64_t gpu_vram_used_bytes = 0, gpu_vram_total_bytes = 0;
+    // Paged K/V pool (16-token blocks): used = referenced by a running sequence, cached = held only by prefixes.
+    bool has_paged_kv = false;
+    uint64_t kv_blocks_used_full = 0, kv_blocks_used_swa = 0;
+    uint64_t kv_blocks_cached_full = 0, kv_blocks_cached_swa = 0;
+    uint64_t kv_blocks_total_full = 0, kv_blocks_total_swa = 0;
 };
 
 // Lock-free counters shared by all connection threads. Every stat is independent of the others, so relaxed
@@ -269,6 +274,25 @@ inline std::string render_prometheus(const MetricsSnapshot& s) {
     if (s.has_gpu_vram) {
         append_metric(out, "inkling_gpu_vram_used_bytes", "gauge", "GPU memory in use.", s.gpu_vram_used_bytes);
         append_metric(out, "inkling_gpu_vram_total_bytes", "gauge", "GPU memory capacity.", s.gpu_vram_total_bytes);
+    }
+    if (s.has_paged_kv) {
+        const struct {
+            const char* name;
+            const char* help;
+            uint64_t full, swa;
+        } pools[] = {
+            {"inkling_kv_blocks_used", "Paged K/V blocks referenced by running sequences.", s.kv_blocks_used_full, s.kv_blocks_used_swa},
+            {"inkling_kv_blocks_cached", "Paged K/V blocks held only by cached prefixes (evictable).", s.kv_blocks_cached_full, s.kv_blocks_cached_swa},
+            {"inkling_kv_blocks_total", "Paged K/V pool size in blocks.", s.kv_blocks_total_full, s.kv_blocks_total_swa},
+        };
+        for (const auto& p : pools) {
+            append_header(out, p.name, "gauge", p.help);
+            out.append(p.name).append("{pool=\"full\"} ");
+            append_value(out, p.full);
+            out.append("\n").append(p.name).append("{pool=\"swa\"} ");
+            append_value(out, p.swa);
+            out.append("\n");
+        }
     }
     return out;
 }

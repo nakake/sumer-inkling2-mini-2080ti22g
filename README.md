@@ -31,6 +31,7 @@ Mainline 形式（`inkling2_loop`）・Unsloth 形式（`inkling2` + `num_loops`
 - **連続バッチ処理（Stage 4B, `--max-batch N`, N ≤ 32）**: スロット毎に独立した KV（`[max_batch, cache_len, kv_dim]`）と short-conv 状態（`[max_batch, n_steps, …]`）を持ち、`decode_batch` で最大 32 系列を 1 フォワードでデコード。各行は自分の位置・スロットで QKV ポスト処理（`k_qkv_post_proj_slots`）、GQA attention（slot 対応 `k_attn_gqa`）、`Wo + attn_post_conv` / `MoE + ffn_post_conv`（slot 対応エピローグ）を行い、16 行までは `decode_step` とビット一致（4 系列同時 vs 単独で 96/96 トークン一致、temp 0.7 行を含む）。MoE は系列間でエキスパートを重複排除（1 エキスパート最大 4 トークンのエントリ、[moe.cu](src/kernels/moe.cu) `k_moe_route_groups`）。さらに `k_gemv_soa_q8_0` の K-タイリング、`k_moe_down_dedup` の動的 shared memory 化＋並列 `SLOTS` エピローグ、全行 greedy 時のバッチ化サンプラにより `B=32` で 500+ t/s を達成。`--mode serve` では 1 GPU ワーカースレッドのスケジューラがスロット割当・チャンク単位 prefill のインターリーブ・バッチデコード・SSE 切断キャンセル・スロット対応プレフィックスキャッシュを行う。`max_batch = 1` は従来経路のまま（追加 VRAM なし、CUDA Graph、DSpark）。
 - **Packed Prefill（`InklingEngine::prefill_slots_packed`）**: 複数スロットの prefill チャンクを 1 フォワード（合計 `≤ prefill_chunk` 行）にまとめる。トークン単位の処理（DepthAttn・RMSNorm・ループ制御・QKV / sink / conv-tap 射影・`Wo`・MoE ルータとエキスパート・LM ヘッド）は全行で 1 回、系列の状態を持つ 4 つ（K/V short-conv + キャッシュ書込 `launch_qkv_post_proj`、attention、`attn_post_conv`、`ffn_post_conv`）だけをセグメント毎にそのスロットの KV / conv 状態で回す（MoE は `PackedConvSeg` を受けて全行の縮約後にセグメント毎の post-conv）。LM ヘッドは `want_last_logits` のセグメント末尾行だけ。`EmbedOverride`（Vision）もセグメント内オフセットのまま使える。1 セグメントなら `prefill_slot_chunk` そのもの。サーバの `prefill_step` は prefill 中のジョブを受付順に `prefill_chunk` トークンまで詰め、最初のトークンを全ジョブ分返してから（プロンプト末尾の）チェックポイントを取る。同じ系列を別スロット・別の行オフセットに詰めると logits・後続デコードがビット一致（全 KV 型・`B ≤ 8 / ≤ 16 / > 16` の各経路）。単独チャンクとは B に依存する GEMM / MoE 経路の違いだけずれる（argmax 一致、cos 0.995〜0.9999。単独 prefill をチャンク分割し直したときのずれと同程度）。
 - **KV キャッシュ量子化（Stage 5, `--kv-dtype f16|int8|int4`）**: 本体 48 論理層の K/V を 32 要素グループ単位で量子化。`int8` は対称 `[-127, 127]` + グループ毎 `half` スケール（1 行 1088 B = f16 の 53.1%）、`int4` は非対称 `[0, 15]` + グループ毎 `half2(scale, min)`（640 B = 31.25%）。1 トークン行は `[データ | スケール]` の自己完結バイト列で、スロット・SWA リング・プレフィックスチェックポイントは行バイト数だけで扱う。書込は `k_qkv_post_proj*` の 1 ワープ反復 = 1 グループ（`warp_reduce_max` / `min`、共有メモリ不要）、読出は `k_attn_gqa` の 1 レーン（16 要素）が 1 グループ内に収まりスケール・`min` 括り出し（`q_sum` / `v_bias`）＋ log2 `exp2f` で高速化し、長文脈（8192 以上）では GQA 共有 + 16 split により `int8/int4` 32k で +4.1〜4.6% 向上。タイル化プリフィルは `kv_load8_h` の `i8x4_to_half2x2` / FP16 ビット差し込みで共有メモリ読込時だけ FP16 に戻す。量子化ロジックは [kv_quant.cuh](src/kernels/kv_quant.cuh) の 1 箇所。全カーネルが `KVCacheType` のテンプレート引数で分岐するので、既定 `f16` は従来とビット一致・追加分岐なし。DSpark のドラフト KV は f16 のまま。
+- **Paged KV + GPU 常駐プレフィックス共有（`--paged-kv`、`--max-batch > 1` で既定 ON）**: 全論理層の K/V を 16 トークン単位のブロックプール（Full 層用と SWA 層用の 2 プール）に置き、スロット毎のブロックテーブルで引く。`max_batch × ctx` の静的確保をやめ、1 本の長い系列が短い系列の残したブロックを使える。SWA 層は窓を出たブロックを即プールに返す（スロット毎のリング `(n_swa + max(64, chunk) − 1) / 16 + 2` ブロック）。プレフィックスキャッシュは GPU 上のブロック参照（`cache_ref`）と short-conv スナップショット（約 3.5 MiB、pinned ホスト）だけで持ち、登録・復元とも K/V を 1 バイトもコピーしない。共有ブロックの途中から書くときだけ、その部分ブロックを 1 カーネル（`launch_kv_copy_block`）でコピーする（copy-on-write）。完全なブロックは連鎖ハッシュ（トークン + 画像タグ）で重複排除。プール不足時は LRU でプレフィックスを追い出し、スケジューラは空き + 追い出し可能ブロックで受付を判断する。管理部は CUDA 非依存の [paged_kv.hpp](include/inkling/paged_kv.hpp)。`--no-paged-kv` と `max_batch = 1` は従来経路のまま（ビット一致）。
 - **HF → GGUF v3 変換（標準ライブラリのみ）**: `numpy` / `torch` なしで `.safetensors`（BF16/F16/F32）から `q8_0`/`f16`/`bf16`/`f32` GGUF を生成可能。
 
 ---
@@ -102,10 +103,12 @@ CUDA_VISIBLE_DEVICES=1 ./build/inkling-engine \
 **連続バッチ処理サーバ**（`--max-batch 2..32`。`--draft-model` との併用はエラー）:
 ```bash
 CUDA_VISIBLE_DEVICES=1 ./build/inkling-engine \
-  --model "$MAINLINE" --mode serve --port 8089 --ctrl-dtype fp16 --max-batch 16   # 既定で --ctx 1024 --chunk 256
+  --model "$MAINLINE" --mode serve --port 8089 --ctrl-dtype fp16 --max-batch 16   # 既定で paged K/V、--ctx 16384 --chunk 256
 curl http://127.0.0.1:8089/health
-# {"status":"ok",...,"max_batch":16,"active_slots":3,"queued":0,"prefix_cache_slots":4}
+# {"status":"ok",...,"max_batch":16,"active_slots":3,"queued":0,"prefix_cache_slots":4,
+#  "paged_kv":{"full_used":913,"full_cached":12,"full_total":5958,"swa_used":246,"swa_cached":7,"swa_total":1296,...}}
 ```
+Paged K/V のフラグ: `--paged-kv` / `--no-paged-kv`（既定は `--max-batch > 1` で ON）、`--kv-pool-mb <n>`（プールの大きさ。既定 0 = 他のバッファを確保した後の空き VRAM − 512 MiB、上限は `--max-batch × --ctx` 分）。paged では `--ctx` の既定が単一系列と同じ 16384 になり（1 系列がプールを使える上限）、`--prefix-cache-slots 0` でプレフィックス共有を止められる（GPU 上のエントリは最大 32、ブロック不足時に LRU で追い出し）。`--draft-model` とは併用できない（投機検証は連続 KV 前提）。`/metrics` には `inkling_kv_blocks_{used,cached,total}{pool="full"|"swa"}` が増える。
 **KV キャッシュ量子化**（`--kv-dtype int8|int4`。単一系列・連続バッチ・DSpark・プレフィックスキャッシュすべてで使える）:
 ```bash
 # 16 スロット × 4096（int8）/ 8192（int4）。--ctx 省略時の既定は下の表
@@ -378,7 +381,7 @@ prefill は逆量子化の分 1〜5% 遅く、decode は長文脈ほど読む KV
 
 `int4 / 16 / 16384` は KV 3560 MiB で空きが 138 MiB になりガードでエラー。短いプロンプトでのデコード速度は 3 形式で同等で、量子化の効果はスロットあたりの文脈長（同じ 16 スロットで f16 1024 → int8 4096〜6144 → int4 8192〜15360、32 スロットで 512 → 1024 → 4096）に出る。
 
-`--max-batch > 1` で `--ctx` を省略したときの既定:
+`--max-batch > 1 --no-paged-kv` で `--ctx` を省略したときの既定（paged K/V では 16384）:
 
 | `--max-batch` | `f16` | `int8` | `int4` |
 |---:|---:|---:|---:|
@@ -436,6 +439,33 @@ HTTP 16 同時リクエスト（`--max-batch 16 --kv-dtype int8 --ctx 4096 --ctr
 - 出力は Before / After とも 16 件 × 32 トークンで、内容は同じ書き出しの自然な英文。生成速度・単一リクエストの経路は変更なし（1 セグメントは従来の `prefill_slot_chunk`）。
 - テスト: `test_kernels` 251 項目 PASS（Packed Prefill: 単独チャンク比較 11 件 = 3 KV 型 × 長さ構成 3 + Vision `EmbedOverride` 2、行オフセット不変性のビット一致 12 件、入力検証 1 件）、`test_server_api` 562 / 562 PASS、ビルド警告 0。
 
+### Paged KV + GPU 常駐プレフィックス共有（2026-11-24, GPU 1 = RTX 2080 Ti）
+
+**16 同時リクエスト**（`--max-batch 16 --kv-dtype int8 --ctx 4096 --ctrl-dtype fp16`、既定 `--chunk 256`、SSE、greedy、`max_tokens 32`、`reasoning_effort 0`）。TTFT は最初のテキスト差分（`content` / `reasoning_content`）までのクライアント計測、burst は 16 件すべての完了まで。各 3 回の中央値（共有プレフィックスの温め 1 件 + 未計測バースト 1 回の後）。Before = `f0b0400`。
+
+| ケース | | p50 TTFT | max TTFT | burst 完了 | cached_tokens | ピーク VRAM |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| B: 共通システム 634 トークン + 22〜25 トークン × 16 | Before（`--prefix-cache-slots 32`） | 1468 ms | 1922 ms | 3041 ms | 634 | 20497 MiB |
+| | Before（既定 4 スロット） | 4686 ms | 8710 ms | 9414 ms | 0 | 20497 MiB |
+| | **After（paged）** | **278 ms** | **465 ms** | **1538 ms** | 634 | 20497 MiB |
+| A: 初見 16 件 × 33〜37 トークン | Before | 599 ms | 611 ms | 1646 ms | 0 | 20497 MiB |
+| | **After（paged）** | **368 ms** | **552 ms** | **1571 ms** | 0〜16 | 20497 MiB |
+
+- B の Before に残っていた受付時の H2D 復元（69 MB、約 19 ms × 16）と最初のトークン後の D2H チェックポイント（約 52 ms × 16）が、ブロック参照の付け替えと short-conv の 3.5 MiB コピー（約 0.4 ms）に置き換わった。`--no-paged-kv` の新ビルドは Before と同じ（1503 / 1927 / 3041 ms）。
+- 既定 4 スロットのホストキャッシュは、16 件のフルプロンプトのチェックポイントが共有 634 トークンのチェックポイントを LRU で追い出すため B が全く当たらない。paged の GPU キャッシュは 1 エントリが 3.5 MiB のホストメモリしか使わないので最大 32 エントリ持つ。
+- A で After の cached が 16 になる件は、先頭 16 トークン（テンプレート + 共通の単語）の一致による（ブロック 1 個分の共有）。
+- ピーク VRAM は同じ: `--ctx 4096` ではプールが `16 × 4096` 分（上限）で頭打ちになる。`--ctx` 省略（16384）時はプールが空き VRAM まで広がり、full 5958 / SWA 1296 ブロック（約 95k トークン分の full 層 KV）、ピーク 21011 MiB。
+
+**長短混在**（`--max-batch 16 --kv-dtype int8 --ctrl-dtype fp16`、paged 既定 `--ctx 16384`）: 11696 トークン 1 件 + 129〜133 トークン 15 件を同時送信、`max_tokens 64`、3 回とも 16/16 が HTTP 200。p50 TTFT 901 ms、長い 1 件の TTFT 10.3 s（prefill）、burst 11.4 s。実行中の `/health` は `active_slots=16`、`full_used` 最大 913 / 5958、`swa_used` 最大 246 / 1296。Before（既定 `--ctx 4096`）では長い 1 件が `prompt has 11696 tokens, which exceeds the context window (4096)` で 400。
+
+**Vision + paged**（`--mmproj mmproj-F16.gguf --max-batch 4 --kv-dtype int8`）: 同じ画像 + 共通テキストの 3 件目が `cached_tokens=88`（画像スパン込み）、同じ解像度の別画像は `cached_tokens=0`（誤一致なし）、その別画像の 3 件目は 91。応答は「Red circle.」「Blue square」。
+
+**プール枯渇**（`--kv-pool-mb 256 --max-batch 8 --kv-dtype int8` = full 163 / SWA 160 ブロック）: 656〜702 トークン × 8 件（`max_tokens 96`、合計約 6200 位置 = 約 390 ブロック）を同時送信。受付は最大 3 件まで、残りは最大 5 件が待ち行列で待ち、8 件すべて HTTP 200・96 トークン（7.4 s）。予約（プロンプト + 256 トークン）を超えてデコードが伸びた場合（`max_tokens 1400` × 3）は、ブロックが尽きた時点で新しい方の要求から `finish_reason=length` で打ち切り（611 / 303 トークン）、最古の 1 件は 1400 トークンまで完走、クラッシュなし。
+
+**回帰**: `max_batch = 1` は経路が同じ（`--mode run` の greedy 96 トークン FNV-1a `c022cba35d135f3c` が Before と一致、`bench -p 512 -n 128 -r 3` pp512 2387 → 2399 t/s、tg128 87.25 → 87.29 t/s）。`bench-batch -p 128 -n 128 -r 2 --max-batch 16 --kv-dtype int8 --ctx 4096`: decode_step Before 35.96 ms / `--no-paged-kv` 36.10 ms / paged 36.21 ms（+0.7%、ブロックテーブル参照分）、pp_total 1361 / 1355 / 1349 t/s。
+
+**テスト**: `test_server_api` 619 / 619 PASS（ブロック管理の単体テスト 53 件 + `/metrics` の paged ゲージ 4 件を追加）、`test_kernels` 260 項目 PASS（paged 9 件: 連続 KV と paged の bitwise 一致 3 KV 型 × [prefill 1700 トークン・不揃いチャンクで SWA リング周回、packed prefill、decode_batch 40 ステップ]、GPU プレフィックス共有 P=58 / 634 を 3 スロットへ復元して非キャッシュ実行と bitwise 一致・ゼロコピー・copy-on-write 8 回・リセット後の参照漏れ 0、ホストチェックポイントの paged 復元、小プールでの LRU 追い出し + bitwise 一致 + 参照漏れ 0）、ビルド警告 0。
+
 ### 改変モデル・動的変更（Mainline, `-p 64 -n 64 -r 1`, `ctrl=fp16`）
 | 設定 | `pp64` | `tg64` |
 |---|---:|---:|
@@ -471,9 +501,9 @@ HTTP 16 同時リクエスト（`--max-batch 16 --kv-dtype int8 --ctx 4096 --ctr
 ---
 
 ## ディレクトリ構成
-- `include/inkling/`: `gguf.hpp`, `config.hpp`, `tokenizer.hpp`, `weights.hpp`, `engine.hpp`, `dspark.hpp`, `sampling.hpp`, `server.hpp`, `server_auth.hpp`, `server_metrics.hpp`, `types.hpp`, `json.hpp`, `json_grammar.hpp`, `openai_api.hpp`, `logprobs.hpp`, `prefix_plan.hpp`（プレフィックスチェックポイントの配置計画）, `image_decode.hpp`, `vision.hpp`
+- `include/inkling/`: `paged_kv.hpp`（Paged K/V のブロック・プレフィックス管理）, `gguf.hpp`, `config.hpp`, `tokenizer.hpp`, `weights.hpp`, `engine.hpp`, `dspark.hpp`, `sampling.hpp`, `server.hpp`, `server_auth.hpp`, `server_metrics.hpp`, `types.hpp`, `json.hpp`, `json_grammar.hpp`, `openai_api.hpp`, `logprobs.hpp`, `prefix_plan.hpp`（プレフィックスチェックポイントの配置計画）, `image_decode.hpp`, `vision.hpp`
 - `src/`: `gguf.cpp`, `config.cpp`, `tokenizer.cpp`, `weights.cpp`, `engine.cpp`, `dspark.cpp`, `sampling.cpp`, `server.cpp`, `json.cpp`（JSON DOM / Python 互換 dump）, `json_grammar.cpp`（JSON Schema 文法・トークンマスク）, `openai_api.cpp`（リクエスト解析・チャネル分割・stop・chunked・ホストサンプリング）, `logprobs.cpp`, `image_decode.cpp`, `stb_image_impl.cpp`, `vision.cpp`, `main.cpp`
 - `src/kernels/`: `common.cuh`, `kernels.cuh`, `kv_quant.cuh`, `repack.cu`, `gemv_quant.cu`, `gemm_prefill.cu`, `inkling_ops.cu`, `flash_attn.cu`, `moe.cu`, `moe_prefill.cu`, `sampler.cu`, `dspark_kernels.cu`, `dspark_kernels.cuh`, `vision_kernels.cu`, `vision_kernels.cuh`
-- `tests/`: `test_kernels.cu`, `test_server_api.cpp`, `test_server_auth.hpp`, `test_server_metrics.hpp`, `test_logprobs.hpp`, `test_prefix_plan.hpp`
+- `tests/`: `test_kernels.cu`, `test_server_api.cpp`, `test_paged_kv.hpp`, `test_server_auth.hpp`, `test_server_metrics.hpp`, `test_logprobs.hpp`, `test_prefix_plan.hpp`
 - `third_party/`: `stb_image.h`
 - `tools/`: `hf_to_inkling_gguf.py`

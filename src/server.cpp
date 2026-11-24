@@ -727,7 +727,9 @@ public:
                    InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr,
                    ServerMetrics* metrics = nullptr)
         : engine_(engine), tok_(tok), cache_(prefix_slots, metrics), vision_(vision), vcache_(vcache),
-          slot_free_(engine.max_batch(), true) {
+          metrics_(metrics), paged_(engine.is_paged_kv()), slot_free_(engine.max_batch(), true),
+          slot_held_(engine.max_batch(), false) {
+        if (paged_) paged_stats_ = engine.paged_kv_stats();
         worker_ = std::thread([this] { loop(); });
     }
     ~BatchScheduler() {
@@ -743,6 +745,11 @@ public:
     int active_slots() const { return active_count_.load(); }
     int queued() const { return queued_count_.load(); }
     int prefix_slots() const { return cache_.slots(); }
+    bool paged() const { return paged_; }
+    PagedKVStats paged_stats() const {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        return paged_stats_;
+    }
 
     GenResult run(const PromptInput& pi, const GenParams& gp,
                   const std::function<EmitAction(int32_t, const TokenLogprob*)>& emit) {
@@ -892,7 +899,20 @@ private:
     void admit(const JobPtr& j) {
         j->t_admit = std::chrono::steady_clock::now();
         engine_.reset_slot(j->slot);
-        if (const PrefixCheckpoint* cp = cache_.find(j->pi)) {
+        if (paged_) {
+            slot_held_[j->slot] = true;
+            if (cache_.slots() > 0) {
+                // GPU-resident prefix: the matched blocks are mapped into the slot, only the short-conv state moves.
+                const auto t0 = std::chrono::steady_clock::now();
+                const int L = engine_.paged_restore_prefix(j->slot, j->pi.tokens, j->pi.image_tags);
+                if (metrics_) metrics_->record_prefix_cache(L > 0);
+                if (L > 0) {
+                    std::lock_guard<std::mutex> lk(j->mu);
+                    j->cached = L;
+                    j->restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+            }
+        } else if (const PrefixCheckpoint* cp = cache_.find(j->pi)) {
             const auto t0 = std::chrono::steady_clock::now();
             engine_.restore_checkpoint_slot(j->slot, *cp);
             std::lock_guard<std::mutex> lk(j->mu);
@@ -903,7 +923,7 @@ private:
         if (cache_.slots() > 0) {
             j->keep_lens = plan_prefix_checkpoints(static_cast<int>(j->pi.tokens.size()), j->cached,
                                                    cache_.longest_recent_match(j->pi), kMinCheckpointTokens,
-                                                   j->pi.image_tags, [&](int n) { return cache_.has(j->pi, n); });
+                                                   j->pi.image_tags, [&](int n) { return has_prefix(j->pi, n); });
             limit_checkpoints_to_slots(j->keep_lens, cache_.slots());
             cache_.record_recent(j->pi);
         }
@@ -933,6 +953,7 @@ private:
         ovs.reserve(active_.size()); // PrefillSegment::overrides points into it
         std::vector<PrefillSegment> segs;
         int budget = std::min(max_tokens, engine_.prefill_chunk());
+        PagedBlockNeed paged_need;
         for (const JobPtr& j : active_) {
             if (budget <= 0) break;
             if (j->decoding || j->slot < 0) continue;
@@ -942,6 +963,17 @@ private:
             const int next_cap = j->keep_lens.empty() ? L : j->keep_lens.front();
             const int n = std::min(budget, next_cap - j->prefilled);
             if (n <= 0) continue;
+            if (paged_) {
+                // Admission reserved the prompt's blocks, but decoders may have grown past their reservations:
+                // oldest first, stop at the first chunk that does not fit (it waits for blocks to come back).
+                PagedBlockNeed with = paged_need;
+                with += engine_.paged_need_to_reach(j->slot, j->prefilled + n);
+                if (!engine_.paged_can_allocate(with)) {
+                    paged_prefill_blocked_ = true;
+                    break;
+                }
+                paged_need = with;
+            }
             const bool is_end = j->prefilled + n == L;
             ovs.emplace_back();
             if (!j->pi.image_tags.empty()) {
@@ -994,7 +1026,7 @@ private:
             if (!j->keep_lens.empty() && j->prefilled == j->keep_lens.front()) {
                 const int target = j->keep_lens.front();
                 j->keep_lens.erase(j->keep_lens.begin());
-                if (cache_.has(j->pi, target)) continue;
+                if (has_prefix(j->pi, target)) continue;
                 // A finished prompt's slot stays at target until the next decode step, so its checkpoint waits for
                 // the other prefill passes of this step (their first tokens go out first); a mid-prompt one is
                 // taken before the job's next chunk moves the slot.
@@ -1007,13 +1039,26 @@ private:
 
     void flush_deferred_captures() {
         for (const DeferredCapture& c : deferred_captures_) {
-            if (!cache_.has(c.j->pi, c.target)) capture_prefix(*c.j, c.slot, c.target);
+            if (!has_prefix(c.j->pi, c.target)) capture_prefix(*c.j, c.slot, c.target);
         }
         deferred_captures_.clear();
     }
 
     // The slot sits exactly at position target (no decode step has run on it yet).
     void capture_prefix(const Job& j, int slot, int target) {
+        if (paged_) {
+            // Zero-copy: the entry references the slot's blocks; only the short-conv state is snapshotted.
+            try {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (engine_.paged_register_prefix(slot, j.pi.tokens, target, j.pi.image_tags)) {
+                    std::fprintf(stderr, "[server] gpu prefix: %d tokens in %.2f ms (slot %d)\n", target,
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), slot);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[server] gpu prefix registration failed: %s\n", e.what());
+            }
+            return;
+        }
         try {
             const auto t0 = std::chrono::steady_clock::now();
             PrefixCheckpoint cp;
@@ -1057,6 +1102,26 @@ private:
             want.push_back(need_logits);
             any_logits = any_logits || need_logits;
         }
+        if (paged_) {
+            // Every row that starts a new block (or copies a shared tail) needs one now. If the pool cannot give
+            // them even after evicting cached prefixes, the newest rows end early ("length") and free theirs.
+            while (!rows.empty()) {
+                PagedBlockNeed need;
+                for (int s : slots) need += engine_.paged_need_to_reach(s, engine_.slot_pos(s) + 1);
+                if (engine_.paged_can_allocate(need)) break;
+                const JobPtr victim = rows.back();
+                const int vs = victim->slot;
+                std::fprintf(stderr, "[server] K/V pool full: request in slot %d stops after %d tokens\n", vs, victim->emitted);
+                finish(victim, "length");
+                release_slot(vs);
+                rows.pop_back();
+                slots.pop_back();
+                toks.pop_back();
+                sps.pop_back();
+                want.pop_back();
+            }
+            any_logits = std::find(want.begin(), want.end(), true) != want.end();
+        }
         if (rows.empty()) return false;
         engine_.decode_batch(slots, toks, sps, out, any_logits ? &want : nullptr, any_logits ? &row_logits_ : nullptr);
         for (size_t i = 0; i < rows.size(); ++i) {
@@ -1078,7 +1143,7 @@ private:
                 const auto idle = [&] { return active_.empty() && pending_.empty(); };
                 while (!quit_ && idle()) cv_.wait_for(lk, std::chrono::milliseconds(kPollTickMs));
                 if (quit_) break;
-                for (int s = 0; s < static_cast<int>(slot_free_.size()) && !pending_.empty(); ++s) {
+                for (int s = 0; s < static_cast<int>(slot_free_.size()) && !pending_.empty() && !paged_; ++s) {
                     if (!slot_free_[s]) continue;
                     JobPtr j = pending_.front();
                     pending_.pop_front();
@@ -1090,6 +1155,7 @@ private:
                 queued_count_.store(static_cast<int>(pending_.size()));
             }
             try {
+                if (paged_) admit_paged();
                 for (const JobPtr& j : admitted) {
                     active_.push_back(j);
                     admit(j);
@@ -1104,21 +1170,26 @@ private:
                 // leaves budget for another; otherwise one pass per step keeps decode latency bounded.
                 const bool any_decoding = std::any_of(active_.begin(), active_.end(), [](const JobPtr& j) { return j->decoding; });
                 int budget = engine_.prefill_chunk();
+                paged_prefill_blocked_ = false;
                 while (budget > 0) {
                     const int n = prefill_step(budget);
                     if (n == 0) break;
                     budget = any_decoding ? 0 : budget - n;
                 }
                 flush_deferred_captures();
-                decode_step();
+                const bool decoded = decode_step();
+                if (paged_ && paged_prefill_blocked_ && !decoded) unblock_prefill();
+                if (paged_) release_free_slots();
             } catch (const std::exception& e) {
                 // An engine failure poisons every in-flight sequence (shared stream); fail them and start clean.
                 std::fprintf(stderr, "[server] batch step failed: %s\n", e.what());
                 deferred_captures_.clear();
                 for (const JobPtr& j : active_) if (j->slot >= 0) finish(j, "abort", e.what());
                 try { engine_.reset(); } catch (...) {}
+                std::fill(slot_held_.begin(), slot_held_.end(), false);
             }
             prune();
+            if (paged_) publish_paged_stats();
             if (g_stop.load()) {
                 std::lock_guard<std::mutex> lk(mu_);
                 for (const JobPtr& j : pending_) finish(j, "abort");
@@ -1132,6 +1203,100 @@ private:
         pending_.clear();
     }
 
+    bool has_prefix(const PromptInput& pi, int n) const {
+        return paged_ ? engine_.paged_has_prefix(pi.tokens, n, pi.image_tags) : cache_.has(pi, n);
+    }
+
+    // Paged admission reserves each request's prompt blocks plus this much decode, so admitted requests never wait
+    // for blocks mid-prompt; decode past it takes blocks as they come (decode_step's guard handles a full pool).
+    static constexpr int kPagedDecodeReserve = 256;
+    int paged_target(const Job& j) const {
+        return std::min(engine_.max_context(), static_cast<int>(j.pi.tokens.size()) + std::min(j.max_new, kPagedDecodeReserve));
+    }
+
+    // Admits pending requests one at a time, oldest first, while a slot is free and the pool (free + evictable
+    // cached blocks, minus what the running requests still reserve) can take the next one's uncached prompt.
+    void admit_paged() {
+        const PagedKVStats st = engine_.paged_kv_stats();
+        while (true) {
+            JobPtr j;
+            int slot = -1;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (int s = 0; s < static_cast<int>(slot_free_.size()); ++s) {
+                    if (slot_free_[s]) { slot = s; break; }
+                }
+                if (slot < 0 || pending_.empty()) return;
+                j = pending_.front();
+                pending_.pop_front();
+                queued_count_.store(static_cast<int>(pending_.size()));
+            }
+            if (j->cancel.load()) { finish(j, "abort"); continue; }
+            const int L = static_cast<int>(j->pi.tokens.size());
+            const int cached = cache_.slots() > 0 ? engine_.paged_match_prefix(j->pi.tokens, j->pi.image_tags) : 0;
+            const PagedBlockNeed minimal = engine_.paged_need_fresh(cached, L + 1);
+            if (minimal.full > st.full_total || minimal.swa > st.swa_total) {
+                finish(j, "abort", "prompt of " + std::to_string(L) + " tokens needs " + std::to_string(minimal.full) +
+                       " full / " + std::to_string(minimal.swa) + " SWA K/V blocks, the pool holds " +
+                       std::to_string(st.full_total) + " / " + std::to_string(st.swa_total) + " (raise --kv-pool-mb)");
+                continue;
+            }
+            PagedBlockNeed need = engine_.paged_need_fresh(cached, paged_target(*j));
+            need.full = std::min(need.full, st.full_total);
+            need.swa = std::min(need.swa, st.swa_total);
+            for (const JobPtr& a : active_) {
+                if (a->slot >= 0) need += engine_.paged_need_to_reach(a->slot, std::max(paged_target(*a), engine_.slot_pos(a->slot)));
+            }
+            if (!active_.empty() && !engine_.paged_can_allocate(need, &j->pi.tokens, &j->pi.image_tags)) {
+                // Wait at the head of the queue (FIFO: later requests do not overtake it) until blocks come back.
+                // With nothing running, waiting cannot help: it runs, and a prompt that cannot fit fails in prefill.
+                std::lock_guard<std::mutex> lk(mu_);
+                pending_.push_front(j);
+                queued_count_.store(static_cast<int>(pending_.size()));
+                return;
+            }
+            slot_free_[slot] = false;
+            j->slot = slot;
+            active_.push_back(j);
+            admit(j);
+        }
+    }
+
+    // Returns a finished request's blocks to the pool (registered prefixes keep theirs).
+    void release_slot(int s) {
+        if (s < 0 || !slot_held_[s]) return;
+        engine_.reset_slot(s);
+        slot_held_[s] = false;
+    }
+    void release_free_slots() {
+        for (int s = 0; s < static_cast<int>(slot_free_.size()); ++s) {
+            if (slot_free_[s]) release_slot(s);
+        }
+    }
+
+    // Nothing decoded and the oldest prefill chunk did not fit: no running request will give blocks back, so the
+    // newest prefilling request fails to let the older ones finish.
+    void unblock_prefill() {
+        for (auto it = active_.rbegin(); it != active_.rend(); ++it) {
+            const JobPtr& j = *it;
+            if (j->slot < 0 || j->decoding) continue;
+            const int s = j->slot;
+            std::fprintf(stderr, "[server] K/V pool full: dropping the prefill in slot %d\n", s);
+            finish(j, "abort", "out of K/V blocks (raise --kv-pool-mb)");
+            release_slot(s);
+            return;
+        }
+    }
+
+    void publish_paged_stats() {
+        const PagedKVStats st = engine_.paged_kv_stats();
+        {
+            std::lock_guard<std::mutex> lk(stats_mu_);
+            paged_stats_ = st;
+        }
+        if (metrics_) metrics_->set_prefix_cache_usage(st.prefix_entries, st.prefix_entries * engine_.conv_state_bytes());
+    }
+
     void prune() {
         active_.erase(std::remove_if(active_.begin(), active_.end(), [](const JobPtr& j) { return j->slot < 0; }), active_.end());
         active_count_.store(static_cast<int>(active_.size()));
@@ -1142,7 +1307,13 @@ private:
     SlotPrefixCache cache_;           // worker thread only
     InklingVision* vision_ = nullptr;
     VisionEmbedCache* vcache_ = nullptr;
+    ServerMetrics* metrics_ = nullptr;
+    const bool paged_;                // engine K/V is paged: GPU prefix cache + block-aware admission
     std::vector<bool> slot_free_;     // worker thread only
+    std::vector<bool> slot_held_;     // worker thread only, paged: the slot still maps blocks (reset pending)
+    bool paged_prefill_blocked_ = false;
+    mutable std::mutex stats_mu_;     // guards paged_stats_ (read by /health and /metrics)
+    PagedKVStats paged_stats_;
     std::vector<JobPtr> active_;      // worker thread only, admission order
     std::vector<std::vector<float>> row_logits_; // worker thread only: host rows of TokenPolicy requests
     struct DeferredCapture {
@@ -1647,6 +1818,15 @@ Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_aliv
     return rep;
 }
 
+std::string paged_health_json(const BatchScheduler& b) {
+    if (!b.paged()) return "";
+    const PagedKVStats ps = b.paged_stats();
+    return ",\"paged_kv\":{\"full_used\":" + std::to_string(ps.full_used) + ",\"full_cached\":" + std::to_string(ps.full_cached) +
+           ",\"full_total\":" + std::to_string(ps.full_total) + ",\"swa_used\":" + std::to_string(ps.swa_used) +
+           ",\"swa_cached\":" + std::to_string(ps.swa_cached) + ",\"swa_total\":" + std::to_string(ps.swa_total) +
+           ",\"prefix_entries\":" + std::to_string(ps.prefix_entries) + ",\"cow_copies\":" + std::to_string(ps.cow_copies) + "}";
+}
+
 std::string model_obj(const ServerCtx& ctx) {
     return "{\"id\":" + jstr(ctx.model) + ",\"object\":\"model\",\"created\":" + std::to_string(ctx.created) +
            ",\"owned_by\":\"inkling\"}";
@@ -1670,7 +1850,7 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive, 
                              ",\"active_slots\":" + std::to_string(b.active_slots()) +
                              ",\"queued\":" + std::to_string(b.queued()) +
                              ",\"prefix_cache_slots\":" + std::to_string(b.prefix_slots()) +
-                             ",\"kv_dtype\":" + jstr(kv_cache_type_name(ctx.kv_type)) +
+                             ",\"kv_dtype\":" + jstr(kv_cache_type_name(ctx.kv_type)) + paged_health_json(b) +
                              ",\"tools\":true,\"structured_outputs\":true,\"vision\":" + vis_s + "}"};
         }
         return {200, std::string("{\"status\":\"ok\",\"model\":") + jstr(ctx.model) +
@@ -1688,9 +1868,19 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive, 
         const int64_t max_slots = ctx.sched ? ctx.sched->max_batch() : 1;
         const int64_t queued = ctx.sched ? ctx.sched->queued() : 0;
         const int64_t active_conns = ctx.active_conns ? ctx.active_conns->load(std::memory_order_relaxed) : 0;
-        const MetricsSnapshot snap = ctx.metrics.snapshot(
+        MetricsSnapshot snap = ctx.metrics.snapshot(
             active_conns, kMaxConnections, active_slots, max_slots, queued,
             has_vram, has_vram ? (total_b - free_b) : 0, has_vram ? total_b : 0);
+        if (ctx.sched && ctx.sched->paged()) {
+            const PagedKVStats ps = ctx.sched->paged_stats();
+            snap.has_paged_kv = true;
+            snap.kv_blocks_used_full = ps.full_used;
+            snap.kv_blocks_used_swa = ps.swa_used;
+            snap.kv_blocks_cached_full = ps.full_cached;
+            snap.kv_blocks_cached_swa = ps.swa_cached;
+            snap.kv_blocks_total_full = ps.full_total;
+            snap.kv_blocks_total_swa = ps.swa_total;
+        }
         return {200, render_prometheus(snap), false, false, "text/plain; version=0.0.4; charset=utf-8", ""};
     }
     if (p == "/v1/models" || p == "/models") {

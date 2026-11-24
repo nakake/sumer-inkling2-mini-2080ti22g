@@ -49,12 +49,16 @@ void print_usage(const char* prog) {
         "  -p / --n-prompt <int>     Prompt length for bench mode (default: 512)\n"
         "  -r / --reps <int>         Repetitions for bench mode (default: 3)\n"
         "  --ctx <int>               Max context length per sequence (default: 16384; with --max-batch > 1 and\n"
-        "                            up to 8 / 16 / 32 slots: f16 4096 / 1024 / 512, int8 8192 / 4096 / 1024,\n"
-        "                            int4 16384 / 8192 / 4096)\n"
+        "                            --no-paged-kv, up to 8 / 16 / 32 slots: f16 4096 / 1024 / 512, int8 8192 /\n"
+        "                            4096 / 1024, int4 16384 / 8192 / 4096)\n"
         "  --kv-dtype <f16|int8|int4> K/V cache format (default: f16; int8 = per-32 symmetric, int4 = per-32\n"
         "                            asymmetric; 53%% / 31%% of the f16 bytes)\n"
         "  --chunk <int>             Prefill chunk size (default: 512; 256 with --max-batch >= 16)\n"
         "  --max-batch <int>         Continuous batching: concurrent sequences (slots), 1..32 (default: 1)\n"
+        "  --paged-kv / --no-paged-kv  K/V in a pool of 16-token blocks shared by all slots, with GPU-resident\n"
+        "                            prefix sharing (default: on with --max-batch > 1, off otherwise)\n"
+        "  --kv-pool-mb <int>        Paged K/V pool size (default: 0 = free VRAM after the other buffers - 512 MiB,\n"
+        "                            at most what --max-batch x --ctx needs)\n"
         "  --batch <int>             bench-batch: sequences decoded together (default: --max-batch)\n"
         "  --temp <float>            Sampling temperature, 0 = greedy (default: 0.0)\n"
         "  --top-k-sample <int>      Sampler top-k (default: 0)\n"
@@ -72,7 +76,8 @@ void print_usage(const char* prog) {
         "  --no-cuda-graph           Disable CUDA Graph decode capture\n"
         "  --no-tiled-attn           Prefill attention via per-token k_attn_gqa instead of the tiled kernel\n"
         "  --prefill-fp32-accum      Grouped MoE prefill with strict FP32 accumulation (default: FP16 + flush)\n"
-        "  --prefix-cache-slots <n>  serve: host prefix checkpoints kept (default: 4, 0 disables reuse)\n"
+        "  --prefix-cache-slots <n>  serve: host prefix checkpoints kept (default: 4, 0 disables reuse; with paged\n"
+        "                            K/V the prefixes stay on the GPU, up to 32, evicted LRU when blocks run out)\n"
         "  --dump-logits <path>      Save last-token float32 logits to binary file\n"
         "  --verify-decode <int>     verify-logits: also run N greedy decode steps and append their logits\n"
         "  --quiet                   Minimal output\n"
@@ -116,6 +121,8 @@ struct CliArgs {
     bool ctx_set = false;
     bool chunk_set = false;
     int max_batch = 1;
+    int paged_kv = -1; // -1: on iff max_batch > 1
+    int kv_pool_mb = 0;
     int batch = 0;
     KVCacheType kv_type = KVCacheType::F16;
     SamplerParams sampler;
@@ -164,6 +171,9 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--ctx") { a.max_ctx = std::stoi(next()); a.ctx_set = true; }
         else if (k == "--chunk") { a.prefill_chunk = std::stoi(next()); a.chunk_set = true; }
         else if (k == "--max-batch") a.max_batch = std::stoi(next());
+        else if (k == "--paged-kv") a.paged_kv = 1;
+        else if (k == "--no-paged-kv") a.paged_kv = 0;
+        else if (k == "--kv-pool-mb") a.kv_pool_mb = std::stoi(next());
         else if (k == "--kv-dtype") a.kv_type = parse_kv_cache_type(next());
         else if (k == "--batch") a.batch = std::stoi(next());
         else if (k == "--temp") a.sampler.temperature = std::stof(next());
@@ -233,6 +243,11 @@ CliArgs parse_args(int argc, char** argv) {
     if (a.max_batch < 1 || a.max_batch > InklingEngine::kMaxBatch) {
         throw std::runtime_error("--max-batch must be in [1, " + std::to_string(InklingEngine::kMaxBatch) + "]");
     }
+    if (a.paged_kv < 0) a.paged_kv = a.max_batch > 1 ? 1 : 0;
+    if (a.kv_pool_mb < 0) throw std::runtime_error("--kv-pool-mb must be >= 0");
+    if (a.paged_kv == 1 && !a.draft_model.empty()) {
+        throw std::runtime_error("--paged-kv cannot be combined with --draft-model: speculative verify reads contiguous K/V");
+    }
     if (a.max_batch > 1) {
         if (!a.draft_model.empty()) {
             throw std::runtime_error("--draft-model cannot be combined with --max-batch > 1: DSpark speculative decoding "
@@ -242,7 +257,9 @@ CliArgs parse_args(int argc, char** argv) {
         // 1.2 GiB and the weights 16.6 GiB, leaving ~4.3 GiB; per slot the K/V is 48 layers x ring x 4 KiB, where a
         // context <= n_swa (1024) needs no SWA slack. 16 x 2048 (264 MiB/slot) would spill to system RAM.
         // Quantized caches scale those defaults by what still fits the same ~4.3 GiB (INT8 0.53x, INT4 0.31x bytes).
-        if (!a.ctx_set) {
+        // Paged K/V draws every slot's rows from one pool, so a long sequence can use what short ones leave:
+        // the per-slot context stays at the single-sequence default.
+        if (!a.ctx_set && a.paged_kv == 0) {
             const int tier = a.max_batch <= 8 ? 0 : a.max_batch <= 16 ? 1 : 2;
             static constexpr int kDefaultCtx[3][3] = {{4096, 1024, 512}, {8192, 4096, 1024}, {16384, 8192, 4096}};
             a.max_ctx = kDefaultCtx[static_cast<int>(a.kv_type)][tier];
@@ -330,6 +347,8 @@ EngineOptions make_engine_opts(const CliArgs& a) {
     eo.prefill_fp32_accum = a.prefill_fp32_accum;
     eo.max_batch = a.max_batch;
     eo.kv_type = a.kv_type;
+    eo.paged_kv = a.paged_kv == 1;
+    eo.kv_pool_mb = a.kv_pool_mb;
     eo.steering_vec_path = a.steering_vec;
     eo.steering_scale = a.steering_scale;
     eo.steering_layer = a.steering_layer;
@@ -578,6 +597,12 @@ int main(int argc, char** argv) {
                         engine.kv_cache_bytes() / (1024.0 * 1024.0 * 1024.0),
                         engine.vram_workspace_bytes() / (1024.0 * 1024.0 * 1024.0),
                         (m.weights.total_vram_bytes + engine.vram_workspace_bytes()) / (1024.0 * 1024.0 * 1024.0));
+            if (engine.is_paged_kv()) {
+                const PagedKVStats ps = engine.paged_kv_stats();
+                std::printf("[Engine] paged_kv=ON full_blocks=%d swa_blocks=%d (16 tokens each, swa ring %d/slot) "
+                            "pool=%.0f MiB\n", ps.full_total, ps.swa_total, engine.paged_swa_ring_blocks(),
+                            engine.kv_cache_bytes() / (1024.0 * 1024.0));
+            }
             if (engine.max_batch() > 1) {
                 size_t free1 = 0, total1 = 0;
                 cudaMemGetInfo(&free1, &total1);

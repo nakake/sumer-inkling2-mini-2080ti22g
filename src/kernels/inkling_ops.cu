@@ -1304,7 +1304,8 @@ __global__ void k_qkv_post_proj(
         float qk_clip_val, float rel_clip_val, float rms_eps,
         int log_floor, float log_alpha,
         QkvProjFuse fz, float* __restrict__ sinks_out,
-        float* __restrict__ k_hist, float* __restrict__ v_hist) {
+        float* __restrict__ k_hist, float* __restrict__ v_hist,
+        const int32_t* __restrict__ block_table, int max_blocks) {
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
 
@@ -1444,7 +1445,7 @@ __global__ void k_qkv_post_proj(
 
     for (int64_t t = 0; t < n_tokens; ++t) {
         const int32_t pos = d_pos[t];
-        const int32_t slot = is_swa ? (pos % cache_len) : pos;
+        const int32_t slot = kv_phys_row(pos, cache_len, is_swa, block_table, max_blocks);
 
         float out_vals[4];
         float ss = 0.0f;
@@ -1524,7 +1525,7 @@ __global__ void k_qkv_post_proj_tp(
         int cache_len, bool is_swa,
         int n_head, int n_head_kv, int head_dim, int n_rel, int n_conv,
         float qk_clip_val, float rel_clip_val, float rms_eps,
-        int log_floor, float log_alpha) {
+        int log_floor, float log_alpha, const int32_t* __restrict__ block_table, int max_blocks) {
     const int bid = blockIdx.x;
     const int64_t t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -1585,7 +1586,7 @@ __global__ void k_qkv_post_proj_tp(
     const float scale = rsqrtf(static_cast<float>((taps ? 2 : 1) * n_conv + 1));
     const int n_past = n_conv - 1;
     const int32_t pos = d_pos[t];
-    const int32_t slot = is_swa ? (pos % cache_len) : pos;
+    const int32_t slot = kv_phys_row(pos, cache_len, is_swa, block_table, max_blocks);
 
     float out_vals[4];
     float ss = 0.0f;
@@ -1637,7 +1638,7 @@ bool launch_qkv_post_proj(
         cudaStream_t stream,
         const PackedWeight* w_sink, const PackedWeight* w_kc, const PackedWeight* w_vc,
         const float* x0, const float* x1, const float* x2, float* sinks_out,
-        float* k_hist, float* v_hist, KVCacheType kv_type) {
+        float* k_hist, float* v_hist, KVCacheType kv_type, const int32_t* block_table, int max_blocks) {
     (void)n_swa;
     check_qkv_post_proj_shape("launch_qkv_post_proj", head_dim, n_conv);
     check_kv_write_shape(kv_type, head_dim);
@@ -1650,7 +1651,7 @@ bool launch_qkv_post_proj(
             Q_in, R_in, Q_out, R_out, Kproj, Vproj, q_in_stride, r_in_stride, k_in_stride, v_in_stride, \
             q_clip, rel_clip, k_conv_w, v_conv_w, k_taps, v_taps, k_conv_state, v_conv_state, kc, vc, \
             d_pos, cache_len, is_swa, n_head, n_head_kv, head_dim, n_rel, n_conv, \
-            qk_clip, rel_clip_val, rms_eps, log_floor, log_alpha)
+            qk_clip, rel_clip_val, rms_eps, log_floor, log_alpha, block_table, max_blocks)
         switch (kv_type) {
             case KVCacheType::F16: INK_QKV_TP(KVCacheType::F16); break;
             case KVCacheType::INT8: INK_QKV_TP(KVCacheType::INT8); break;
@@ -1688,7 +1689,7 @@ bool launch_qkv_post_proj(
         Q_in, R_in, Q_out, R_out, Kproj, Vproj, q_in_stride, r_in_stride, k_in_stride, v_in_stride, \
         q_clip, rel_clip, k_conv_w, v_conv_w, k_taps, v_taps, k_conv_state, v_conv_state, kc, vc, \
         d_pos, n_tokens, cache_len, is_swa, n_head, n_head_kv, head_dim, n_rel, n_conv, \
-        qk_clip, rel_clip_val, rms_eps, log_floor, log_alpha, fz, sinks_out, k_hist, v_hist)
+        qk_clip, rel_clip_val, rms_eps, log_floor, log_alpha, fz, sinks_out, k_hist, v_hist, block_table, max_blocks)
     switch (kv_type) {
         case KVCacheType::F16: INK_QKV_SEQ(KVCacheType::F16); break;
         case KVCacheType::INT8: INK_QKV_SEQ(KVCacheType::INT8); break;
@@ -1716,7 +1717,8 @@ __global__ void k_qkv_post_proj_slots(
         int cache_len, bool is_swa,
         int n_head, int n_head_kv, int head_dim, int n_rel, int n_conv,
         float qk_clip_val, float rel_clip_val, float rms_eps,
-        int log_floor, float log_alpha, QkvProjFuse fz, float* __restrict__ sinks_out) {
+        int log_floor, float log_alpha, QkvProjFuse fz, float* __restrict__ sinks_out,
+        const int32_t* __restrict__ block_table, int max_blocks) {
     const int bid = blockIdx.x;
     const int64_t t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -1819,10 +1821,11 @@ __global__ void k_qkv_post_proj_slots(
     const float* cw = is_k ? k_conv_w : v_conv_w;
     const float* taps = is_k ? k_taps : v_taps;
     float* cstate = (is_k ? k_conv_state : v_conv_state) + sid * slot_conv_floats;
+    // Paged: the caches are pool bases (slot_kv_bytes 0) and the sequence's block table row picks the rows.
     uint8_t* kv_cache = (is_k ? k_cache : v_cache) + sid * slot_kv_bytes;
     const float scale = rsqrtf(static_cast<float>((taps ? 2 : 1) * n_conv + 1));
     const int n_past = n_conv - 1;
-    const int32_t kv_slot = is_swa ? (pos % cache_len) : pos;
+    const int32_t kv_slot = kv_phys_row(pos, cache_len, is_swa, block_table ? block_table + sid * max_blocks : nullptr, max_blocks);
 
     float out_vals[4];
     float ss = 0.0f;
@@ -1868,7 +1871,8 @@ bool launch_qkv_post_proj_slots(
         int cache_len, bool is_swa, int n_head, int n_head_kv, int head_dim, int n_rel, int n_conv,
         float qk_clip, float rel_clip_val, float rms_eps, int log_floor, float log_alpha, cudaStream_t stream,
         const PackedWeight* w_sink, const PackedWeight* w_kc, const PackedWeight* w_vc,
-        const float* x0, const float* x1, const float* x2, float* sinks_out, KVCacheType kv_type) {
+        const float* x0, const float* x1, const float* x2, float* sinks_out, KVCacheType kv_type,
+        const int32_t* block_table, int max_blocks) {
     check_qkv_post_proj_shape("launch_qkv_post_proj_slots", head_dim, n_conv);
     if (n_tokens < 1 || n_tokens > 65535) return false;
     check_kv_write_shape(kv_type, head_dim);
@@ -1898,7 +1902,8 @@ bool launch_qkv_post_proj_slots(
         Q_in, R_in, Q_out, R_out, Kproj, Vproj, q_in_stride, r_in_stride, k_in_stride, v_in_stride, \
         q_clip, rel_clip, k_conv_w, v_conv_w, k_taps, v_taps, k_conv_state, v_conv_state, kc, vc, \
         d_pos, slot_ids, slot_conv_floats, slot_kv_bytes, cache_len, is_swa, \
-        n_head, n_head_kv, head_dim, n_rel, n_conv, qk_clip, rel_clip_val, rms_eps, log_floor, log_alpha, fz, sinks_out)
+        n_head, n_head_kv, head_dim, n_rel, n_conv, qk_clip, rel_clip_val, rms_eps, log_floor, log_alpha, fz, sinks_out, \
+        block_table, max_blocks)
     switch (kv_type) {
         case KVCacheType::F16: INK_QKV_SLOTS(KVCacheType::F16); break;
         case KVCacheType::INT8: INK_QKV_SLOTS(KVCacheType::INT8); break;
@@ -2150,6 +2155,26 @@ __global__ void k_fill_iota(int32_t* __restrict__ dst, int32_t start, int64_t n)
 void launch_fill_iota(int32_t* dst, int32_t start, int64_t n, cudaStream_t stream) {
     if (n <= 0) return;
     k_fill_iota<<<static_cast<unsigned int>((n + 255) / 256), 256, 0, stream>>>(dst, start, n);
+}
+
+// Copy-on-write of one paged K/V block: rows [0, n_rows) of block src_blk -> dst_blk in the K and V cache of every
+// layer of one pool. Grid (n_layers, 2 = K / V): one launch instead of 2 * n_layers memcpys.
+__global__ void k_kv_copy_block(uint8_t* const* __restrict__ k_ptrs, uint8_t* const* __restrict__ v_ptrs,
+                                int src_blk, int dst_blk, int n_rows, int64_t row_bytes) {
+    uint8_t* base = (blockIdx.y == 0 ? k_ptrs : v_ptrs)[blockIdx.x];
+    const int64_t blk_bytes = 16 * row_bytes;
+    const uint4* src = reinterpret_cast<const uint4*>(base + src_blk * blk_bytes);
+    uint4* dst = reinterpret_cast<uint4*>(base + dst_blk * blk_bytes);
+    const int64_t n = n_rows * row_bytes / 16;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+void launch_kv_copy_block(uint8_t* const* d_k_ptrs, uint8_t* const* d_v_ptrs, int n_layers, int src_blk, int dst_blk,
+                          int n_rows, size_t kv_row_bytes, cudaStream_t stream) {
+    if (n_layers <= 0 || n_rows <= 0) return;
+    if (kv_row_bytes % 16 != 0 || n_rows > 16) throw std::runtime_error("launch_kv_copy_block: bad row shape");
+    k_kv_copy_block<<<dim3(static_cast<unsigned int>(n_layers), 2), 256, 0, stream>>>(
+        d_k_ptrs, d_v_ptrs, src_blk, dst_blk, n_rows, static_cast<int64_t>(kv_row_bytes));
 }
 
 } // namespace cuda

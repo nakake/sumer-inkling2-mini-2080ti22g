@@ -235,6 +235,26 @@ inline void test_server_metrics(const std::function<void(bool, const std::string
                   contains(with_vram, "\ninkling_gpu_vram_total_bytes 22000\n"),
               "VRAM total present when has_gpu_vram=true");
         check(with_vram.back() == '\n', "VRAM exposition ends with newline");
+        check(!contains(out, "inkling_kv_blocks"), "paged K/V gauges omitted when has_paged_kv=false");
+        MetricsSnapshot paged = m.snapshot(3, 64, 1, 4, 2);
+        paged.has_paged_kv = true;
+        paged.kv_blocks_used_full = 913;
+        paged.kv_blocks_used_swa = 246;
+        paged.kv_blocks_cached_full = 12;
+        paged.kv_blocks_cached_swa = 7;
+        paged.kv_blocks_total_full = 5958;
+        paged.kv_blocks_total_swa = 1296;
+        const std::string with_paged = render_prometheus(paged);
+        check(contains(with_paged, "# TYPE inkling_kv_blocks_used gauge\n") &&
+                  contains(with_paged, "\ninkling_kv_blocks_used{pool=\"full\"} 913\n") &&
+                  contains(with_paged, "\ninkling_kv_blocks_used{pool=\"swa\"} 246\n"),
+              "paged K/V used gauges per pool");
+        check(contains(with_paged, "\ninkling_kv_blocks_cached{pool=\"full\"} 12\n") &&
+                  contains(with_paged, "\ninkling_kv_blocks_cached{pool=\"swa\"} 7\n"),
+              "paged K/V cached gauges per pool");
+        check(contains(with_paged, "\ninkling_kv_blocks_total{pool=\"full\"} 5958\n") &&
+                  contains(with_paged, "\ninkling_kv_blocks_total{pool=\"swa\"} 1296\n") && with_paged.back() == '\n',
+              "paged K/V total gauges per pool");
 
         // Every non-comment line is `name[{labels}] value` with a parseable, finite value.
         bool lines_ok = true;

@@ -186,18 +186,28 @@ InklingEngine::InklingEngine(const InklingWeights& weights, const EngineOptions&
     if (max_batch_ == 1) d_conv_backup_ = reinterpret_cast<float*>(alloc_gpu(conv_slab_bytes_)); // speculative only
     d_conv_snapshot_ = reinterpret_cast<float*>(alloc_gpu(conv_slab_bytes_));
 
+    if (opts_.paged_kv) {
+        // The ring must cover the largest forward one slot can take (B_max_ rows: a prefill chunk or packed batch).
+        paged_swa_ring_ = inkling::paged_swa_ring_blocks(cfg.n_swa, B_max_);
+        paged_max_full_blocks_ = kv_blocks_for(full_cache_len_);
+        swa_cache_len_ = paged_swa_ring_ * kKVBlockSize;
+    }
     kv_states_.resize(n_steps);
     conv_ptrs_.resize(n_steps);
     for (int s = 0; s < n_steps; ++s) {
         const auto& st = exec_plan_[s];
         const bool is_swa = weights_.layers[st.phys_il].is_swa;
         int clen = is_swa ? swa_cache_len_ : full_cache_len_;
-        const size_t kv_bytes = static_cast<size_t>(clen) * kv_row_bytes_ * max_batch_;
-        kv_cache_bytes_ += 2 * align_up(kv_bytes, 256);
         kv_states_[s].is_swa = is_swa;
         kv_states_[s].cache_len = clen;
-        kv_states_[s].k_cache = reinterpret_cast<uint8_t*>(alloc_gpu(kv_bytes));
-        kv_states_[s].v_cache = reinterpret_cast<uint8_t*>(alloc_gpu(kv_bytes));
+        if (opts_.paged_kv) {
+            (is_swa ? n_swa_layers_ : n_full_layers_) += 1; // pools are sized last (init_paged_pools)
+        } else {
+            const size_t kv_bytes = static_cast<size_t>(clen) * kv_row_bytes_ * max_batch_;
+            kv_cache_bytes_ += 2 * align_up(kv_bytes, 256);
+            kv_states_[s].k_cache = reinterpret_cast<uint8_t*>(alloc_gpu(kv_bytes));
+            kv_states_[s].v_cache = reinterpret_cast<uint8_t*>(alloc_gpu(kv_bytes));
+        }
 
         float* cbase = d_conv_slab_ + static_cast<size_t>(s) * per_layer_conv_floats;
         conv_ptrs_[s].k_conv = cbase;
@@ -315,6 +325,23 @@ InklingEngine::InklingEngine(const InklingWeights& weights, const EngineOptions&
         load_steering_vec(opts_.steering_vec_path);
     }
 
+    try {
+        if (opts_.paged_kv) init_paged_pools();
+    } catch (...) {
+        for (void* p : allocs_) cudaFree(p);
+        allocs_.clear();
+        if (h_pinned_token_) { cudaFreeHost(h_pinned_token_); h_pinned_token_ = nullptr; }
+        if (h_verify_tok_) { cudaFreeHost(h_verify_tok_); h_verify_tok_ = nullptr; }
+        if (h_batch_io_) { cudaFreeHost(h_batch_io_); h_batch_io_ = nullptr; }
+        for (int i = 0; i < kTableStages; ++i) {
+            if (h_bt_stage_[i]) { cudaFreeHost(h_bt_stage_[i]); h_bt_stage_[i] = nullptr; }
+            if (bt_stage_ev_[i]) { cudaEventDestroy(bt_stage_ev_[i]); bt_stage_ev_[i] = nullptr; }
+        }
+        cublasDestroy(cublas_);
+        cudaStreamDestroy(stream_);
+        throw;
+    }
+
     if (max_batch_ > 1 || full_cache_len_ > 16384) {
         // WSL2 / WDDM does not fail an oversubscribed cudaMalloc: the excess silently lands in system memory and
         // decode drops to PCIe speed. Refuse a configuration that leaves no room for cuBLAS / lazily loaded kernels.
@@ -337,6 +364,10 @@ InklingEngine::InklingEngine(const InklingWeights& weights, const EngineOptions&
             if (h_pinned_token_) { cudaFreeHost(h_pinned_token_); h_pinned_token_ = nullptr; }
             if (h_verify_tok_) { cudaFreeHost(h_verify_tok_); h_verify_tok_ = nullptr; }
             if (h_batch_io_) { cudaFreeHost(h_batch_io_); h_batch_io_ = nullptr; }
+            for (int i = 0; i < kTableStages; ++i) {
+                if (h_bt_stage_[i]) { cudaFreeHost(h_bt_stage_[i]); h_bt_stage_[i] = nullptr; }
+                if (bt_stage_ev_[i]) { cudaEventDestroy(bt_stage_ev_[i]); bt_stage_ev_[i] = nullptr; }
+            }
             cublasDestroy(cublas_);
             cudaStreamDestroy(stream_);
             throw std::runtime_error(msg);
@@ -353,6 +384,12 @@ InklingEngine::~InklingEngine() {
     if (h_verify_logits_) cudaFreeHost(h_verify_logits_);
     if (h_batch_io_) cudaFreeHost(h_batch_io_);
     if (h_pen_params_) cudaFreeHost(h_pen_params_);
+    if (stream_) cudaStreamSynchronize(stream_);
+    for (int i = 0; i < kTableStages; ++i) {
+        if (h_bt_stage_[i]) cudaFreeHost(h_bt_stage_[i]);
+        if (bt_stage_ev_[i]) cudaEventDestroy(bt_stage_ev_[i]);
+    }
+    paged_.reset();
     for (void* p : allocs_) {
         if (p) cudaFree(p);
     }
@@ -382,6 +419,7 @@ void InklingEngine::load_steering_vec(const std::string& path) {
 }
 
 void InklingEngine::reset() {
+    if (paged_) paged_->reset_all();
     cur_pos_ = 0;
     std::fill(slot_pos_.begin(), slot_pos_.end(), 0);
     if (conv_slab_bytes_ > 0) {
@@ -412,6 +450,22 @@ void InklingEngine::for_each_kept_run(int L, Fn&& fn) const {
     }
 }
 
+template <typename Fn>
+void InklingEngine::for_each_kept_run_paged(int slot, int L, Fn&& fn) const {
+    const int n_swa = weights_.cfg.n_swa;
+    for (const KVState& kv : kv_states_) {
+        const int lo = kv.is_swa ? std::max(0, L - n_swa) : 0;
+        for (int p = lo; p < L;) {
+            const int n = std::min(L - p, kKVBlockSize - (p & kKVBlockMask));
+            const int blk = kv.is_swa ? paged_->swa_block_of(slot, p) : paged_->full_block_of(slot, p);
+            if (blk < 0) throw std::runtime_error("checkpoint: position " + std::to_string(p) + " of slot " +
+                                                 std::to_string(slot) + " is no longer resident");
+            fn(kv, p, n, blk * kKVBlockSize + (p & kKVBlockMask));
+            p += n;
+        }
+    }
+}
+
 void InklingEngine::check_slot(int slot) const {
     if (slot < 0 || slot >= max_batch_) {
         throw std::runtime_error("slot " + std::to_string(slot) + " out of range [0, " + std::to_string(max_batch_) + ")");
@@ -429,6 +483,7 @@ size_t InklingEngine::slot_kv_bytes(const KVState& kv) const {
 
 void InklingEngine::reset_slot(int slot) {
     check_slot(slot);
+    if (paged_) paged_->reset_slot(slot); // the slot's blocks go back to the pool; prefix entries keep theirs
     if (conv_slab_bytes_ > 0) {
         CUDA_CHECK(cudaMemsetAsync(d_conv_slab_ + slot * slot_conv_floats_, 0, conv_slab_bytes_, stream_));
     }
@@ -517,6 +572,7 @@ void InklingEngine::snapshot_conv_slot(int slot) {
 }
 
 bool InklingEngine::kept_kv_intact(int L, int max_written_pos) const {
+    if (paged_) return false; // recycled SWA blocks: capture before writing on (deferred captures are not paged-aware)
     // Writing position q into an SWA ring clobbers position q - swa_cache_len_; the oldest kept one is L - n_swa.
     return max_written_pos < std::max(0, L - weights_.cfg.n_swa) + swa_cache_len_ && max_written_pos < full_cache_len_;
 }
@@ -537,15 +593,23 @@ void InklingEngine::capture_checkpoint_slot(int slot, const std::vector<int32_t>
     const int pos = slot_pos(slot);
     if (from_snapshot ? L > pos : L != pos) throw std::runtime_error("capture_checkpoint: token count != position");
     const size_t row = kv_row_bytes_;
+    // Paged runs end at block boundaries and address pool rows directly (row = absolute row in the layer pool).
+    auto each_run = [&](auto&& fn) {
+        if (paged_) for_each_kept_run_paged(slot, L, fn);
+        else for_each_kept_run(L, fn);
+    };
+    auto run_off = [&](const KVState& kv, int ring) {
+        return (paged_ ? 0 : slot * slot_kv_bytes(kv)) + static_cast<size_t>(ring) * row;
+    };
     size_t total = 0;
-    for_each_kept_run(L, [&](const KVState&, int, int n, int) { total += 2 * n * row; });
+    each_run([&](const KVState&, int, int n, int) { total += 2 * n * row; });
     out.tokens = tokens;
     out.kv_type = opts_.kv_type;
     out.kv.resize(total);
     out.conv.resize(conv_slab_bytes_);
     uint8_t* dst = out.kv.data();
-    for_each_kept_run(L, [&](const KVState& kv, int, int n, int ring) {
-        const size_t off = slot * slot_kv_bytes(kv) + static_cast<size_t>(ring) * row;
+    each_run([&](const KVState& kv, int, int n, int ring) {
+        const size_t off = run_off(kv, ring);
         CUDA_CHECK(cudaMemcpyAsync(dst, kv.k_cache + off, n * row, cudaMemcpyDeviceToHost, stream_));
         CUDA_CHECK(cudaMemcpyAsync(dst + n * row, kv.v_cache + off, n * row, cudaMemcpyDeviceToHost, stream_));
         dst += 2 * n * row;
@@ -568,9 +632,19 @@ void InklingEngine::restore_checkpoint_slot(int slot, const PrefixCheckpoint& cp
     size_t total = 0;
     for_each_kept_run(L, [&](const KVState&, int, int n, int) { total += 2 * n * row; });
     if (total != cp.kv.size()) throw std::runtime_error("restore_checkpoint: KV size mismatch");
+    if (paged_) {
+        // Fresh private blocks for the kept rows; a capture of the same engine laid them out block by block.
+        paged_->reset_slot(slot);
+        paged_->map_fresh(slot, L);
+        paged_upload_tables();
+    }
+    auto each_run = [&](auto&& fn) {
+        if (paged_) for_each_kept_run_paged(slot, L, fn);
+        else for_each_kept_run(L, fn);
+    };
     const uint8_t* src = cp.kv.data();
-    for_each_kept_run(L, [&](const KVState& kv, int, int n, int ring) {
-        const size_t off = slot * slot_kv_bytes(kv) + static_cast<size_t>(ring) * row;
+    each_run([&](const KVState& kv, int, int n, int ring) {
+        const size_t off = (paged_ ? 0 : slot * slot_kv_bytes(kv)) + static_cast<size_t>(ring) * row;
         CUDA_CHECK(cudaMemcpyAsync(kv.k_cache + off, src, n * row, cudaMemcpyHostToDevice, stream_));
         CUDA_CHECK(cudaMemcpyAsync(kv.v_cache + off, src + n * row, n * row, cudaMemcpyHostToDevice, stream_));
         src += 2 * n * row;
@@ -608,6 +682,7 @@ void InklingEngine::verify_launch(const std::vector<int32_t>& tokens) {
     const int B = static_cast<int>(tokens.size());
     if (B < 1 || B > kMaxVerify || B > B_max_ || B > logits_rows_) throw std::runtime_error("verify_tokens: bad batch size");
     if (cur_pos_ + B > full_cache_len_) throw std::runtime_error("verify_tokens: context limit exceeded");
+    if (paged_) throw std::runtime_error("speculative verify needs contiguous K/V (paged_kv off)");
     save_conv_state();
     CUDA_CHECK(cudaMemcpyAsync(d_tokens_, tokens.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     cuda::launch_fill_iota(d_pos_, cur_pos_, B, stream_);
@@ -706,7 +781,12 @@ void InklingEngine::run_layer(
     // segment; decode_batch keeps slot 0's bases and maps each row through d_slot_ids_ instead.
     KVState kv = kv_states_[st.step_idx];
     ConvPtrs cp = conv_ptrs_[st.step_idx];
-    const int64_t kv_slot_bytes = static_cast<int64_t>(slot_kv_bytes(kv));
+    // Paged: k_cache / v_cache stay pool bases and each sequence's block table row addresses its rows.
+    const bool paged = paged_ != nullptr;
+    const int bt_width = paged ? (kv.is_swa ? paged_swa_ring_ : paged_max_full_blocks_) : 0;
+    const int32_t* bt_base = paged ? paged_table(kv.is_swa, 0) : nullptr;
+    auto seq_table = [&](int seq) { return paged ? paged_table(kv.is_swa, seq) : nullptr; };
+    const int64_t kv_slot_bytes = paged ? 0 : static_cast<int64_t>(slot_kv_bytes(kv));
     if (cur_slot_ != 0) {
         kv.k_cache += cur_slot_ * kv_slot_bytes;
         kv.v_cache += cur_slot_ * kv_slot_bytes;
@@ -934,7 +1014,8 @@ void InklingEngine::run_layer(
             cfg.n_log_scale_floor, cfg.f_log_scale_alpha, stream_,
             fuse_small ? &lw.attn_sink_proj : nullptr, fuse_small ? &lw.attn_k_conv_proj : nullptr,
             fuse_small ? &lw.attn_v_conv_proj : nullptr,
-            x_f32[0], x_f32[1], x_f32[2], d_sinks_, hist_k, hist_v, opts_.kv_type);
+            x_f32[0], x_f32[1], x_f32[2], d_sinks_, hist_k, hist_v, opts_.kv_type,
+            seq_table(packed ? slot : cur_slot_), bt_width);
     };
     auto post_proj_slots = [&](bool fuse) {
         return cuda::launch_qkv_post_proj_slots(
@@ -945,7 +1026,8 @@ void InklingEngine::run_layer(
             B, kv.cache_len, lw.is_swa, cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative, cfg.n_shortconv_l_cache,
             cfg.f_qk_clip, cfg.f_relative_clip, eps, cfg.n_log_scale_floor, cfg.f_log_scale_alpha, stream_,
             fuse ? &lw.attn_sink_proj : nullptr, fuse ? &lw.attn_k_conv_proj : nullptr,
-            fuse ? &lw.attn_v_conv_proj : nullptr, x_f32[0], x_f32[1], x_f32[2], d_sinks_, opts_.kv_type);
+            fuse ? &lw.attn_v_conv_proj : nullptr, x_f32[0], x_f32[1], x_f32[2], d_sinks_, opts_.kv_type,
+            bt_base, bt_width);
     };
     if (slots) {
         if (!post_proj_slots(true)) {
@@ -987,11 +1069,12 @@ void InklingEngine::run_layer(
         const int32_t* pos = d_pos_ + r0;
         const uint8_t* kc = kv.k_cache + ko;
         const uint8_t* vc = kv.v_cache + ko;
+        const int32_t* bt = seq_table(packed ? slot : cur_slot_);
         const bool tiled = !slots && n > 16 && opts_.tiled_prefill_attn && cfg.head_dim == 128 && cfg.n_relative == 16 &&
             cuda::launch_attn_prefill_tiled(
                 q, rel, sinks, kc, vc, lw.attn_rel_bias, gate, gate_stride,
                 out_f32, wo_q8 ? out_q8 : nullptr, pos, n, kv.cache_len, lw.is_swa, cfg.n_swa,
-                cfg.n_head, cfg.n_head_kv, attn_extent, stream_, opts_.kv_type);
+                cfg.n_head, cfg.n_head_kv, attn_extent, stream_, opts_.kv_type, bt, bt_width);
         if (tiled) return; // gated attention output is already in d_wo_in_f32_
         if (cuda::attn_gqa_supported(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative)) {
             cuda::AttnPlan plan = cuda::attn_gqa_plan(hint, lw.is_swa, cfg.n_swa, n, cfg.n_head, cfg.n_head_kv,
@@ -1014,7 +1097,7 @@ void InklingEngine::run_layer(
                 d_fa_split_partial_, d_fa_split_meta_, d_fa_split_counter_,
                 pos, n, plan.n_splits, plan.share_kv, kv.cache_len, lw.is_swa, cfg.n_swa,
                 cfg.n_head, cfg.n_head_kv, attn_extent, stream_, policy,
-                slots ? d_slot_ids_ : nullptr, kv_slot_bytes, opts_.kv_type);
+                slots ? d_slot_ids_ : nullptr, kv_slot_bytes, opts_.kv_type, slots ? bt_base : bt, bt_width);
         } else {
             if (slots) throw std::runtime_error("decode_batch: attention shape needs k_attn_gqa");
             float* attn_out = d_attn_out_ + r0 * q_dim;
@@ -1023,7 +1106,7 @@ void InklingEngine::run_layer(
                 attn_out, d_fa_split_partial_, d_fa_split_meta_,
                 pos, n, hint, kv.cache_len, lw.is_swa, cfg.n_swa,
                 cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative,
-                attn_extent, stream_, opts_.kv_type);
+                attn_extent, stream_, opts_.kv_type, bt, bt_width);
             cuda::launch_sigmoid_mul_q8_1(attn_out, gate, out_f32, out_q8, q_dim, n, gate_stride, stream_);
         }
     };
@@ -1434,6 +1517,10 @@ void InklingEngine::forward_batch_impl(
                 }
             }
         }
+        if (paged_) {
+            paged_prepare(cur_slot_, cur_pos_, static_cast<int>(B));
+            paged_upload_tables();
+        }
         CUDA_CHECK(cudaMemcpyAsync(d_tokens_, tokens + off, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         cuda::launch_fill_iota(d_pos_, cur_pos_, B, stream_);
 
@@ -1496,6 +1583,12 @@ int32_t InklingEngine::decode_step(
         std::vector<float>* logits_host) {
     if (cur_pos_ >= full_cache_len_) {
         throw std::runtime_error("Context limit exceeded in decode_step");
+    }
+    if (paged_) {
+        // Before any graph capture: the table upload and copy-on-write are host-driven, the graph only reads the
+        // table through its fixed device pointer.
+        paged_prepare(0, cur_pos_, 1);
+        paged_upload_tables();
     }
 
     CUDA_CHECK(cudaMemcpyAsync(d_tokens_, &token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -1670,6 +1763,14 @@ void InklingEngine::prefill_slots_packed(const std::vector<PrefillSegment>& segm
         row += sg.n_tokens;
         hint = std::max(hint, pos0 + sg.n_tokens);
     }
+    if (paged_) {
+        // All segments' blocks or none: a failed allocation must not advance some slots' block maps.
+        PagedBlockNeed need;
+        for (const PackedSegMeta& m : meta) need += paged_->need_to_reach(m.slot, slot_pos(m.slot) + m.n_tokens);
+        if (!paged_->can_allocate(need.full, need.swa)) throw PagedKVOutOfBlocks("prefill_slots_packed: out of K/V blocks");
+        for (const PackedSegMeta& m : meta) paged_prepare(m.slot, slot_pos(m.slot), m.n_tokens);
+        paged_upload_tables();
+    }
     CUDA_CHECK(cudaMemcpyAsync(d_tokens_, h_tok.data(), total * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_pos.data(), total * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     packed_segs_ = &meta;
@@ -1730,6 +1831,13 @@ void InklingEngine::decode_batch(const std::vector<int>& slots, const std::vecto
         h_slot[b] = s;
         hint = std::max(hint, pos + 1);
     }
+    if (paged_) {
+        PagedBlockNeed need;
+        for (int b = 0; b < B; ++b) need += paged_->need_to_reach(slots[b], h_pos[b] + 1);
+        if (!paged_->can_allocate(need.full, need.swa)) throw PagedKVOutOfBlocks("decode_batch: out of K/V blocks");
+        for (int b = 0; b < B; ++b) paged_prepare(slots[b], h_pos[b], 1);
+        paged_upload_tables();
+    }
     CUDA_CHECK(cudaMemcpyAsync(d_tokens_, h_tok, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_pos, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_slot_ids_, h_slot, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
@@ -1776,7 +1884,7 @@ double InklingEngine::bench_decode_loop(int n_gen, const SamplerParams& sampler)
     CUDA_CHECK(cudaEventCreate(&ev1));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-    if (can_use_cuda_graph_) {
+    if (can_use_cuda_graph_ && !paged_) { // paged decode maps blocks on the host every step (decode_step)
         CUDA_CHECK(cudaEventRecord(ev0, stream_));
         for (int i = 0; i < n_gen; ++i) {
             if (cur_pos_ >= full_cache_len_) break;
@@ -1828,6 +1936,224 @@ double InklingEngine::bench_prefill(int n_prompt) {
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
     return static_cast<double>(ms);
+}
+
+void InklingEngine::init_paged_pools() {
+    constexpr size_t kSafetyMargin = size_t(512) << 20; // cuBLAS workspaces, lazily loaded kernels, vision scratch
+    const double mib = 1024.0 * 1024.0;
+    const size_t row = kv_row_bytes_;
+    const size_t full_blk = static_cast<size_t>(n_full_layers_) * 2 * kKVBlockSize * row;
+    const size_t swa_blk = static_cast<size_t>(n_swa_layers_) * 2 * kKVBlockSize * row;
+    const size_t max_full = n_full_layers_ ? static_cast<size_t>(max_batch_) * paged_max_full_blocks_ : 0;
+    const size_t max_swa = n_swa_layers_ ? static_cast<size_t>(max_batch_) * paged_swa_ring_ : 0;
+    const size_t worst = full_blk * max_full + swa_blk * max_swa;
+
+    const size_t full_bt_n = static_cast<size_t>(max_batch_) * paged_max_full_blocks_;
+    const size_t swa_bt_n = static_cast<size_t>(max_batch_) * paged_swa_ring_;
+    d_full_bt_ = reinterpret_cast<int32_t*>(alloc_gpu(full_bt_n * sizeof(int32_t)));
+    d_swa_bt_ = reinterpret_cast<int32_t*>(alloc_gpu(swa_bt_n * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_full_bt_, 0, full_bt_n * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_swa_bt_, 0, swa_bt_n * sizeof(int32_t)));
+    d_full_kv_ptrs_ = reinterpret_cast<uint8_t**>(alloc_gpu(2 * std::max(1, n_full_layers_) * sizeof(uint8_t*)));
+    d_swa_kv_ptrs_ = reinterpret_cast<uint8_t**>(alloc_gpu(2 * std::max(1, n_swa_layers_) * sizeof(uint8_t*)));
+    for (int i = 0; i < kTableStages; ++i) {
+        CUDA_CHECK(cudaHostAlloc(&h_bt_stage_[i], (full_bt_n + swa_bt_n) * sizeof(int32_t), cudaHostAllocDefault));
+        CUDA_CHECK(cudaEventCreateWithFlags(&bt_stage_ev_[i], cudaEventDisableTiming));
+    }
+
+    // Sized last, so the vision encoder (loaded before the engine) and every fixed workspace are already resident.
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    size_t budget = opts_.kv_pool_mb > 0 ? static_cast<size_t>(opts_.kv_pool_mb) << 20
+                                         : (free_b > kSafetyMargin ? free_b - kSafetyMargin : 0);
+    budget = std::min(budget, worst);
+    // Every position needs one full and (while in the window) one SWA row per layer kind: equal block counts first,
+    // then whatever the capped pool leaves goes to the other.
+    size_t num_full = 0, num_swa = 0;
+    if (full_blk > 0 && swa_blk > 0) {
+        const size_t n_eq = budget / (full_blk + swa_blk);
+        num_swa = std::min(max_swa, n_eq);
+        size_t rem = budget - num_swa * swa_blk;
+        num_full = std::min(max_full, rem / full_blk);
+        rem -= num_full * full_blk;
+        if (num_swa < max_swa) num_swa += std::min(max_swa - num_swa, rem / swa_blk);
+    } else if (full_blk > 0) {
+        num_full = std::min(max_full, budget / full_blk);
+    } else if (swa_blk > 0) {
+        num_swa = std::min(max_swa, budget / swa_blk);
+    }
+    // One forward of B_max_ rows into one slot (+ a copy-on-write tail) must always fit.
+    const size_t min_blocks = static_cast<size_t>(kv_blocks_for(B_max_)) + 1;
+    if ((n_full_layers_ > 0 && num_full < min_blocks) || (n_swa_layers_ > 0 && num_swa < min_blocks)) {
+        const size_t need = (n_full_layers_ ? full_blk : 0) * min_blocks + (n_swa_layers_ ? swa_blk : 0) * min_blocks;
+        throw std::runtime_error("paged K/V pool of " + std::to_string(static_cast<long long>(budget / mib)) +
+                                 " MiB holds " + std::to_string(num_full) + " full / " + std::to_string(num_swa) +
+                                 " SWA blocks, but one " + std::to_string(B_max_) + "-token forward needs " +
+                                 std::to_string(min_blocks) + " of each (" +
+                                 std::to_string(static_cast<long long>(need / mib + 1)) + " MiB; free VRAM " +
+                                 std::to_string(static_cast<long long>(free_b / mib)) +
+                                 " MiB); raise --kv-pool-mb or lower --chunk");
+    }
+
+    std::vector<uint8_t*> full_ptrs(2 * std::max(1, n_full_layers_), nullptr), swa_ptrs(2 * std::max(1, n_swa_layers_), nullptr);
+    int fi = 0, si = 0;
+    for (KVState& kv : kv_states_) {
+        const size_t bytes = (kv.is_swa ? num_swa : num_full) * kKVBlockSize * row;
+        kv.k_cache = reinterpret_cast<uint8_t*>(alloc_gpu(bytes));
+        kv.v_cache = reinterpret_cast<uint8_t*>(alloc_gpu(bytes));
+        kv_cache_bytes_ += 2 * align_up(bytes, 256);
+        if (kv.is_swa) {
+            swa_ptrs[si] = kv.k_cache;
+            swa_ptrs[n_swa_layers_ + si++] = kv.v_cache;
+        } else {
+            full_ptrs[fi] = kv.k_cache;
+            full_ptrs[n_full_layers_ + fi++] = kv.v_cache;
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(d_full_kv_ptrs_, full_ptrs.data(), full_ptrs.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_swa_kv_ptrs_, swa_ptrs.data(), swa_ptrs.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+
+    PagedKVManager::Config pc;
+    pc.max_batch = max_batch_;
+    pc.max_full_blocks = paged_max_full_blocks_;
+    pc.swa_ring_blocks = paged_swa_ring_;
+    pc.num_full_blocks = static_cast<int>(num_full);
+    pc.num_swa_blocks = static_cast<int>(num_swa);
+    pc.n_swa = weights_.cfg.n_swa;
+    pc.max_prefix_entries = 32; // each pins a ~3.5 MiB host short-conv snapshot
+    paged_ = std::make_unique<PagedKVManager>(pc);
+    paged_->set_on_evict([this](uint64_t id) {
+        auto it = paged_conv_.find(id);
+        if (it == paged_conv_.end()) return;
+        if (paged_conv_spare_.size() < 4) paged_conv_spare_.push_back(std::move(it->second));
+        paged_conv_.erase(it);
+    });
+}
+
+void InklingEngine::paged_prepare(int slot, int pos, int n) {
+    cow_ops_.clear();
+    paged_->prepare_write(slot, pos, n, cow_ops_);
+    for (const CowCopyOp& op : cow_ops_) {
+        const int nl = op.swa ? n_swa_layers_ : n_full_layers_;
+        uint8_t** ptrs = op.swa ? d_swa_kv_ptrs_ : d_full_kv_ptrs_;
+        cuda::launch_kv_copy_block(ptrs, ptrs + nl, nl, op.src_blk, op.dst_blk, op.n_rows, kv_row_bytes_, stream_);
+    }
+}
+
+void InklingEngine::paged_upload_tables() {
+    // Rows go through a pinned staging buffer that is reused only after its previous upload completed: chunked
+    // prefill enqueues the next chunk's table while the GPU may still be reading the last one.
+    const size_t full_w = paged_max_full_blocks_, swa_w = paged_swa_ring_;
+    int32_t* stage = nullptr;
+    int si = 0;
+    for (int s = 0; s < max_batch_; ++s) {
+        if (!paged_->take_dirty(s)) continue;
+        if (!stage) {
+            si = bt_stage_next_;
+            bt_stage_next_ = (bt_stage_next_ + 1) % kTableStages;
+            CUDA_CHECK(cudaEventSynchronize(bt_stage_ev_[si]));
+            stage = h_bt_stage_[si];
+        }
+        int32_t* row = stage + s * (full_w + swa_w);
+        paged_->export_full_row(s, row);
+        paged_->export_swa_row(s, row + full_w);
+        CUDA_CHECK(cudaMemcpyAsync(d_full_bt_ + s * full_w, row, full_w * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_swa_bt_ + s * swa_w, row + full_w, swa_w * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    }
+    if (stage) CUDA_CHECK(cudaEventRecord(bt_stage_ev_[si], stream_));
+}
+
+PagedKVStats InklingEngine::paged_kv_stats() const { return paged_ ? paged_->stats() : PagedKVStats{}; }
+
+PagedBlockNeed InklingEngine::paged_need_to_reach(int slot, int target_pos) const {
+    check_slot(slot);
+    return paged_ ? paged_->need_to_reach(slot, std::min(target_pos, full_cache_len_)) : PagedBlockNeed{};
+}
+
+PagedBlockNeed InklingEngine::paged_need_fresh(int cached_tokens, int target_pos) const {
+    return paged_ ? paged_->need_fresh(cached_tokens, std::min(target_pos, full_cache_len_)) : PagedBlockNeed{};
+}
+
+bool InklingEngine::paged_can_allocate(const PagedBlockNeed& need, const std::vector<int32_t>* keep_tokens,
+                                       const std::vector<ImageSpanTag>* keep_tags) const {
+    return !paged_ || paged_->can_allocate_keeping(need.full, need.swa, keep_tokens, keep_tags);
+}
+
+bool InklingEngine::paged_can_admit(int prompt_tokens, int cached_tokens) const {
+    constexpr int kDecodeHeadroom = kKVBlockSize; // the first decode steps never wait for a block
+    return paged_can_allocate(paged_need_fresh(cached_tokens, prompt_tokens + kDecodeHeadroom));
+}
+
+int InklingEngine::paged_match_prefix(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) const {
+    return paged_ ? paged_->match_len(tokens, tags) : 0;
+}
+
+bool InklingEngine::paged_has_prefix(const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags) const {
+    return paged_ && paged_->has_prefix(tokens, len, tags);
+}
+
+int InklingEngine::paged_restore_prefix(int slot, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) {
+    check_slot(slot);
+    if (!paged_) return 0;
+    if (slot_pos(slot) != 0 || paged_->slot_pos(slot) != 0) reset_slot(slot);
+    uint64_t id = 0;
+    const int L = paged_->restore_prefix(slot, tokens, tags, &id);
+    if (L == 0) return 0;
+    auto it = paged_conv_.find(id);
+    if (it == paged_conv_.end() || it->second.size() != conv_slab_bytes_) {
+        paged_->reset_slot(slot);
+        throw std::runtime_error("paged_restore_prefix: missing short-conv snapshot");
+    }
+    if (conv_slab_bytes_ > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(d_conv_slab_ + slot * slot_conv_floats_, it->second.data(), conv_slab_bytes_,
+                                   cudaMemcpyHostToDevice, stream_));
+    }
+    paged_upload_tables();
+    slot_pos_ref(slot) = L;
+    if (slot == 0) cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
+    // the snapshot copy must finish before the entry can be evicted
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return L;
+}
+
+bool InklingEngine::paged_register_prefix(int slot, const std::vector<int32_t>& tokens, int len,
+                                          const std::vector<ImageSpanTag>& tags) {
+    check_slot(slot);
+    // The short-conv state is the slot's current one, so the slot must sit exactly at len.
+    if (!paged_ || len < 1 || len != slot_pos(slot) || len > static_cast<int>(tokens.size())) return false;
+    if (paged_->has_prefix(tokens, len, tags)) return false;
+    PinnedBytes snap;
+    if (!paged_conv_spare_.empty()) {
+        snap = std::move(paged_conv_spare_.back());
+        paged_conv_spare_.pop_back();
+    }
+    snap.resize(conv_slab_bytes_);
+    if (conv_slab_bytes_ > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(snap.data(), d_conv_slab_ + slot * slot_conv_floats_, conv_slab_bytes_,
+                                   cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    uint64_t id = 0;
+    if (!paged_->register_prefix(slot, tokens, len, tags, &id)) {
+        paged_conv_spare_.push_back(std::move(snap));
+        return false;
+    }
+    paged_conv_[id] = std::move(snap);
+    return true;
+}
+
+bool InklingEngine::paged_check_invariants(std::string* why) const {
+    if (!paged_) return true;
+    if (!paged_->check_invariants(why)) return false;
+    if (paged_conv_.size() != static_cast<size_t>(paged_->stats().prefix_entries)) {
+        if (why) *why = "short-conv snapshots != prefix entries";
+        return false;
+    }
+    return true;
+}
+
+void InklingEngine::paged_clear_prefixes() {
+    if (paged_) paged_->clear_prefixes();
 }
 
 } // namespace inkling
