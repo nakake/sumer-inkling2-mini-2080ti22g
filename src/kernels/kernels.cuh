@@ -386,6 +386,18 @@ void launch_moe_ffn_batch(
 // B = 1 greedy result of launch_softcap_and_sample into d_out_tokens[r]. scratch_val_idx: rows * 128 floats.
 void launch_softcap_argmax_rows(float* logits, int n_vocab_unpadded, int64_t row_stride, int rows, float softcap,
                                 int32_t* d_out_tokens, float* scratch_val_idx, cudaStream_t stream);
+// Softcap one row in place (no argmax); no-op for softcap <= 0. With launch_apply_penalties and then
+// launch_softcap_and_sample(softcap = 0) this is the penalized decode path.
+void launch_softcap_only(float* logits, int n_vocab_unpadded, float softcap, cudaStream_t stream);
+// logits[pen_ids[i]] -= freq * pen_counts[i] + pres for i < n. n / (pres, freq) come from d_pen_n / d_pen_params
+// when non-null (fixed grid: CUDA Graph capture-safe while they change), else from the *_val arguments.
+void launch_apply_penalties(float* logits, int n_vocab, const int32_t* pen_ids, const int32_t* pen_counts,
+                            const int32_t* d_pen_n, const float2* d_pen_params, int pen_n_val, float pres_val,
+                            float freq_val, cudaStream_t stream);
+// ids[idx] = id; counts[idx] = count; *d_n = n. Values travel as kernel arguments (copied at launch), so no host
+// staging buffer can be overwritten while an earlier update is still queued.
+void launch_penalty_record(int32_t* ids, int32_t* counts, int32_t* d_n, int idx, int32_t id, int32_t count,
+                           int32_t n, cudaStream_t stream);
 // Final output + softcap + GPU sample & step advance
 void launch_softcap_and_sample(
         float* logits, // [B, n_vocab_unpadded] (softcapped in place if cap > 0)

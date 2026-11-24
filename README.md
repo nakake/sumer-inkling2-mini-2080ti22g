@@ -40,7 +40,7 @@ cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"
 cmake --build build -j8
 
 # 単体カーネル精度・帯域テスト
-CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 219 項目（218 [Test] + Tokenizer 検証; 実モデルがあれば prefill 競合 / verify logits / プレフィックス復元 / 連続バッチ / KV 量子化 / 長文脈ビット一致 / DSpark Graph / Tensor Core ViT Attention・mmproj 統合テストも実行）
+CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 223 項目（222 [Test] + Tokenizer 検証; 実モデルがあれば prefill 競合 / verify logits / プレフィックス復元 / 連続バッチ / KV 量子化 / 長文脈ビット一致 / DSpark Graph / Tensor Core ViT Attention・mmproj 統合テストも実行）
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
 ./build/test_server_api                         # 519 項目: chat template / tool_calls / JSON 文法 / stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード
 ```
@@ -168,7 +168,7 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 
 **その他**:
 - `stop`: 文字列または最大 4 個の配列（chat は content チャネル、`/v1/completions` は本文に適用）。ストリーミングでも停止文字列の途中までを送らない（停止文字列の接頭辞になりうる末尾だけ保留）。一致したら手前までを返し `finish_reason:"stop"`
-- `presence_penalty` / `frequency_penalty`（`[-2, 2]`）: 生成済みトークン（特殊トークン以外）に OpenAI と同じ加算ペナルティ。0 のときは追加コストなし
+- `presence_penalty` / `frequency_penalty`（`[-2, 2]`）: 生成済みトークン（特殊トークン以外）に OpenAI と同じ加算ペナルティ。GPU 上でスロット毎の出現回数から softcap 後のロジットに適用し（`k_apply_penalties`、CUDA Graph 内でも回数・係数をデバイスから読む）、単一系列・連続バッチとも GPU サンプリングのまま（旧ホスト経路と出力はビット一致、DSpark は迂回）。`response_format` 併用時はホスト側の TokenPolicy が適用する。0 のときは追加コストなし
 - 受信側の `Transfer-Encoding: chunked`（上限 64 MiB、不正なフレーミングは 400）
 - `content: null`・テキスト / 画像 part 配列・`developer` ロール・`user` / `store` / `metadata` / `service_tier` を受け付ける。
 - **Bearer 認証（`--api-key <key>`）＋ SSE 例外ガード**: `OPTIONS` と `GET`/`HEAD /health`（`/v1/health`）以外で `Authorization: Bearer <key>` を定数時間比較で検証（不正・欠落時は `401 Unauthorized` + `WWW-Authenticate: Bearer`）。また SSE 開始後の例外で 2 重の HTTP 応答を流さないようガードし、ストリーム途中の異常時はソケットを安全に切断する。

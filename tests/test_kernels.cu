@@ -2,6 +2,7 @@
 #include "inkling/dspark.hpp"
 #include "inkling/engine.hpp"
 #include "inkling/image_decode.hpp"
+#include "inkling/openai_api.hpp"
 #include "inkling/sampling.hpp"
 #include "inkling/gguf.hpp"
 #include "inkling/tokenizer.hpp"
@@ -1816,6 +1817,158 @@ int main() {
         }
     }
 
+    // 4b'. Presence / frequency penalties: softcap_only -> apply_penalties -> sample(softcap 0) vs an FP32 host
+    //      reference of TokenPolicy::sample's arithmetic on the GPU-softcapped row (bitwise), host-value and
+    //      device-value (graph) launches, and a captured graph replayed with new n / params.
+    {
+        const int V = 50000;
+        const float cap = 30.0f;
+        std::mt19937 rng(321);
+        std::normal_distribution<float> nd(0.0f, 8.0f);
+        std::vector<float> raw(V);
+        for (auto& v : raw) v = nd(rng);
+        // ids: repeated counts, an id < 0, an id >= V and a zero count (all ignored by the kernel)
+        std::vector<int32_t> ids, cnts;
+        std::uniform_int_distribution<int> ud(0, V - 1);
+        for (int i = 0; i < 700; ++i) { ids.push_back(ud(rng)); cnts.push_back(1 + i % 5); }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        cnts.resize(ids.size());
+        // the raw argmax gets a large count so the greedy pick moves
+        const int32_t top = static_cast<int32_t>(std::max_element(raw.begin(), raw.end()) - raw.begin());
+        if (std::find(ids.begin(), ids.end(), top) == ids.end()) { ids.push_back(top); cnts.push_back(7); }
+        ids.push_back(-1); cnts.push_back(3);
+        ids.push_back(V + 5); cnts.push_back(3);
+        ids.push_back((top + 1) % V); cnts.push_back(0);
+        const int n = static_cast<int>(ids.size());
+
+        float *dl = nullptr, *dref = nullptr, *dscr = nullptr;
+        int32_t *dtok = nullptr, *dpos = nullptr, *dn = nullptr;
+        float2* dpar = nullptr;
+        void* dss = nullptr;
+        CUDA_CHECK(cudaMalloc(&dl, V * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dref, V * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dscr, 256 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dtok, sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&dpos, sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&dn, sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&dpar, sizeof(float2)));
+        CUDA_CHECK(cudaMalloc(&dss, cuda::gpu_sampler_scratch_bytes()));
+        CUDA_CHECK(cudaMemset(dss, 0, cuda::gpu_sampler_scratch_bytes()));
+        int32_t* did = dev_upload(ids);
+        int32_t* dcnt = dev_upload(cnts);
+        // Blocking stream: ordered after the legacy-stream cudaMemcpy uploads (a pageable H2D copy may still be in
+        // flight when cudaMemcpy returns), yet capturable unlike the legacy stream itself.
+        cudaStream_t st;
+        CUDA_CHECK(cudaStreamCreate(&st));
+
+        // GPU-softcapped row (the bitwise base both paths start from)
+        CUDA_CHECK(cudaMemcpy(dl, raw.data(), V * sizeof(float), cudaMemcpyHostToDevice));
+        cuda::launch_softcap_only(dl, V, cap, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        const std::vector<float> capped = dev_download(dl, V);
+        // softcap_only must equal the softcap the unpenalized sampler applies in place
+        CUDA_CHECK(cudaMemcpy(dl, raw.data(), V * sizeof(float), cudaMemcpyHostToDevice));
+        cuda::launch_softcap_and_sample(dl, V, 1, cap, 0.0f, 0, 1.0f, 0.0f, 0, dtok, nullptr, false, st, dscr);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        const bool cap_same = std::memcmp(dev_download(dl, V).data(), capped.data(), V * 4) == 0;
+
+        auto host_pen = [&](float pres, float freq, int nn) {
+            std::vector<float> r = capped;
+            for (int i = 0; i < nn; ++i) {
+                if (ids[i] >= 0 && ids[i] < V && cnts[i] > 0) r[ids[i]] -= freq * static_cast<float>(cnts[i]) + pres;
+            }
+            return r;
+        };
+        auto host_argmax = [](const std::vector<float>& r) {
+            int32_t b = 0;
+            for (int32_t i = 1; i < static_cast<int32_t>(r.size()); ++i) if (r[i] > r[b]) b = i;
+            return b;
+        };
+        // one penalized sample from raw; device_vals: n / params read from dn / dpar
+        auto run_pen = [&](float pres, float freq, int nn, const SamplerParams& sp, bool device_vals, std::vector<float>& row) {
+            CUDA_CHECK(cudaMemcpy(dl, raw.data(), V * sizeof(float), cudaMemcpyHostToDevice));
+            const float2 par = make_float2(pres, freq);
+            CUDA_CHECK(cudaMemcpy(dn, &nn, sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dpar, &par, sizeof(float2), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemset(dpos, 0, sizeof(int32_t)));
+            cuda::launch_softcap_only(dl, V, cap, st);
+            cuda::launch_apply_penalties(dl, V, did, dcnt, device_vals ? dn : nullptr, device_vals ? dpar : nullptr,
+                                         nn, pres, freq, st);
+            cuda::launch_softcap_and_sample(dl, V, 1, 0.0f, sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.seed,
+                                            dtok, dpos, true, st, dscr, dss);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            row = dev_download(dl, V);
+            return dev_download(dtok, 1)[0];
+        };
+        // reference sample: the host-penalized row through the unpenalized sampler
+        auto run_ref = [&](const std::vector<float>& r, const SamplerParams& sp) {
+            CUDA_CHECK(cudaMemcpy(dref, r.data(), V * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemset(dpos, 0, sizeof(int32_t)));
+            cuda::launch_softcap_and_sample(dref, V, 1, 0.0f, sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.seed,
+                                            dtok, dpos, true, st, dscr, dss);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            return dev_download(dtok, 1)[0];
+        };
+        const float pens[][2] = {{0.0f, 0.0f}, {0.6f, 0.4f}, {2.0f, 2.0f}, {-2.0f, -2.0f}, {1.3f, -0.7f}, {-0.25f, 1.75f}, {0.0f, 1.0f}};
+        bool all_ok = cap_same;
+        int greedy_moved = 0;
+        for (const auto& pf : pens) {
+            const std::vector<float> ref = host_pen(pf[0], pf[1], n);
+            for (int mode = 0; mode < 3; ++mode) {
+                SamplerParams sp;
+                if (mode == 1) { sp.temperature = 0.8f; sp.top_p = 0.95f; sp.seed = 77; }
+                if (mode == 2) { sp.temperature = 1.1f; sp.top_k = 40; sp.min_p = 0.02f; sp.seed = 5; }
+                for (int dv = 0; dv < 2; ++dv) {
+                    std::vector<float> row;
+                    const int32_t t = run_pen(pf[0], pf[1], n, sp, dv == 1, row);
+                    const bool row_ok = std::memcmp(row.data(), ref.data(), V * 4) == 0;
+                    const int32_t want = mode == 0 ? host_argmax(ref) : run_ref(ref, sp);
+                    all_ok &= row_ok && t == want;
+                    if (mode == 0 && dv == 0 && t != top) ++greedy_moved;
+                }
+            }
+        }
+        // zero penalties leave the softcapped row untouched
+        {
+            std::vector<float> row;
+            run_pen(0.0f, 0.0f, n, SamplerParams{}, true, row);
+            all_ok &= std::memcmp(row.data(), capped.data(), V * 4) == 0;
+        }
+        // CUDA Graph: capture once with device n / params, replay with changed values
+        bool graph_ok = true;
+        {
+            CUDA_CHECK(cudaMemcpy(dl, raw.data(), V * sizeof(float), cudaMemcpyHostToDevice));
+            cudaGraph_t g;
+            cudaGraphExec_t ge;
+            CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            cuda::launch_softcap_only(dl, V, cap, st);
+            cuda::launch_apply_penalties(dl, V, did, dcnt, dn, dpar, 0, 0.0f, 0.0f, st);
+            cuda::launch_softcap_and_sample(dl, V, 1, 0.0f, 0.0f, 0, 1.0f, 0.0f, 0, dtok, nullptr, false, st, dscr);
+            CUDA_CHECK(cudaStreamEndCapture(st, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            const struct { int nn; float pres, freq; } reps[] = {{n, 0.6f, 0.4f}, {n / 3, -1.5f, 2.0f}, {0, 2.0f, 2.0f}, {n, 0.0f, 0.0f}, {n - 3, 0.9f, 0.1f}};
+            for (const auto& r : reps) {
+                CUDA_CHECK(cudaMemcpy(dl, raw.data(), V * sizeof(float), cudaMemcpyHostToDevice));
+                const float2 par = make_float2(r.pres, r.freq);
+                CUDA_CHECK(cudaMemcpy(dn, &r.nn, sizeof(int32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dpar, &par, sizeof(float2), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaGraphLaunch(ge, st));
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                const std::vector<float> ref = host_pen(r.pres, r.freq, r.nn);
+                graph_ok &= std::memcmp(dev_download(dl, V).data(), ref.data(), V * 4) == 0 &&
+                            dev_download(dtok, 1)[0] == host_argmax(ref);
+            }
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+        }
+        printf("[Test GPU penalties (7 pres/freq pairs x greedy/2 stochastic x host/device params, n=%d incl. ignored ids)] "
+               "softcap_only==sampler softcap=%d rows+tokens bitwise=%d greedy moved %d/6 graph replay=%d %s\n", n,
+               (int)cap_same, (int)all_ok, greedy_moved, (int)graph_ok, pass_fail(all_ok && graph_ok && greedy_moved >= 4));
+        cudaStreamDestroy(st);
+        for (void* p : std::initializer_list<void*>{dl, dref, dscr, dtok, dpos, dn, dpar, dss, did, dcnt}) cudaFree(p);
+    }
+
     // 4c. Stage 4B multi-sequence kernels: B tokens of distinct slots at heterogeneous positions (incl. SWA ring
     //     wrap) must equal the single-sequence kernel run once per token on that slot's state, bit for bit.
     {
@@ -2348,6 +2501,167 @@ int main() {
                 ok &= matched == n_seq * n_gen;
                 printf("[Test 4-slot continuous batching vs solo kv=%s (prompts 37/530/1100/1700, greedy+temp0.7)] tokens %d/%d, "
                        "prefill logits bitwise=%d %s\n", kv_cache_type_name(kvt), matched, n_seq * n_gen, (int)ok, pass_fail(ok));
+            }
+            // (q) GPU presence / frequency penalties on the real model. decode_step with penalties: CUDA Graph on ==
+            //     off bitwise (tokens and penalized logits), greedy == the host TokenPolicy reference token for token
+            //     with bitwise-equal penalized rows; the zero-penalty graph afterwards is unchanged. decode_batch with
+            //     penalized and unpenalized slots == each sequence's solo decode_step, bit for bit.
+            {
+                const int n_gen = 64;
+                const std::vector<int32_t> prompt(toks.begin(), toks.begin() + 120);
+                const float pres = 1.5f, freq = 2.0f; // the prompt-copying continuation needs a strong push to move
+                // gen: tokens; lgs: per-step logits rows returned by decode_step
+                auto run_gpu = [&](InklingEngine& eng, SamplerParams sp, std::vector<int32_t>& gen, std::vector<std::vector<float>>& lgs) {
+                    eng.reset();
+                    std::vector<float> lg;
+                    eng.prefill(prompt, &lg);
+                    int32_t t = static_cast<int32_t>(std::max_element(lg.begin(), lg.end()) - lg.begin());
+                    const uint64_t seed0 = sp.seed;
+                    gen.assign(1, t);
+                    lgs.clear();
+                    for (int g = 1; g < n_gen; ++g) {
+                        if ((sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f) && !mt.is_special(t)) {
+                            eng.record_penalty_token(0, t);
+                        }
+                        sp.seed = seed0 + static_cast<uint64_t>(g) * 1315423911ULL;
+                        lgs.emplace_back();
+                        t = eng.decode_step(t, sp, &lgs.back());
+                        gen.push_back(t);
+                    }
+                };
+                SamplerParams pg;
+                pg.presence_penalty = pres;
+                pg.frequency_penalty = freq;
+                SamplerParams ps = pg;
+                ps.temperature = 0.7f; ps.top_p = 0.9f; ps.seed = 17;
+                std::vector<int32_t> g_on, g_off, s_on, s_off, plain0, plain1, ref;
+                std::vector<std::vector<float>> l_on, l_off, ls_on, ls_off, l_tmp, l_ref;
+                {
+                    EngineOptions eo;
+                    eo.max_context = 2048;
+                    InklingEngine eng(mw, eo);
+                    run_gpu(eng, SamplerParams{}, plain0, l_tmp);
+                    run_gpu(eng, pg, g_on, l_on);
+                    run_gpu(eng, ps, s_on, ls_on);
+                    run_gpu(eng, SamplerParams{}, plain1, l_tmp);
+                    // host reference: unpenalized GPU rows, TokenPolicy penalties + greedy on the host
+                    eng.reset();
+                    std::vector<float> lg;
+                    eng.prefill(prompt, &lg);
+                    TokenPolicy pol(mt, pres, freq, nullptr, false);
+                    GenParams gp;
+                    gp.temperature = 0.0f;
+                    int32_t t = pol.sample(lg, gp, 0);
+                    ref.assign(1, t);
+                    for (int g = 1; g < n_gen; ++g) {
+                        l_ref.emplace_back();
+                        eng.decode_step(t, SamplerParams{}, &l_ref.back());
+                        t = pol.sample(l_ref.back(), gp, 0); // penalizes l_ref.back() in place
+                        ref.push_back(t);
+                    }
+                }
+                {
+                    EngineOptions eo;
+                    eo.max_context = 2048;
+                    eo.use_cuda_graph = false;
+                    InklingEngine eng(mw, eo);
+                    run_gpu(eng, pg, g_off, l_off);
+                    run_gpu(eng, ps, s_off, ls_off);
+                }
+                auto rows_eq = [](const std::vector<std::vector<float>>& a, const std::vector<std::vector<float>>& b) {
+                    if (a.size() != b.size()) return false;
+                    for (size_t i = 0; i < a.size(); ++i) {
+                        if (a[i].size() != b[i].size() || std::memcmp(a[i].data(), b[i].data(), a[i].size() * 4) != 0) return false;
+                    }
+                    return true;
+                };
+                int differs = 0;
+                for (int g = 0; g < n_gen; ++g) differs += g_on[g] != plain0[g];
+                const bool graph_eq = g_on == g_off && rows_eq(l_on, l_off) && s_on == s_off && rows_eq(ls_on, ls_off);
+                const bool ref_eq = g_on == ref && rows_eq(l_on, l_ref);
+                const bool plain_eq = plain0 == plain1;
+                printf("[Test decode_step GPU penalties (pres %.1f freq %.1f, %d tokens)] graph on==off bitwise=%d, greedy == host "
+                       "TokenPolicy tokens+rows=%d, differs from unpenalized at %d steps, zero-penalty graph unchanged=%d %s\n",
+                       pres, freq, n_gen, (int)graph_eq, (int)ref_eq, differs, (int)plain_eq,
+                       pass_fail(graph_eq && ref_eq && plain_eq && differs > 0));
+
+                // decode_batch: slots {0: penalized greedy, 1: unpenalized greedy, 2: penalized greedy / temp 0.7}
+                for (int variant = 0; variant < 2; ++variant) {
+                    const int n_seq = 3;
+                    std::vector<std::vector<int32_t>> prompts(n_seq);
+                    for (int q = 0; q < n_seq; ++q) prompts[q].assign(toks.begin() + q * 40, toks.begin() + q * 40 + 90 + q * 17);
+                    std::vector<SamplerParams> sp(n_seq);
+                    sp[0] = pg;
+                    sp[2] = variant == 0 ? pg : ps;
+                    sp[2].presence_penalty = 1.2f;
+                    sp[2].frequency_penalty = -0.3f;
+                    auto at = [&](int q, int g) { SamplerParams p = sp[q]; p.seed += static_cast<uint64_t>(g) * 1315423911ULL; return p; };
+                    auto pen = [&](int q) { return sp[q].presence_penalty != 0.0f || sp[q].frequency_penalty != 0.0f; };
+                    std::vector<std::vector<int32_t>> solo(n_seq), multi(n_seq);
+                    std::vector<std::vector<std::vector<float>>> solo_l(n_seq), multi_l(n_seq);
+                    {
+                        EngineOptions eo;
+                        eo.max_context = 2048;
+                        InklingEngine e1(mw, eo);
+                        for (int q = 0; q < n_seq; ++q) {
+                            e1.reset();
+                            std::vector<float> lg;
+                            e1.prefill(prompts[q], &lg);
+                            int32_t t = static_cast<int32_t>(std::max_element(lg.begin(), lg.end()) - lg.begin());
+                            solo[q].push_back(t);
+                            for (int g = 1; g < 32; ++g) {
+                                if (pen(q) && !mt.is_special(t)) e1.record_penalty_token(0, t);
+                                solo_l[q].emplace_back();
+                                t = e1.decode_step(t, at(q, g), &solo_l[q].back());
+                                solo[q].push_back(t);
+                            }
+                        }
+                    }
+                    {
+                        EngineOptions eo;
+                        eo.max_context = 2048;
+                        eo.max_batch = n_seq;
+                        InklingEngine e3(mw, eo);
+                        // stale counts from a previous request on slot 2 must be cleared by reset_slot
+                        e3.record_penalty_token(2, 42);
+                        std::vector<int32_t> cur(n_seq);
+                        for (int q = 0; q < n_seq; ++q) {
+                            e3.reset_slot(q);
+                            std::vector<float> lg;
+                            e3.prefill_slot(q, prompts[q], &lg);
+                            cur[q] = static_cast<int32_t>(std::max_element(lg.begin(), lg.end()) - lg.begin());
+                            multi[q].push_back(cur[q]);
+                        }
+                        for (int g = 1; g < 32; ++g) {
+                            std::vector<int> sl;
+                            std::vector<int32_t> tk, out;
+                            std::vector<SamplerParams> sps;
+                            for (int q = n_seq - 1; q >= 0; --q) {  // rows != slot ids
+                                if (pen(q) && !mt.is_special(cur[q])) e3.record_penalty_token(q, cur[q]);
+                                sl.push_back(q);
+                                tk.push_back(cur[q]);
+                                sps.push_back(at(q, g));
+                            }
+                            const std::vector<bool> want(n_seq, true);
+                            std::vector<std::vector<float>> rows;
+                            e3.decode_batch(sl, tk, sps, out, &want, &rows);
+                            for (size_t i = 0; i < sl.size(); ++i) {
+                                cur[sl[i]] = out[i];
+                                multi[sl[i]].push_back(out[i]);
+                                multi_l[sl[i]].push_back(rows[i]);
+                            }
+                        }
+                    }
+                    bool ok = true;
+                    int matched = 0;
+                    for (int q = 0; q < n_seq; ++q) {
+                        ok &= rows_eq(solo_l[q], multi_l[q]);
+                        for (int g = 0; g < 32; ++g) matched += solo[q][g] == multi[q][g];
+                    }
+                    ok &= matched == n_seq * 32;
+                    printf("[Test decode_batch GPU penalties mixed slots (%s)] tokens %d/%d, logits rows bitwise=%d %s\n",
+                           variant == 0 ? "all greedy" : "greedy + temp0.7", matched, n_seq * 32, (int)ok, pass_fail(ok));
+                }
             }
             // (p) prefix checkpoint at a chunk boundary (1536, past the SWA ring wrap): snapshot, decode on, capture,
             //     clobber the engine, restore, prefill the suffix == cold prefill of the whole prompt, bit for bit

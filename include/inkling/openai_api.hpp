@@ -41,8 +41,8 @@ struct GenParams {
     std::vector<std::string> stop;
     bool logprobs = false;
     int top_logprobs = 0;
-    // Set when this request needs host logits every step (response_format and/or penalties). Requests without one
-    // decode exactly as before (GPU sampling, CUDA Graph, DSpark).
+    // Set when this request needs host logits every step (response_format grammar; the policy then also applies
+    // the penalties). Requests without one sample on the GPU (CUDA Graph; DSpark unless penalties are set).
     std::shared_ptr<TokenPolicy> policy;
 };
 
@@ -260,7 +260,8 @@ private:
     void accept(int32_t t);
 };
 
-// nullptr when the request needs no host logits (no response_format grammar, both penalties 0).
+// nullptr without a response_format grammar: penalties alone are applied on the GPU (SamplerParams). With a
+// grammar the policy also applies the penalties, and the server passes none to the GPU sampler.
 std::shared_ptr<TokenPolicy> make_token_policy(const InklingTokenizer& tok, const ChatRequest& req);
 
 } // namespace inkling

@@ -434,6 +434,23 @@ void test_policy(const InklingTokenizer& tok) {
         check(!pen->try_accept(plain), "try_accept: penalties always sample on the host");
     }
 
+    {
+        // Penalty-only requests sample (and penalize) on the GPU; a grammar keeps the host policy, which then
+        // applies the penalties itself.
+        const char* msgs = R"("messages":[{"role":"user","content":"hi"}])";
+        const auto req = [&](const std::string& extra) { return parse_chat_request(parse_json("{" + std::string(msgs) + extra + "}")); };
+        check(make_token_policy(tok, req("")) == nullptr, "make_token_policy: plain request -> no policy");
+        check(make_token_policy(tok, req(R"(,"presence_penalty":0.6,"frequency_penalty":0.4)")) == nullptr,
+              "make_token_policy: penalty-only request -> no policy (GPU penalties)");
+        check(make_token_policy(tok, req(R"(,"frequency_penalty":-1.5)")) == nullptr,
+              "make_token_policy: negative frequency penalty alone -> no policy");
+        check(make_token_policy(tok, req(R"(,"response_format":{"type":"json_object"})")) != nullptr,
+              "make_token_policy: grammar request -> policy");
+        auto gpen = make_token_policy(tok, req(R"(,"response_format":{"type":"json_object"},"presence_penalty":0.6,"frequency_penalty":0.4)"));
+        check(gpen != nullptr, "make_token_policy: grammar + penalties -> policy");
+        check(gpen && !gpen->try_accept(tok.encode("Sure")[0]), "grammar + penalties: every step samples on the host");
+    }
+
     // penalties: the repeated token loses to the runner-up
     auto pen = std::make_shared<TokenPolicy>(tok, 0.0f, 2.0f, nullptr, false);
     GenParams gp;

@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "kernels.cuh"
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 
@@ -740,6 +741,33 @@ __global__ void __launch_bounds__(kSampP3Threads) k_samp_fallback(
     }
 }
 
+// Device-side n / params (decode_step's CUDA Graph) let one captured fixed-grid launch serve every step.
+// __fmul_rn / __fadd_rn keep nvcc from contracting into an FMA, so the result is bitwise the host's
+// TokenPolicy::sample (openai_api.cpp, compiled without FMA).
+__global__ void k_apply_penalties(float* __restrict__ logits, int n_vocab,
+                                  const int32_t* __restrict__ pen_ids, const int32_t* __restrict__ pen_counts,
+                                  const int32_t* __restrict__ d_pen_n, const float2* __restrict__ d_pen_params,
+                                  int pen_n_val, float pres_val, float freq_val) {
+    const int n = d_pen_n ? *d_pen_n : pen_n_val;
+    const float pres = d_pen_params ? d_pen_params->x : pres_val;
+    const float freq = d_pen_params ? d_pen_params->y : freq_val;
+    if (n <= 0 || (pres == 0.0f && freq == 0.0f)) return;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const int32_t id = pen_ids[i];
+        const int32_t c = pen_counts[i];
+        if (id >= 0 && id < n_vocab && c > 0) {
+            logits[id] = __fsub_rn(logits[id], __fadd_rn(__fmul_rn(freq, static_cast<float>(c)), pres));
+        }
+    }
+}
+
+__global__ void k_pen_record(int32_t* __restrict__ ids, int32_t* __restrict__ counts, int32_t* __restrict__ d_n,
+                             int idx, int32_t id, int32_t count, int32_t n) {
+    ids[idx] = id;
+    counts[idx] = count;
+    *d_n = n;
+}
+
 } // namespace
 
 size_t gpu_sampler_scratch_bytes() { return sizeof(SampScratch); }
@@ -752,6 +780,30 @@ void launch_softcap_argmax_rows(float* logits, int n_vocab_unpadded, int64_t row
     k_softcap_argmax_p1<<<dim3(P1_BLOCKS, static_cast<unsigned int>(rows)), 256, 0, stream>>>(
         logits, n_vocab_unpadded, softcap, out_vals, out_ids, true, row_stride);
     k_argmax_p2<<<static_cast<unsigned int>(rows), 64, 0, stream>>>(out_vals, out_ids, P1_BLOCKS, d_out_tokens, nullptr, false);
+}
+
+void launch_softcap_only(float* logits, int n_vocab_unpadded, float softcap, cudaStream_t stream) {
+    if (softcap <= 0.0f) return;
+    // Same p1 grid as the B = 1 greedy path: the in-place tanh values do not depend on the grid anyway.
+    k_softcap_argmax_p1<<<64, 256, 0, stream>>>(logits, n_vocab_unpadded, softcap, nullptr, nullptr, false);
+}
+
+void launch_apply_penalties(float* logits, int n_vocab, const int32_t* pen_ids, const int32_t* pen_counts,
+                            const int32_t* d_pen_n, const float2* d_pen_params, int pen_n_val, float pres_val,
+                            float freq_val, cudaStream_t stream) {
+    unsigned int grid = 16;
+    if (!d_pen_n) {
+        if (pen_n_val <= 0) return;
+        grid = static_cast<unsigned int>(std::min(16, (pen_n_val + 255) / 256));
+    }
+    if (!d_pen_params && pres_val == 0.0f && freq_val == 0.0f) return;
+    k_apply_penalties<<<grid, 256, 0, stream>>>(logits, n_vocab, pen_ids, pen_counts, d_pen_n, d_pen_params,
+                                                pen_n_val, pres_val, freq_val);
+}
+
+void launch_penalty_record(int32_t* ids, int32_t* counts, int32_t* d_n, int idx, int32_t id, int32_t count,
+                           int32_t n, cudaStream_t stream) {
+    k_pen_record<<<1, 1, 0, stream>>>(ids, counts, d_n, idx, id, count, n);
 }
 
 void launch_softcap_and_sample(

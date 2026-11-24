@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,10 @@ struct SamplerParams {
     float top_p = 1.0f;
     float min_p = 0.0f;
     uint64_t seed = 42;
+    // OpenAI penalties over the tokens recorded with InklingEngine::record_penalty_token for the decoding slot:
+    // logit[id] -= frequency_penalty * count(id) + presence_penalty, applied on the softcapped row before sampling.
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
 };
 
 struct EngineOptions {
@@ -166,6 +171,10 @@ public:
     int max_batch() const { return max_batch_; }
     int slot_pos(int slot) const;
     void reset_slot(int slot);
+    // Per-slot generated-token counts read by SamplerParams::presence_penalty / frequency_penalty. reset() and
+    // reset_slot() clear them; the caller records each generated (non-special) token before the next decode.
+    void reset_penalties(int slot = 0);
+    void record_penalty_token(int slot, int32_t token_id);
     void prefill_slot(int slot, const std::vector<int32_t>& tokens, std::vector<float>* last_logits_host = nullptr);
     // Prefill n_tokens more tokens of one slot (chunks of different slots may be interleaved with decode_batch).
     void prefill_slot_chunk(int slot, const int32_t* tokens, int n_tokens, std::vector<float>* last_logits_host = nullptr,
@@ -336,6 +345,7 @@ private:
         int captured_top_k = -1;
         float captured_top_p = -1.0f;
         float captured_min_p = -1.0f;
+        bool captured_penalties = false;
         bool valid = false;
     };
     static constexpr int kNumKvBuckets = 5;
@@ -353,6 +363,7 @@ private:
     int pass_msg_rows_ = kMaxVerify;       // token rows d_pass_ctrl_msg_ holds per message
     bool slot_mode_ = false;               // decode_batch forward: d_slot_ids_ maps rows to slots
     const std::vector<SamplerParams>* batch_samplers_ = nullptr;
+    const std::vector<int>* batch_slots_ = nullptr;
     int32_t* d_slot_ids_ = nullptr;        // [max_batch]
     int32_t* d_batch_tokens_out_ = nullptr; // [max_batch]
     int32_t* h_batch_io_ = nullptr;        // pinned [4 * max_batch]: tokens, positions, slots, sampled
@@ -368,6 +379,22 @@ private:
     int& slot_pos_ref(int slot) { return slot == 0 ? cur_pos_ : slot_pos_[slot]; }
     void check_slot(int slot) const;
     size_t slot_kv_bytes(const KVState& kv) const;
+
+    // Penalty state, allocated on first use. Slot s owns entries [s * pen_cap_, (s + 1) * pen_cap_) of the
+    // id / count arrays (distinct ids in first-seen order); d_pen_params_[0] feeds the B = 1 decode graph.
+    int pen_cap_ = 0;
+    int32_t* d_pen_ids_ = nullptr;     // [max_batch * pen_cap_]
+    int32_t* d_pen_counts_ = nullptr;  // [max_batch * pen_cap_]
+    int32_t* d_pen_n_ = nullptr;       // [max_batch]
+    float2* d_pen_params_ = nullptr;   // [max_batch] {presence, frequency}
+    float2* h_pen_params_ = nullptr;   // pinned staging of d_pen_params_[0]
+    std::vector<std::unordered_map<int32_t, int32_t>> pen_index_; // per slot: id -> entry
+    std::vector<std::vector<int32_t>> pen_counts_host_;
+    std::vector<int32_t> pen_len_;
+    void ensure_penalty_buffers();
+    // softcap -> penalties -> sample(softcap = 0) for one d_logits_ row. Device n / params (graph) or host values.
+    void sample_penalized_row(float* row, const SamplerParams& sp, int slot, bool device_params,
+                              int32_t* d_out_token, int32_t* d_pos, bool advance_pos, const uint64_t* d_rng_seed);
 
     std::vector<void*> allocs_;
     size_t workspace_vram_bytes_ = 0;

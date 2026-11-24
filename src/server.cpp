@@ -235,7 +235,7 @@ struct GenResult {
     double prefill_ms = 0.0;   // checkpoint restore + suffix prefill + first sample
     double decode_ms = 0.0;
     bool speculative = false;
-    bool host_sampled = false; // TokenPolicy path (response_format / penalties)
+    bool host_sampled = false; // TokenPolicy path (response_format grammar)
     DSparkStats spec;
 };
 
@@ -403,6 +403,10 @@ public:
         sp.top_k = gp.top_k;
         sp.top_p = gp.top_p;
         sp.min_p = gp.min_p;
+        // A TokenPolicy (grammar) applies the penalties on the host row itself.
+        const bool has_gpu_pen = !gp.policy && (gp.presence_penalty != 0.0f || gp.frequency_penalty != 0.0f);
+        sp.presence_penalty = has_gpu_pen ? gp.presence_penalty : 0.0f;
+        sp.frequency_penalty = has_gpu_pen ? gp.frequency_penalty : 0.0f;
 
         auto t0 = std::chrono::steady_clock::now();
         if (prefix_slots_ > 0) {
@@ -462,8 +466,9 @@ public:
         } deferred{*this, cp_tokens, cp_tags, draft_extra, defer, std::uncaught_exceptions()};
 
         res.finish_reason = "length";
-        // A TokenPolicy or logprobs request needs every step's host logits, which speculative decoding skips.
-        if (draft_ && !gp.policy && !gp.logprobs) {
+        // A TokenPolicy or logprobs request needs every step's host logits, which speculative decoding skips;
+        // the draft verify path does not apply penalties.
+        if (draft_ && !gp.policy && !gp.logprobs && !has_gpu_pen) {
             res.speculative = true;
             sp.seed = gp.seed;
             // speculative_generate stops when this returns false; finish_reason records why
@@ -511,6 +516,8 @@ public:
                 break;
             }
             if (step + 1 == max_new) break;
+            // The step that consumes tok penalizes it, as TokenPolicy::sample does after accept(tok).
+            if (has_gpu_pen && !tok_.is_special(tok)) engine_.record_penalty_token(0, tok);
             // Same per-step seed schedule as the CLI so a given seed reproduces across front-ends.
             sp.seed = gp.seed + static_cast<uint64_t>(step) * 1315423911ULL;
             const bool need_logits = (gp.policy != nullptr) || gp.logprobs;
@@ -826,6 +833,13 @@ private:
 
     // Generator's emission rule: EOS/EOT ends the request, otherwise the token is delivered and the request either
     // reaches max_new or feeds the token back into the next decode step.
+    // Penalty-only requests (no TokenPolicy) count their generated tokens on the GPU; admit's reset_slot clears them.
+    void record_gpu_penalty(const JobPtr& j, int32_t t) {
+        if (j->gp.policy || (j->gp.presence_penalty == 0.0f && j->gp.frequency_penalty == 0.0f)) return;
+        if (t == tok_.eos_id() || t == tok_.eot_id() || tok_.is_special(t)) return;
+        engine_.record_penalty_token(j->slot, t);
+    }
+
     void on_token(const JobPtr& j, int32_t t, std::optional<TokenLogprob> lp) {
         if (t == tok_.eos_id() || t == tok_.eot_id()) {
             finish(j, "stop");
@@ -903,6 +917,7 @@ private:
             }
             if (j->prefilled == L) {
                 const int32_t t = j->gp.policy ? j->gp.policy->sample(logits, j->gp, j->gp.seed) : sample_host(logits, j->gp, j->gp.seed);
+                record_gpu_penalty(j, t);
                 std::optional<TokenLogprob> lp;
                 if (j->gp.logprobs) lp = compute_token_logprob(logits, t, j->gp.top_logprobs);
                 j->t_first = std::chrono::steady_clock::now();
@@ -932,6 +947,10 @@ private:
             sp.top_k = j->gp.top_k;
             sp.top_p = j->gp.top_p;
             sp.min_p = j->gp.min_p;
+            if (!j->gp.policy) {
+                sp.presence_penalty = j->gp.presence_penalty;
+                sp.frequency_penalty = j->gp.frequency_penalty;
+            }
             slots.push_back(j->slot);
             toks.push_back(j->next);
             sps.push_back(sp);
@@ -947,6 +966,7 @@ private:
             if (j->gp.policy && !j->gp.policy->try_accept(out[i])) out[i] = j->gp.policy->sample(row_logits_[i], j->gp, sps[i].seed);
             std::optional<TokenLogprob> lp;
             if (j->gp.logprobs) lp = compute_token_logprob(row_logits_[i], out[i], j->gp.top_logprobs);
+            record_gpu_penalty(j, out[i]);
             on_token(j, out[i], std::move(lp));
         }
         return true;
@@ -1369,9 +1389,6 @@ Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_aliv
     GenParams gp = parse_gen_params(req);
     parse_completion_logprobs(req, gp.logprobs, gp.top_logprobs);
     if (gp.max_tokens < 0) gp.max_tokens = 16; // OpenAI /v1/completions default
-    if (gp.presence_penalty != 0.0f || gp.frequency_penalty != 0.0f) {
-        gp.policy = std::make_shared<TokenPolicy>(ctx.tok, gp.presence_penalty, gp.frequency_penalty, nullptr, false);
-    }
     StopFilter stop(gp.stop);
     bool stream = bool_field(req, "stream", false);
     bool include_usage = false;

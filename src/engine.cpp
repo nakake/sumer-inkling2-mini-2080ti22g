@@ -352,6 +352,7 @@ InklingEngine::~InklingEngine() {
     if (h_verify_tok_) cudaFreeHost(h_verify_tok_);
     if (h_verify_logits_) cudaFreeHost(h_verify_logits_);
     if (h_batch_io_) cudaFreeHost(h_batch_io_);
+    if (h_pen_params_) cudaFreeHost(h_pen_params_);
     for (void* p : allocs_) {
         if (p) cudaFree(p);
     }
@@ -387,6 +388,7 @@ void InklingEngine::reset() {
         CUDA_CHECK(cudaMemsetAsync(d_conv_slab_, 0, conv_slab_bytes_ * max_batch_, stream_));
     }
     cuda::launch_fill_iota(d_pos_, 0, 1, stream_);
+    for (int s = 0; s < max_batch_; ++s) reset_penalties(s);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
@@ -432,7 +434,76 @@ void InklingEngine::reset_slot(int slot) {
     }
     slot_pos_ref(slot) = 0;
     if (slot == 0) cuda::launch_fill_iota(d_pos_, 0, 1, stream_);
+    reset_penalties(slot);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void InklingEngine::ensure_penalty_buffers() {
+    if (d_pen_ids_) return;
+    // d_pen_ids_ doubles as the "allocated" flag, so it is set last: a failed allocation leaves a retryable state.
+    if (!h_pen_params_) CUDA_CHECK(cudaHostAlloc(&h_pen_params_, sizeof(float2), cudaHostAllocDefault));
+    pen_index_.assign(max_batch_, {});
+    pen_counts_host_.assign(max_batch_, {});
+    pen_len_.assign(max_batch_, 0);
+    pen_cap_ = std::min(full_cache_len_, weights_.cfg.n_vocab_unpadded);
+    const size_t entries = static_cast<size_t>(max_batch_) * pen_cap_;
+    if (!d_pen_counts_) d_pen_counts_ = reinterpret_cast<int32_t*>(alloc_gpu(entries * sizeof(int32_t)));
+    if (!d_pen_n_) d_pen_n_ = reinterpret_cast<int32_t*>(alloc_gpu(static_cast<size_t>(max_batch_) * sizeof(int32_t)));
+    if (!d_pen_params_) d_pen_params_ = reinterpret_cast<float2*>(alloc_gpu(static_cast<size_t>(max_batch_) * sizeof(float2)));
+    CUDA_CHECK(cudaMemsetAsync(d_pen_n_, 0, static_cast<size_t>(max_batch_) * sizeof(int32_t), stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_pen_params_, 0, static_cast<size_t>(max_batch_) * sizeof(float2), stream_));
+    d_pen_ids_ = reinterpret_cast<int32_t*>(alloc_gpu(entries * sizeof(int32_t)));
+}
+
+void InklingEngine::reset_penalties(int slot) {
+    check_slot(slot);
+    if (!d_pen_ids_) return; // nothing recorded yet
+    pen_index_[slot].clear();
+    pen_counts_host_[slot].clear();
+    pen_len_[slot] = 0;
+    CUDA_CHECK(cudaMemsetAsync(d_pen_n_ + slot, 0, sizeof(int32_t), stream_));
+}
+
+void InklingEngine::record_penalty_token(int slot, int32_t token_id) {
+    check_slot(slot);
+    if (token_id < 0 || token_id >= weights_.cfg.n_vocab_unpadded) {
+        throw std::runtime_error("record_penalty_token: token " + std::to_string(token_id) + " out of range");
+    }
+    ensure_penalty_buffers();
+    auto& index = pen_index_[slot];
+    auto& counts = pen_counts_host_[slot];
+    int entry;
+    if (auto it = index.find(token_id); it != index.end()) {
+        entry = it->second;
+    } else {
+        if (pen_len_[slot] >= pen_cap_) {
+            throw std::runtime_error("record_penalty_token: slot " + std::to_string(slot) + " holds " +
+                                     std::to_string(pen_cap_) + " distinct tokens (reset_penalties between requests)");
+        }
+        entry = pen_len_[slot]++;
+        index.emplace(token_id, entry);
+        counts.push_back(0);
+    }
+    ++counts[entry];
+    const size_t base = static_cast<size_t>(slot) * pen_cap_;
+    cuda::launch_penalty_record(d_pen_ids_ + base, d_pen_counts_ + base, d_pen_n_ + slot, entry, token_id,
+                                counts[entry], pen_len_[slot], stream_);
+}
+
+void InklingEngine::sample_penalized_row(float* row, const SamplerParams& sp, int slot, bool device_params,
+                                         int32_t* d_out_token, int32_t* d_pos, bool advance_pos,
+                                         const uint64_t* d_rng_seed) {
+    const auto& cfg = weights_.cfg;
+    const size_t base = static_cast<size_t>(slot) * pen_cap_;
+    cuda::launch_softcap_only(row, cfg.n_vocab_unpadded, cfg.f_final_logit_softcapping, stream_);
+    cuda::launch_apply_penalties(row, cfg.n_vocab_unpadded, d_pen_ids_ + base, d_pen_counts_ + base,
+                                 device_params ? d_pen_n_ + slot : nullptr,
+                                 device_params ? d_pen_params_ + slot : nullptr,
+                                 pen_len_[slot], sp.presence_penalty, sp.frequency_penalty, stream_);
+    // softcap 0: the row is already capped, so p1 only finds the max / argmax of the penalized values.
+    cuda::launch_softcap_and_sample(row, cfg.n_vocab_unpadded, 1, 0.0f, sp.temperature, sp.top_k, sp.top_p,
+                                    sp.min_p, sp.seed, d_out_token, d_pos, advance_pos, stream_,
+                                    d_moe_batch_scratch_, d_samp_scratch_, d_rng_seed);
 }
 
 void InklingEngine::snapshot_conv() { snapshot_conv_slot(0); }
@@ -1173,8 +1244,13 @@ void InklingEngine::run_forward_internal(
                 chunk, nullptr, nullptr, stream_);
         }
 
-        const bool all_greedy = slot_mode_ && std::all_of(batch_samplers_->begin(), batch_samplers_->end(),
-                                                          [](const SamplerParams& sp) { return sp.temperature <= 0.0f; });
+        const auto has_pen = [](const SamplerParams& sp) {
+            return sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f;
+        };
+        const bool any_pen = slot_mode_ && std::any_of(batch_samplers_->begin(), batch_samplers_->end(), has_pen);
+        const bool all_greedy = slot_mode_ && !any_pen &&
+                                std::all_of(batch_samplers_->begin(), batch_samplers_->end(),
+                                            [](const SamplerParams& sp) { return sp.temperature <= 0.0f; });
         if (all_greedy) {
             cuda::launch_softcap_argmax_rows(d_logits_, cfg.n_vocab_unpadded, cfg.n_vocab, static_cast<int>(B),
                                              cfg.f_final_logit_softcapping, d_batch_tokens_out_, d_moe_batch_scratch_, stream_);
@@ -1182,11 +1258,20 @@ void InklingEngine::run_forward_internal(
             // Row b samples like the B=1 decode graph of its sequence (seeded by its own position).
             for (int64_t b = 0; b < B; ++b) {
                 const SamplerParams& sp = (*batch_samplers_)[b];
+                if (has_pen(sp)) {
+                    sample_penalized_row(d_logits_ + b * cfg.n_vocab, sp, (*batch_slots_)[b], false,
+                                         d_batch_tokens_out_ + b, d_pos_ + b, false, nullptr);
+                    continue;
+                }
                 cuda::launch_softcap_and_sample(
                     d_logits_ + b * cfg.n_vocab, cfg.n_vocab_unpadded, 1, cfg.f_final_logit_softcapping,
                     sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.seed,
                     d_batch_tokens_out_ + b, d_pos_ + b, false, stream_, d_moe_batch_scratch_, d_samp_scratch_);
             }
+        } else if (B == 1 && decode_sampler && has_pen(*decode_sampler)) {
+            // decode_step: n and (presence, frequency) are read on the device, so the captured graph serves
+            // every step of every penalized request.
+            sample_penalized_row(d_logits_, *decode_sampler, 0, true, d_sampled_token_, d_pos_, true, d_rng_seed_);
         } else if (B == 1) {
             SamplerParams sp = decode_sampler ? *decode_sampler : SamplerParams{};
             cuda::launch_softcap_and_sample(
@@ -1347,6 +1432,13 @@ int32_t InklingEngine::decode_step(
     if (sampler.temperature > 0.0f) {
         CUDA_CHECK(cudaMemcpyAsync(d_rng_seed_, &sampler.seed, sizeof(uint64_t), cudaMemcpyHostToDevice, stream_));
     }
+    const bool has_pen = sampler.presence_penalty != 0.0f || sampler.frequency_penalty != 0.0f;
+    if (has_pen) {
+        ensure_penalty_buffers();
+        // The previous decode_step synchronized, so its copy out of h_pen_params_ has completed.
+        *h_pen_params_ = make_float2(sampler.presence_penalty, sampler.frequency_penalty);
+        CUDA_CHECK(cudaMemcpyAsync(d_pen_params_, h_pen_params_, sizeof(float2), cudaMemcpyHostToDevice, stream_));
+    }
 
     int bucket = kv_bucket_for_pos(cur_pos_);
     int max_hint = max_ctx_hint_for_bucket(bucket);
@@ -1360,7 +1452,8 @@ int32_t InklingEngine::decode_step(
                      dg.captured_temp == sampler.temperature &&
                      dg.captured_top_k == sampler.top_k &&
                      dg.captured_top_p == sampler.top_p &&
-                     dg.captured_min_p == sampler.min_p;
+                     dg.captured_min_p == sampler.min_p &&
+                     dg.captured_penalties == has_pen;
         if (!match) {
             if (dg.exec) { cudaGraphExecDestroy(dg.exec); dg.exec = nullptr; }
             if (dg.graph) { cudaGraphDestroy(dg.graph); dg.graph = nullptr; }
@@ -1378,6 +1471,7 @@ int32_t InklingEngine::decode_step(
             dg.captured_top_k = sampler.top_k;
             dg.captured_top_p = sampler.top_p;
             dg.captured_min_p = sampler.min_p;
+            dg.captured_penalties = has_pen;
             dg.valid = true;
             // Notice BeginCapture does NOT execute kernels; now replay immediately!
         }
@@ -1476,14 +1570,20 @@ void InklingEngine::decode_batch(const std::vector<int>& slots, const std::vecto
     CUDA_CHECK(cudaMemcpyAsync(d_slot_ids_, h_slot, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     struct ModeGuard {
         InklingEngine& e;
-        ~ModeGuard() { e.slot_mode_ = false; e.batch_samplers_ = nullptr; }
+        ~ModeGuard() { e.slot_mode_ = false; e.batch_samplers_ = nullptr; e.batch_slots_ = nullptr; }
     } guard{*this};
+    if (std::any_of(samplers.begin(), samplers.end(), [](const SamplerParams& sp) {
+            return sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f;
+        })) {
+        ensure_penalty_buffers();
+    }
     slot_mode_ = true;
     batch_samplers_ = &samplers;
+    batch_slots_ = &slots;
     run_forward_internal(B, hint, nullptr, true, false);
     CUDA_CHECK(cudaMemcpyAsync(h_out, d_batch_tokens_out_, B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
     if (any_logits) {
-        // Row b's sampler already softcapped d_logits_ row b in place (stride n_vocab).
+        // Row b's sampler already softcapped (and penalized) d_logits_ row b in place (stride n_vocab).
         const int nv = weights_.cfg.n_vocab_unpadded;
         for (int b = 0; b < B; ++b) {
             if (!(*want_logits)[b]) continue;

@@ -1090,7 +1090,7 @@ bool TokenPolicy::try_accept(int32_t t) {
 }
 
 std::shared_ptr<TokenPolicy> make_token_policy(const InklingTokenizer& tok, const ChatRequest& req) {
-    if (!req.grammar && req.gp.presence_penalty == 0.0f && req.gp.frequency_penalty == 0.0f) return nullptr;
+    if (!req.grammar) return nullptr; // penalties alone run on the GPU (SamplerParams)
     return std::make_shared<TokenPolicy>(tok, req.gp.presence_penalty, req.gp.frequency_penalty, req.grammar,
                                          req.tools_active);
 }
