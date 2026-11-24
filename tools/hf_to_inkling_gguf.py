@@ -1,0 +1,1006 @@
+#!/usr/bin/env python3
+"""Convert a HuggingFace Inkling-2 checkpoint (safetensors) to an inkling-engine GGUF v3 file.
+
+Standard library only (no numpy/torch). Tensor names, metadata keys and dimension order follow
+llama.cpp's conversion/inkling2.py, and the result is what src/config.cpp, src/weights.cpp and
+src/tokenizer.cpp read:
+
+  --arch inkling2_loop  Mainline layout: per-layer blk.N.loop_msg_query + loop_{q,k,v,ffn}_ctrl_*.
+  --arch inkling2       Without loops: flat model. With loops: Unsloth layout (global
+                        loop_res_query / loop_kv_res_query, blk.N.loop_{attn,k,v,mlp}_*, logical
+                        block_count and num_loops).
+
+Packed MXFP8/NVFP4 expert checkpoints (uint8 + *_scale companions) are not supported: dequantize
+them to BF16 first.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import mmap
+import multiprocessing as mp
+import os
+import re
+import struct
+import sys
+import time
+from array import array
+from pathlib import Path
+
+# GGUF metadata value types
+GGUF_U8, GGUF_I8, GGUF_U16, GGUF_I16, GGUF_U32, GGUF_I32, GGUF_F32, GGUF_BOOL, GGUF_STR, GGUF_ARR, GGUF_U64, GGUF_I64, GGUF_F64 = range(13)
+
+# GGML tensor types
+GGML_F32, GGML_F16, GGML_Q8_0, GGML_BF16 = 0, 1, 8, 30
+GGML_NAMES = {GGML_F32: "F32", GGML_F16: "F16", GGML_Q8_0: "Q8_0", GGML_BF16: "BF16"}
+OUTTYPES = {"f32": GGML_F32, "f16": GGML_F16, "bf16": GGML_BF16, "q8_0": GGML_Q8_0}
+# llama_ftype values written to general.file_type
+FILE_TYPES = {"f32": 0, "f16": 1, "q8_0": 7, "bf16": 32}
+
+QK8_0 = 32
+ALIGNMENT = 32
+CHUNK_ELEMS = 1 << 20
+
+ST_DTYPE_SIZE = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
+
+TOKEN_NORMAL, TOKEN_CONTROL, TOKEN_USER_DEFINED, TOKEN_UNUSED = 1, 3, 4, 5
+
+
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------------------------
+# Element conversion (little-endian host assumed; checked in main)
+# --------------------------------------------------------------------------------------------
+
+def to_f32_bytes(raw: bytes, dtype: str) -> bytes:
+    if dtype == "F32":
+        return raw
+    if dtype == "BF16":
+        # bf16 is the high half of an f32: interleave two zero bytes per element (C-speed slicing)
+        out = bytearray(len(raw) * 2)
+        out[2::4] = raw[0::2]
+        out[3::4] = raw[1::2]
+        return bytes(out)
+    if dtype == "F16":
+        n = len(raw) // 2
+        return struct.pack(f"<{n}f", *struct.unpack(f"<{n}e", raw))
+    if dtype == "F64":
+        n = len(raw) // 8
+        return struct.pack(f"<{n}f", *struct.unpack(f"<{n}d", raw))
+    raise ValueError(f"unsupported source dtype {dtype}")
+
+
+def _f16_safe(v: float) -> float:
+    # ggml maps finite values beyond the fp16 range to +-inf; struct raises OverflowError instead.
+    if v != v or abs(v) <= 65504.0:
+        return v
+    return math.copysign(math.inf, v)
+
+
+def f32_to_f16_bytes(f32: bytes) -> bytes:
+    n = len(f32) // 4
+    vals = struct.unpack(f"<{n}f", f32)
+    try:
+        return struct.pack(f"<{n}e", *vals)
+    except OverflowError:
+        return struct.pack(f"<{n}e", *map(_f16_safe, vals))
+
+
+def f32_to_bf16_bytes(f32: bytes) -> bytes:
+    a = array("I")
+    a.frombytes(f32)
+    # Round-to-nearest-even like ggml_compute_fp32_to_bf16; NaNs are kept quiet.
+    out = array("H", [((u >> 16) | 64) if (u & 0x7FFFFFFF) > 0x7F800000 else ((u + 0x7FFF + ((u >> 16) & 1)) >> 16)
+                      for u in a])
+    return out.tobytes()
+
+
+_Q8_BLOCK = struct.Struct("<e32b")
+_F32 = struct.Struct("<f")
+
+
+def f32_to_q8_0_bytes(f32: bytes) -> bytes:
+    """GGML Q8_0: per 32 values one fp16 scale d = amax/127 and int8 q = roundf(x/d) (34 bytes)."""
+    a = array("f")
+    a.frombytes(f32)
+    nb = len(a) // QK8_0
+    out = bytearray(nb * 34)
+    pack_into = _Q8_BLOCK.pack_into
+    zeros = (0,) * QK8_0
+    for bi in range(nb):
+        blk = a[bi * QK8_0:(bi + 1) * QK8_0]
+        amax = max(max(blk), -min(blk))
+        if amax == math.inf or amax != amax:
+            raise ValueError("non-finite value in tensor; cannot quantize to Q8_0")
+        if amax == 0.0:
+            pack_into(out, bi * 34, 0.0, *zeros)
+            continue
+        d = _F32.unpack(_F32.pack(amax / 127.0))[0]  # ggml computes d in float32
+        inv = 1.0 / d
+        # int() truncates toward zero, so +-0.5 gives roundf()'s half-away-from-zero
+        qs = [int(v * inv + 0.5) if v >= 0.0 else int(v * inv - 0.5) for v in blk]
+        pack_into(out, bi * 34, _f16_safe(d), *qs)
+    return bytes(out)
+
+
+def convert_f32(f32: bytes, qtype: int) -> bytes:
+    if qtype == GGML_F32:
+        return f32
+    if qtype == GGML_F16:
+        return f32_to_f16_bytes(f32)
+    if qtype == GGML_BF16:
+        return f32_to_bf16_bytes(f32)
+    if qtype == GGML_Q8_0:
+        return f32_to_q8_0_bytes(f32)
+    raise ValueError(qtype)
+
+
+def convert_raw(raw: bytes, dtype: str, qtype: int) -> bytes:
+    if (dtype, qtype) in (("F32", GGML_F32), ("F16", GGML_F16), ("BF16", GGML_BF16)):
+        return raw
+    return convert_f32(to_f32_bytes(raw, dtype), qtype)
+
+
+def tensor_nbytes(shape: tuple[int, ...], qtype: int) -> int:
+    n = math.prod(shape)
+    if qtype == GGML_F32:
+        return n * 4
+    if qtype in (GGML_F16, GGML_BF16):
+        return n * 2
+    if qtype == GGML_Q8_0:
+        return n // QK8_0 * 34
+    raise ValueError(qtype)
+
+
+# --------------------------------------------------------------------------------------------
+# Safetensors
+# --------------------------------------------------------------------------------------------
+
+class STEntry:
+    __slots__ = ("name", "path", "dtype", "shape", "begin", "end")
+
+    def __init__(self, name, path, dtype, shape, begin, end):
+        self.name, self.path, self.dtype, self.shape, self.begin, self.end = name, path, dtype, tuple(shape), begin, end
+
+    @property
+    def nelem(self) -> int:
+        return math.prod(self.shape)
+
+
+def read_safetensors_header(path: Path) -> dict[str, STEntry]:
+    with open(path, "rb") as f:
+        (hlen,) = struct.unpack("<Q", f.read(8))
+        if hlen > 512 * 1024 * 1024:
+            raise ValueError(f"{path}: implausible safetensors header length {hlen}")
+        header = json.loads(f.read(hlen))
+    base = 8 + hlen
+    size = path.stat().st_size
+    out = {}
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        b, e = info["data_offsets"]
+        if base + e > size or b > e:
+            raise ValueError(f"{path}: tensor {name} data out of bounds")
+        out[name] = STEntry(name, str(path), info["dtype"], info["shape"], base + b, base + e)
+    return out
+
+
+def load_checkpoint(model_dir: Path) -> dict[str, STEntry]:
+    index = model_dir / "model.safetensors.index.json"
+    if index.is_file():
+        files = sorted(set(json.loads(index.read_text())["weight_map"].values()))
+    elif (model_dir / "model.safetensors").is_file():
+        files = ["model.safetensors"]
+    else:
+        files = sorted(p.name for p in model_dir.glob("*.safetensors"))
+    if not files:
+        raise FileNotFoundError(f"no .safetensors files in {model_dir}")
+    entries: dict[str, STEntry] = {}
+    for fn in files:
+        for name, e in read_safetensors_header(model_dir / fn).items():
+            if name in entries:
+                raise ValueError(f"tensor {name} appears in more than one shard")
+            entries[name] = e
+    return entries
+
+
+_MMAPS: dict[str, mmap.mmap] = {}
+
+
+def _mm(path: str) -> mmap.mmap:
+    m = _MMAPS.get(path)
+    if m is None:
+        with open(path, "rb") as f:
+            m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        _MMAPS[path] = m
+    return m
+
+
+def read_segments(path: str, segments: list[tuple[int, int]]) -> bytes:
+    m = _mm(path)
+    if len(segments) == 1:
+        off, ln = segments[0]
+        return m[off:off + ln]
+    return b"".join(m[off:off + ln] for off, ln in segments)
+
+
+def read_entry_f32(e: STEntry) -> array:
+    a = array("f")
+    a.frombytes(to_f32_bytes(read_segments(e.path, [(e.begin, e.end - e.begin)]), e.dtype))
+    return a
+
+
+def _worker(task):
+    # Workers re-open the shard via their own mmap, so only descriptors cross the process boundary.
+    kind, payload, dtype, qtype = task
+    raw = read_segments(*payload) if kind == "file" else payload
+    return convert_raw(raw, dtype, qtype)
+
+
+# --------------------------------------------------------------------------------------------
+# Output tensor plan
+# --------------------------------------------------------------------------------------------
+
+class OutTensor:
+    """One GGUF tensor. `shape` is row-major (numpy order); GGUF dims are its reverse."""
+
+    def __init__(self, name: str, shape: tuple[int, ...], qtype: int, chunks):
+        self.name, self.shape, self.qtype = name, tuple(int(s) for s in shape), qtype
+        self.chunks = chunks  # callable -> iterable of worker tasks, each converting whole rows
+        self.offset = 0
+
+    @property
+    def nbytes(self) -> int:
+        return tensor_nbytes(self.shape, self.qtype)
+
+
+def _row_chunk(shape: tuple[int, ...]) -> int:
+    ne0 = shape[-1] if shape else 1
+    rows = max(1, CHUNK_ELEMS // max(1, ne0))
+    return rows * ne0
+
+
+def direct_chunks(e: STEntry, qtype: int, nelem: int | None = None):
+    """Leading `nelem` elements of a tensor (a prefix == slicing dim 0), in row-aligned chunks."""
+    esz = ST_DTYPE_SIZE[e.dtype]
+    total = e.nelem if nelem is None else nelem
+    step = _row_chunk(e.shape)
+
+    def gen():
+        for start in range(0, total, step):
+            n = min(step, total - start)
+            yield ("file", (e.path, [(e.begin + start * esz, n * esz)]), e.dtype, qtype)
+    return gen
+
+
+def w13_chunks(e: STEntry, qtype: int, n_expert: int):
+    """[E, 2*ff, H] with gate/up rows interleaved -> gate rows then up rows per expert."""
+    _, rows2, hidden = e.shape
+    ff = rows2 // 2
+    esz = ST_DTYPE_SIZE[e.dtype]
+    row_bytes = hidden * esz
+    rows_per_task = max(1, CHUNK_ELEMS // hidden)
+
+    def gen():
+        for ex in range(n_expert):
+            base = e.begin + ex * rows2 * row_bytes
+            for half in (0, 1):
+                for r0 in range(0, ff, rows_per_task):
+                    segs = [(base + (2 * r + half) * row_bytes, row_bytes) for r in range(r0, min(ff, r0 + rows_per_task))]
+                    yield ("file", (e.path, segs), e.dtype, qtype)
+    return gen
+
+
+def memory_chunks(values: array, shape: tuple[int, ...], qtype: int):
+    step = _row_chunk(shape)
+    raw = values.tobytes()
+
+    def gen():
+        for start in range(0, len(values), step):
+            n = min(step, len(values) - start)
+            yield ("mem", raw[start * 4:(start + n) * 4], "F32", qtype)
+    return gen
+
+
+def transpose2d(a: array, rows: int, cols: int) -> array:
+    return array("f", [a[r * cols + c] for c in range(cols) for r in range(rows)])
+
+
+# --------------------------------------------------------------------------------------------
+# HF name -> GGUF name
+# --------------------------------------------------------------------------------------------
+
+# From llama.cpp gguf-py tensor_mapping.py (inkling2 entries + the generic transformers names
+# that Inkling-2 checkpoints use). {bid} is the physical block index.
+_GLOBAL_MAP = {
+    "model.embed": "token_embd",
+    "model.embed_tokens": "token_embd",
+    "model.embed_norm": "token_embd_norm",
+    "model.embed_tokens.embed_norm": "token_embd_norm",
+    "model.norm": "output_norm",
+    "model.unembed": "output",
+    "lm_head": "output",
+    "model.final_input.query": "output_res_query",
+    "model.attn_res.output_query": "output_res_query",
+}
+
+_LAYER_MAP = {
+    "attn_norm": "attn_norm",
+    "input_layernorm": "attn_norm",
+    "mlp_norm": "ffn_norm",
+    "post_attention_layernorm": "ffn_norm",
+    "attn.wq_du": "attn_q", "self_attn.q_proj": "attn_q",
+    "attn.wk_dv": "attn_k", "self_attn.k_proj": "attn_k",
+    "attn.wv_dv": "attn_v", "self_attn.v_proj": "attn_v",
+    "attn.wo_ud": "attn_output", "self_attn.o_proj": "attn_output",
+    "attn.gate_attn": "attn_gate", "self_attn.gate_proj": "attn_gate",
+    "attn.wr_du": "attn_rel", "self_attn.r_proj": "attn_rel",
+    "attn.rel_logits_proj.proj": "attn_rel_bias", "self_attn.rel_logits_proj.proj": "attn_rel_bias",
+    "attn.q_l2_clip.scale": "attn_q_clip", "self_attn.q_l2_clip.scale": "attn_q_clip",
+    "attn.rel_l2_clip.scale": "attn_rel_clip", "self_attn.rel_l2_clip.scale": "attn_rel_clip",
+    "attn.attn_sink_proj": "attn_sink_proj", "self_attn.sink_proj": "attn_sink_proj",
+    "q_input_norm": "attn_q_inp_norm", "q_input_layernorm": "attn_q_inp_norm",
+    "k_input_norm": "attn_k_inp_norm", "k_input_layernorm": "attn_k_inp_norm",
+    "v_input_norm": "attn_v_inp_norm", "v_input_layernorm": "attn_v_inp_norm",
+    "attn.k_sconv": "attn_k_conv", "self_attn.k_sconv.conv1d": "attn_k_conv",
+    "attn.v_sconv": "attn_v_conv", "self_attn.v_sconv.conv1d": "attn_v_conv",
+    "attn.k_sconv.weight_proj": "attn_k_conv_proj", "self_attn.k_sconv.weight_proj": "attn_k_conv_proj",
+    "attn.v_sconv.weight_proj": "attn_v_conv_proj", "self_attn.v_sconv.weight_proj": "attn_v_conv_proj",
+    "attn_sconv": "attn_post_conv", "post_attention_convolution.conv1d": "attn_post_conv",
+    "mlp_sconv": "ffn_post_conv", "post_mlp_convolution.conv1d": "ffn_post_conv",
+    "attention_input.query": "attn_res_query",
+    "mlp_input.query": "ffn_res_query",
+    "mlp.gate": "ffn_gate_inp",
+    "mlp.gate.e_score_correction_bias": "exp_probs_b",
+    "mlp.experts.gate_up_proj": "ffn_gate_up_exps",
+    "mlp.experts.down_proj": "ffn_down_exps",
+    "mlp.experts.gate_proj": "ffn_gate_exps",
+    "mlp.experts.up_proj": "ffn_up_exps",
+}
+for _ctl, _hf_old, _gg in (("q", "attn", "q"), ("k", "k", "k"), ("v", "v", "v"), ("mlp", "mlp", "ffn")):
+    for _part in ("down", "gain", "forget"):
+        _LAYER_MAP[f"{_ctl}_controller.{_part}_proj"] = f"loop_{_gg}_ctrl_{_part}"
+        _LAYER_MAP[f"controllers.{_hf_old}.{_part}_weight"] = f"loop_{_gg}_ctrl_{_part}"
+
+# Unsloth (--arch inkling2 with loops) names for the controller tensors.
+_UNSLOTH_CTRL = {"q": "attn", "k": "k", "v": "v", "ffn": "mlp"}
+
+_QUERY_KINDS = {
+    "model.middle_cycle_cross_pass_queries": "q",
+    "model.middle_cycle_cross_pass_kv_queries": "kv",
+    "model.cross_pass_messages.queries": "q",
+    "model.cross_pass_messages.kv_queries": "kv",
+}
+
+_SKIP_PATTERNS = ("visual.", "vision_tower.", "mtp.", "markov_head", "nextn_predict")
+_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
+_MLPQ_RE = re.compile(r"^model\.attn_res\.mlp_queries\.(\d+)$")
+
+
+def normalize_name(name: str) -> str | None:
+    if any(p in name for p in _SKIP_PATTERNS):
+        return None
+    name = name.replace("model.language_model.", "model.").replace("model.llm.", "model.")
+    # attn_queries.{i} feeds block i + 1 (block 0 has no attention-input query)
+    name = re.sub(r"attn_res\.attn_queries\.(\d+)", lambda m: f"layers.{int(m[1]) + 1}.attention_input.query", name)
+    name = name.replace("mlp.gate.bias", "mlp.gate.e_score_correction_bias")
+    return name
+
+
+def map_name(name: str) -> tuple[str, int | None, str] | None:
+    """Returns (gguf_name, block_index, transform) or None if unknown."""
+    transform = ""
+    for static, conv in ((".static_weight", ".conv1d.weight"), (".static_w", ".weight")):
+        if name.endswith(static):
+            name = name[: -len(static)] + conv
+            transform = "flipT"
+    if name.endswith(".rel_logits_proj.proj"):
+        transform = "T"
+    if name.endswith(".w13_weight"):
+        name, transform = name[: -len(".w13_weight")] + ".gate_up_proj", "w13"
+    elif name.endswith(".w2_weight"):
+        name = name[: -len(".w2_weight")] + ".down_proj"
+
+    m = _MLPQ_RE.match(name)
+    if m:
+        return f"blk.{int(m[1])}.ffn_res_query.weight", int(m[1]), transform
+
+    candidates = [(name, None)]
+    for suf in (".weight", ".bias"):
+        if name.endswith(suf):
+            candidates.append((name[: -len(suf)], suf))
+    for base, suf in candidates:
+        # a name the table maps without a suffix is a bare parameter (-> .weight); the router's
+        # score-correction parameter is the one bare name that becomes a .bias
+        out_suf = ".bias" if base.endswith(".e_score_correction_bias") else (suf or ".weight")
+        if base in _GLOBAL_MAP:
+            return _GLOBAL_MAP[base] + out_suf, None, transform
+        lm = _LAYER_RE.match(base)
+        if lm and lm[2] in _LAYER_MAP:
+            bid = int(lm[1])
+            return f"blk.{bid}.{_LAYER_MAP[lm[2]]}{out_suf}", bid, transform
+    return None
+
+
+# --------------------------------------------------------------------------------------------
+# Output type policy
+# --------------------------------------------------------------------------------------------
+
+_QUANTIZABLE = re.compile(
+    r"^(token_embd|output|blk\.\d+\.(attn_q|attn_k|attn_v|attn_gate|attn_rel|attn_output|"
+    r"ffn_gate_up_exps|ffn_gate_exps|ffn_up_exps|ffn_down_exps))\.weight$")
+# weights.cpp reads these through convert_to_f32_host / upload_f32, which reject quantized data;
+# the reference converter also keeps them F32.
+_FORCE_F32 = re.compile(
+    r"(_norm\.weight|_conv\.weight|_clip\.weight|_res_query\.weight|attn_rel_bias\.weight|"
+    r"loop_msg_query\.weight|_ctrl_(down|gain|forget)\.weight|loop_(attn|k|v|mlp)_(down|gain|forget)\.weight|"
+    r"ffn_gate_inp\.weight|\.bias)$")
+
+
+def choose_type(name: str, shape: tuple[int, ...], outtype: str) -> int:
+    if len(shape) <= 1 or _FORCE_F32.search(name) or outtype == "f32":
+        return GGML_F32
+    if outtype == "q8_0":
+        if _QUANTIZABLE.match(name) and shape[-1] % QK8_0 == 0:
+            return GGML_Q8_0
+        return GGML_F16
+    return OUTTYPES[outtype]
+
+
+# --------------------------------------------------------------------------------------------
+# Hyperparameters
+# --------------------------------------------------------------------------------------------
+
+def load_hparams(model_dir: Path) -> dict:
+    cfg = json.loads((model_dir / "config.json").read_text())
+    text = cfg.get("text_config")
+    if isinstance(text, dict):
+        merged = dict(cfg)
+        merged.update(text)
+        cfg = merged
+    return cfg
+
+
+def hp_get(hp: dict, keys, default, label: str):
+    for k in ([keys] if isinstance(keys, str) else keys):
+        if k in hp and hp[k] is not None:
+            return hp[k]
+    log(f"warning: config.json has no {label} ({keys}); using engine default {default!r}")
+    return default
+
+
+class Plan:
+    def __init__(self):
+        self.kv: list[tuple[str, int, object, int | None]] = []
+        self.tensors: list[OutTensor] = []
+
+    def add(self, key: str, vtype: int, value, elem_type: int | None = None):
+        self.kv.append((key, vtype, value, elem_type))
+
+
+def exec_order(n_phys: int, start: int, end: int, passes: int) -> list[int]:
+    if passes <= 1:
+        return list(range(n_phys))
+    return list(range(start)) + list(range(start, end)) * passes + list(range(end, n_phys))
+
+
+# --------------------------------------------------------------------------------------------
+# Tokenizer
+# --------------------------------------------------------------------------------------------
+
+def looks_special(tok: str) -> bool:
+    return (tok.startswith("<|") and tok.endswith("|>")) or (tok.startswith("<｜") and tok.endswith("｜>"))
+
+
+def load_tokenizer(model_dir: Path, hp: dict):
+    tj_path = model_dir / "tokenizer.json"
+    if not tj_path.is_file():
+        raise FileNotFoundError(f"{tj_path} is required (inkling-engine reads the vocab from the GGUF)")
+    tj = json.loads(tj_path.read_text(encoding="utf-8"))
+    model = tj.get("model", {})
+    if model.get("type", "BPE") != "BPE":
+        raise ValueError(f"tokenizer model type {model.get('type')!r} is not BPE")
+    vocab: dict[str, int] = dict(model.get("vocab", {}))
+    added = {}
+    for at in tj.get("added_tokens", []):
+        added[at["id"]] = (at["content"], bool(at.get("special", False)))
+        vocab[at["content"]] = at["id"]
+    rev = {i: t for t, i in vocab.items()}
+    n = hp.get("unpadded_vocab_size") or (max(rev) + 1 if rev else 0)
+    tokens, types = [], []
+    for i in range(n):
+        if i not in rev:
+            tokens.append(f"[PAD{i}]")
+            types.append(TOKEN_UNUSED)
+            continue
+        t = rev[i]
+        tokens.append(t)
+        if i in added:
+            types.append(TOKEN_CONTROL if added[i][1] or looks_special(t) else TOKEN_USER_DEFINED)
+        else:
+            types.append(TOKEN_NORMAL)
+    merges = []
+    for mg in model.get("merges", []):
+        merges.append(mg if isinstance(mg, str) else " ".join(mg))
+
+    tc_path = model_dir / "tokenizer_config.json"
+    tc = json.loads(tc_path.read_text(encoding="utf-8")) if tc_path.is_file() else {}
+    template = tc.get("chat_template")
+    if isinstance(template, list):
+        template = next((t["template"] for t in template if t.get("name") == "default"), template[0]["template"])
+    jinja = model_dir / "chat_template.jinja"
+    if template is None and jinja.is_file():
+        template = jinja.read_text(encoding="utf-8")
+
+    eos = hp.get("eos_token_id", 200006)
+    if isinstance(eos, list):
+        eos = eos[0]
+    pad = None
+    pt = tc.get("pad_token")
+    if isinstance(pt, dict):
+        pt = pt.get("content")
+    if isinstance(pt, str) and pt in vocab:
+        pad = vocab[pt]
+    elif hp.get("pad_token_id") is not None:
+        pad = hp["pad_token_id"]
+    clean = bool(tc.get("clean_up_tokenization_spaces", False))
+    return tokens, types, merges, int(eos), pad, template, clean
+
+
+# --------------------------------------------------------------------------------------------
+# Planning
+# --------------------------------------------------------------------------------------------
+
+def build_plan(args) -> Plan:
+    model_dir = Path(args.model_dir)
+    hp = load_hparams(model_dir)
+    entries = load_checkpoint(model_dir)
+
+    n_layer = args.num_hidden_layers or hp_get(hp, "num_hidden_layers", 24, "num_hidden_layers")
+    n_layer_src = hp_get(hp, "num_hidden_layers", n_layer, "num_hidden_layers")
+    if n_layer > n_layer_src:
+        raise ValueError(f"--num-hidden-layers {n_layer} exceeds the checkpoint's {n_layer_src}")
+    n_embd = hp_get(hp, "hidden_size", 2304, "hidden_size")
+    n_expert_src = hp_get(hp, ["n_routed_experts", "num_experts", "num_local_experts"], 128, "n_routed_experts")
+    n_expert = args.num_experts or n_expert_src
+    if n_expert > n_expert_src:
+        raise ValueError(f"--num-experts {n_expert} exceeds the checkpoint's {n_expert_src}")
+    n_expert_used = args.num_experts_per_tok or hp_get(hp, "num_experts_per_tok", 8, "num_experts_per_tok")
+    n_expert_used = min(n_expert_used, n_expert)
+    n_ff = hp_get(hp, ["moe_intermediate_size", "intermediate_size"], 1152, "moe_intermediate_size")
+    head_dim = hp_get(hp, "head_dim", 128, "head_dim")
+
+    types = hp.get("layer_types")
+    if types is None and "local_layer_ids" in hp:
+        local = set(hp["local_layer_ids"])
+        types = ["hybrid_sliding" if i in local else "hybrid" for i in range(n_layer_src)]
+    if types is None:
+        log("warning: config.json has no layer_types/local_layer_ids; treating every layer as full attention")
+        types = ["hybrid"] * n_layer_src
+    if set(types) - {"hybrid", "hybrid_sliding"}:
+        raise ValueError(f"invalid layer_types {sorted(set(types))}")
+    is_swa = [t == "hybrid_sliding" for t in types[:n_layer]]
+    n_head = hp_get(hp, "num_attention_heads", 24, "num_attention_heads")
+    n_head_kv = hp_get(hp, "num_key_value_heads", 8, "num_key_value_heads")
+    heads = [hp.get("swa_num_attention_heads", n_head) if s else n_head for s in is_swa]
+    heads_kv = [hp.get("swa_num_key_value_heads", n_head_kv) if s else n_head_kv for s in is_swa]
+
+    loop = dict(hp.get("loop_config") or {})
+    core_start = args.core_start if args.core_start is not None else loop.get("core_start")
+    core_end = args.core_end if args.core_end is not None else loop.get("core_end")
+    passes = args.num_loops if args.num_loops is not None else loop.get("num_passes", 1)
+    gate_rank = loop.get("gate_rank", 64)
+    varloop = bool(loop.get("is_varloop", False))
+    looped = passes > 1 or (varloop and passes >= 1 and core_start is not None)
+
+    arch = args.arch
+    if arch == "auto":
+        arch = "inkling2_loop" if looped else "inkling2"
+    if looped:
+        if core_start is None or core_end is None or not (0 <= core_start < core_end <= n_layer):
+            raise ValueError(f"invalid loop core [{core_start}, {core_end}) for {n_layer} layers")
+    elif arch == "inkling2_loop":
+        raise ValueError("--arch inkling2_loop needs loop_config in config.json or --core-start/--core-end/--num-loops")
+    unsloth = arch == "inkling2" and looped
+    log(f"arch={arch}{' (unsloth loop layout)' if unsloth else ''} layers={n_layer} "
+        f"loop={'[%d,%d) x%d' % (core_start, core_end, passes) if looped else 'none'} experts={n_expert_used}/{n_expert}")
+
+    plan = Plan()
+    A = arch
+    plan.add("general.architecture", GGUF_STR, arch)
+    plan.add("general.type", GGUF_STR, "model")
+    plan.add("general.name", GGUF_STR, args.model_name or Path(hp.get("_name_or_path") or model_dir.resolve()).name)
+    if looped and unsloth:
+        order = exec_order(n_layer, core_start, core_end, passes)
+    else:
+        order = list(range(n_layer))
+    plan.add(f"{A}.block_count", GGUF_U32, len(order))
+    plan.add(f"{A}.context_length", GGUF_U32, hp.get("max_position_embeddings", 1048576))
+    plan.add(f"{A}.embedding_length", GGUF_U32, n_embd)
+    plan.add(f"{A}.feed_forward_length", GGUF_U32, n_ff)
+    plan.add(f"{A}.attention.head_count", GGUF_ARR, [heads[i] for i in order], GGUF_I32)
+    plan.add(f"{A}.attention.head_count_kv", GGUF_ARR, [heads_kv[i] for i in order], GGUF_I32)
+    plan.add(f"{A}.attention.layer_norm_rms_epsilon", GGUF_F32, hp_get(hp, "rms_norm_eps", 1e-6, "rms_norm_eps"))
+    plan.add(f"{A}.expert_count", GGUF_U32, n_expert)
+    plan.add(f"{A}.expert_used_count", GGUF_U32, n_expert_used)
+    plan.add(f"{A}.attention.key_length", GGUF_U32, head_dim)
+    plan.add(f"{A}.attention.value_length", GGUF_U32, head_dim)
+    if looped and not unsloth:
+        plan.add(f"{A}.loop.count", GGUF_U32, passes)
+        plan.add(f"{A}.loop.start", GGUF_U32, core_start)
+        plan.add(f"{A}.loop.end", GGUF_U32, core_end)
+        plan.add(f"{A}.loop.gate_rank", GGUF_U32, gate_rank)
+    elif unsloth:
+        plan.add(f"{A}.num_loops", GGUF_U32, passes)
+        plan.add(f"{A}.loop.core_start", GGUF_U32, core_start)
+        plan.add(f"{A}.loop.core_end", GGUF_U32, core_end)
+        plan.add(f"{A}.loop.gate_rank", GGUF_U32, gate_rank)
+    vocab_padded = hp_get(hp, "vocab_size", 201024, "vocab_size")
+    plan.add(f"{A}.vocab_size", GGUF_U32, vocab_padded)
+    plan.add(f"{A}.vocab_size_unpadded", GGUF_U32, hp.get("unpadded_vocab_size", vocab_padded))
+    plan.add(f"{A}.expert_feed_forward_length", GGUF_U32, n_ff)
+    plan.add(f"{A}.attention.key_length_swa", GGUF_U32, hp.get("swa_head_dim", head_dim))
+    plan.add(f"{A}.attention.value_length_swa", GGUF_U32, hp.get("swa_head_dim", head_dim))
+    plan.add(f"{A}.rope.dimension_count", GGUF_U32, 0)
+    plan.add(f"{A}.attention.sliding_window", GGUF_U32,
+             args.sliding_window or hp_get(hp, ["sliding_window_size", "sliding_window"], 1024, "sliding_window_size"))
+    plan.add(f"{A}.attention.sliding_window_pattern", GGUF_ARR, [is_swa[i] for i in order], GGUF_BOOL)
+    plan.add(f"{A}.shortconv.l_cache", GGUF_U32,
+             args.shortconv_l_cache or hp_get(hp, ["conv_kernel_size", "sconv_kernel_size"], 4, "conv_kernel_size"))
+    plan.add(f"{A}.expert_weights_scale", GGUF_F32, hp_get(hp, "route_scale", 8.0, "route_scale"))
+    plan.add(f"{A}.activation.situ_beta", GGUF_F32, hp_get(hp, "mlp_gate_softcap", 4.0, "mlp_gate_softcap"))
+    plan.add(f"{A}.activation.situ_linear_beta", GGUF_F32, hp_get(hp, "mlp_up_softcap", 25.0, "mlp_up_softcap"))
+    plan.add(f"{A}.attn_res.block_size", GGUF_U32, hp_get(hp, "n_layers_per_attn_res_block", 6, "n_layers_per_attn_res_block"))
+    plan.add(f"{A}.final_logit_softcapping", GGUF_F32, hp_get(hp, "final_logit_softcapping", 30.0, "final_logit_softcapping"))
+    plan.add(f"{A}.attention.relative_length", GGUF_U32, hp_get(hp, "d_rel", 16, "d_rel"))
+    plan.add(f"{A}.attention.relative_extent", GGUF_U32, hp_get(hp, "rel_extent", 1024, "rel_extent"))
+    plan.add(f"{A}.attention.qk_clip", GGUF_F32, hp_get(hp, "qk_l2_clip_threshold", 22.6274166, "qk_l2_clip_threshold"))
+    plan.add(f"{A}.attention.relative_clip", GGUF_F32, hp_get(hp, "rel_l2_clip_threshold", 8.0, "rel_l2_clip_threshold"))
+    plan.add(f"{A}.attention.log_scale_floor", GGUF_U32, hp_get(hp, "log_scaling_n_floor", 8192, "log_scaling_n_floor"))
+    plan.add(f"{A}.attention.log_scale_alpha", GGUF_F32, hp_get(hp, "log_scaling_alpha", 0.1, "log_scaling_alpha"))
+    if looped and not unsloth:
+        plan.add(f"{A}.loop.varying", GGUF_BOOL, varloop)
+
+    tokens, ttypes, merges, eos, pad, template, clean = load_tokenizer(model_dir, hp)
+    plan.add("tokenizer.ggml.model", GGUF_STR, "gpt2")
+    plan.add("tokenizer.ggml.pre", GGUF_STR, "inkling2")
+    plan.add("tokenizer.ggml.tokens", GGUF_ARR, tokens, GGUF_STR)
+    plan.add("tokenizer.ggml.token_type", GGUF_ARR, ttypes, GGUF_I32)
+    plan.add("tokenizer.ggml.merges", GGUF_ARR, merges, GGUF_STR)
+    plan.add("tokenizer.ggml.eos_token_id", GGUF_U32, eos)
+    plan.add("tokenizer.ggml.eot_token_id", GGUF_U32, eos)
+    if pad is not None:
+        plan.add("tokenizer.ggml.padding_token_id", GGUF_U32, pad)
+    plan.add("tokenizer.ggml.add_bos_token", GGUF_BOOL, False)
+    plan.add("tokenizer.ggml.add_eos_token", GGUF_BOOL, False)
+    plan.add("tokenizer.ggml.clean_spaces", GGUF_BOOL, clean)
+    if template:
+        plan.add("tokenizer.chat_template", GGUF_STR, template)
+    if args.outtype == "q8_0":
+        plan.add("general.quantization_version", GGUF_U32, 2)
+    plan.add("general.file_type", GGUF_U32, FILE_TYPES[args.outtype])
+
+    # ---- tensors ----
+    queries: dict[str, STEntry] = {}
+    seen: dict[str, str] = {}
+    unknown: list[str] = []
+    for hf_name in sorted(entries):
+        e = entries[hf_name]
+        norm = normalize_name(hf_name)
+        if norm is None:
+            continue
+        if norm in _QUERY_KINDS:
+            queries[_QUERY_KINDS[norm]] = e
+            continue
+        if norm.endswith(("_weight_scale", "_weight_amax", "_weight_outer_scale_denominator")) or e.dtype not in ST_DTYPE_SIZE:
+            raise ValueError(f"{hf_name}: dtype {e.dtype} / packed expert weights are not supported; "
+                             f"dequantize the checkpoint to BF16 first")
+        mapped = map_name(norm)
+        if mapped is None:
+            unknown.append(hf_name)
+            continue
+        gname, bid, transform = mapped
+        if bid is not None and bid >= n_layer:
+            continue
+        if gname in seen:
+            raise ValueError(f"{hf_name} and {seen[gname]} both map to {gname}")
+        seen[gname] = hf_name
+
+        is_loop_tensor = "_ctrl_" in gname
+        if is_loop_tensor:
+            if not looped or not (core_start <= bid < core_end):
+                log(f"note: dropping {hf_name} (layer {bid} is not in a loop core)")
+                continue
+            if unsloth:
+                m = re.match(r"^blk\.(\d+)\.loop_(q|k|v|ffn)_ctrl_(down|gain|forget)\.weight$", gname)
+                gname = f"blk.{m[1]}.loop_{_UNSLOTH_CTRL[m[2]]}_{m[3]}.weight"
+
+        shape = e.shape
+        expert_slice = n_expert < n_expert_src and re.search(r"(_exps\.weight|ffn_gate_inp\.weight|exp_probs_b\.bias)$", gname)
+        if transform == "w13":
+            if len(shape) != 3 or shape[1] % 2:
+                raise ValueError(f"{hf_name}: expected [E, 2*ff, H], got {shape}")
+            shape = (n_expert,) + shape[1:]
+            qt = choose_type(gname, shape, args.outtype)
+            plan.tensors.append(OutTensor(gname, shape, qt, w13_chunks(e, qt, n_expert)))
+            continue
+        if transform in ("T", "flipT"):
+            if len(shape) != 2:
+                raise ValueError(f"{hf_name}: expected 2D, got {shape}")
+            a = read_entry_f32(e)
+            rows, cols = shape
+            if transform == "flipT":  # static taps are [kernel, channels], newest first
+                a = array("f", [x for r in range(rows - 1, -1, -1) for x in a[r * cols:(r + 1) * cols]])
+            a = transpose2d(a, rows, cols)
+            shape = (cols, rows)
+            qt = choose_type(gname, shape, args.outtype)
+            plan.tensors.append(OutTensor(gname, shape, qt, memory_chunks(a, shape, qt)))
+            continue
+        if gname.endswith(("_conv.weight",)) and len(shape) == 3 and shape[1] == 1:
+            shape = (shape[0], shape[2])  # conv1d [C, 1, K] -> [C, K]
+        nelem = None
+        if expert_slice:
+            shape = (n_expert,) + tuple(shape[1:])
+            nelem = math.prod(shape)
+        qt = choose_type(gname, shape, args.outtype)
+        if qt == GGML_Q8_0 and shape[-1] % QK8_0:
+            qt = GGML_F16
+        plan.tensors.append(OutTensor(gname, shape, qt, direct_chunks(e, qt, nelem)))
+
+    if unknown and not args.skip_unknown:
+        raise ValueError("unmapped tensors (use --skip-unknown to ignore):\n  " + "\n  ".join(unknown[:40]))
+    for u in unknown:
+        log(f"note: skipping unmapped tensor {u}")
+
+    if looped and queries:
+        if set(queries) != {"q", "kv"}:
+            raise ValueError("cross-pass queries: need both q and kv tensors")
+        q, kv = queries["q"], queries["kv"]
+        n_core = core_end - core_start
+        q_rows = q.shape[0]
+        if q.shape != kv.shape or len(q.shape) != 2 or q_rows < 2 * n_core:
+            raise ValueError(f"cross-pass queries {q.shape}/{kv.shape} do not cover loop core of {n_core} layers")
+        if unsloth:
+            for nm, e in (("loop_res_query.weight", q), ("loop_kv_res_query.weight", kv)):
+                shape = (2 * n_core, e.shape[1])
+                plan.tensors.append(OutTensor(nm, shape, GGML_F32, direct_chunks(e, GGML_F32, math.prod(shape))))
+        else:
+            qa, kva = read_entry_f32(q), read_entry_f32(kv)
+            H = q.shape[1]
+            for i in range(n_core):
+                rows = [qa[(2 * i) * H:(2 * i + 1) * H], kva[(2 * i) * H:(2 * i + 1) * H],
+                        kva[(2 * i + 1) * H:(2 * i + 2) * H], qa[(2 * i + 1) * H:(2 * i + 2) * H]]
+                a = array("f")
+                for r in rows:
+                    a.extend(r)
+                plan.tensors.append(OutTensor(f"blk.{core_start + i}.loop_msg_query.weight", (4, H), GGML_F32,
+                                              memory_chunks(a, (4, H), GGML_F32)))
+    elif looped:
+        log("warning: loop enabled but the checkpoint has no cross-pass query tensors")
+
+    check_required(plan, n_layer, is_swa, looped, core_start, core_end, unsloth)
+
+    offset = 0
+    for t in plan.tensors:
+        t.offset = offset
+        offset += (t.nbytes + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+    return plan
+
+
+def check_required(plan: Plan, n_layer, is_swa, looped, core_start, core_end, unsloth) -> None:
+    """Warn about tensors that weights.cpp dereferences but the checkpoint did not provide."""
+    have = {t.name for t in plan.tensors}
+    missing = [n for n in ("token_embd.weight", "token_embd_norm.weight", "output_res_query.weight",
+                           "output_norm.weight", "output.weight") if n not in have]
+    for i in range(n_layer):
+        req = ["attn_q", "attn_k", "attn_v", "attn_gate", "attn_rel", "attn_output", "attn_sink_proj",
+               "attn_k_conv", "attn_v_conv", "attn_post_conv", "ffn_post_conv", "attn_q_clip", "attn_rel_clip",
+               "attn_rel_bias", "ffn_res_query", "ffn_norm", "ffn_gate_inp", "ffn_down_exps"]
+        req += ["attn_norm"] if is_swa[i] else ["attn_q_inp_norm", "attn_k_inp_norm", "attn_v_inp_norm",
+                                                "attn_k_conv_proj", "attn_v_conv_proj"]
+        if i > 0:
+            req.append("attn_res_query")
+        names = [f"blk.{i}.{r}.weight" for r in req]
+        if f"blk.{i}.ffn_gate_up_exps.weight" not in have:
+            names += [f"blk.{i}.ffn_gate_exps.weight", f"blk.{i}.ffn_up_exps.weight"]
+        if looped and core_start <= i < core_end:
+            for c in ("q", "k", "v", "ffn"):
+                for p in ("down", "gain", "forget"):
+                    names.append(f"blk.{i}.loop_{_UNSLOTH_CTRL[c]}_{p}.weight" if unsloth else f"blk.{i}.loop_{c}_ctrl_{p}.weight")
+            if not unsloth:
+                names.append(f"blk.{i}.loop_msg_query.weight")
+        missing += [n for n in names if n not in have]
+    if looped and unsloth:
+        missing += [n for n in ("loop_res_query.weight", "loop_kv_res_query.weight") if n not in have]
+    if missing:
+        log(f"warning: {len(missing)} tensor(s) the engine expects are missing, e.g. {missing[:8]}")
+
+
+# --------------------------------------------------------------------------------------------
+# GGUF writing
+# --------------------------------------------------------------------------------------------
+
+_SCALAR_FMT = {GGUF_U8: "B", GGUF_I8: "b", GGUF_U16: "H", GGUF_I16: "h", GGUF_U32: "I", GGUF_I32: "i",
+               GGUF_F32: "f", GGUF_BOOL: "?", GGUF_U64: "Q", GGUF_I64: "q", GGUF_F64: "d"}
+
+
+def _gstr(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def _gvalue(vtype: int, value, elem_type: int | None) -> bytes:
+    if vtype == GGUF_STR:
+        return _gstr(value)
+    if vtype == GGUF_ARR:
+        head = struct.pack("<IQ", elem_type, len(value))
+        if elem_type == GGUF_STR:
+            return head + b"".join(_gstr(v) for v in value)
+        return head + struct.pack(f"<{len(value)}{_SCALAR_FMT[elem_type]}", *value)
+    return struct.pack("<" + _SCALAR_FMT[vtype], value)
+
+
+def header_bytes(plan: Plan) -> bytes:
+    parts = [b"GGUF", struct.pack("<IQQ", 3, len(plan.tensors), len(plan.kv))]
+    for key, vtype, value, et in plan.kv:
+        parts.append(_gstr(key) + struct.pack("<I", vtype) + _gvalue(vtype, value, et))
+    for t in plan.tensors:
+        dims = tuple(reversed(t.shape))
+        parts.append(_gstr(t.name) + struct.pack(f"<I{len(dims)}QIQ", len(dims), *dims, t.qtype, t.offset))
+    hdr = b"".join(parts)
+    return hdr + b"\0" * ((-len(hdr)) % ALIGNMENT)
+
+
+def write_gguf(plan: Plan, out_path: Path, threads: int) -> None:
+    tmp = out_path.with_name(out_path.name + ".part")
+    pool = mp.get_context("fork").Pool(threads) if threads > 1 else None
+    t0 = time.time()
+    total = sum(t.nbytes for t in plan.tensors)
+    done = 0
+    try:
+        with open(tmp, "wb") as f:
+            f.write(header_bytes(plan))
+            data_start = f.tell()
+            for idx, t in enumerate(plan.tensors):
+                assert f.tell() - data_start == t.offset, t.name
+                tasks = t.chunks()
+                results = pool.imap(_worker, tasks) if pool else map(_worker, tasks)
+                written = 0
+                for chunk in results:
+                    f.write(chunk)
+                    written += len(chunk)
+                if written != t.nbytes:
+                    raise RuntimeError(f"{t.name}: wrote {written} bytes, expected {t.nbytes}")
+                f.write(b"\0" * ((-written) % ALIGNMENT))
+                done += written
+                log(f"[{idx + 1:4d}/{len(plan.tensors)}] {t.name:40s} {GGML_NAMES[t.qtype]:5s} "
+                    f"{str(tuple(reversed(t.shape))):24s} {done / max(1, total) * 100:5.1f}% {time.time() - t0:7.1f}s")
+        os.replace(tmp, out_path)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+    finally:
+        if pool:
+            pool.terminate()
+            pool.join()
+
+
+def verify_gguf(path: Path) -> tuple[int, int]:
+    """Re-reads the header and checks every tensor's byte range; returns (n_tensors, n_kv)."""
+    with open(path, "rb") as f:
+        m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    try:
+        p = 0
+
+        def rd(fmt):
+            nonlocal p
+            v = struct.unpack_from("<" + fmt, m, p)
+            p += struct.calcsize("<" + fmt)
+            return v
+
+        def rs():
+            (n,) = rd("Q")
+            nonlocal p
+            s = m[p:p + n].decode("utf-8")
+            p += n
+            return s
+
+        def skip_val(vt):
+            if vt == GGUF_STR:
+                rs()
+            elif vt == GGUF_ARR:
+                et, n = rd("IQ")
+                for _ in range(n):
+                    skip_val(et)
+            else:
+                rd(_SCALAR_FMT[vt])
+
+        if m[:4] != b"GGUF":
+            raise ValueError("bad magic")
+        p = 4
+        ver, nt, nkv = rd("IQQ")
+        if ver != 3:
+            raise ValueError(f"version {ver}")
+        for _ in range(nkv):
+            rs()
+            (vt,) = rd("I")
+            skip_val(vt)
+        infos = []
+        for _ in range(nt):
+            name = rs()
+            (nd,) = rd("I")
+            dims = rd("Q" * nd)
+            qt, off = rd("IQ")
+            infos.append((name, dims, qt, off))
+        data = p + (-p) % ALIGNMENT
+        for name, dims, qt, off in infos:
+            end = data + off + tensor_nbytes(tuple(reversed(dims)), qt)
+            if off % ALIGNMENT or end > len(m):
+                raise ValueError(f"tensor {name} out of bounds or misaligned")
+        return nt, nkv
+    finally:
+        m.close()
+
+
+# --------------------------------------------------------------------------------------------
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("model_dir", help="HF model directory (config.json, tokenizer.json, *.safetensors)")
+    ap.add_argument("--outfile", "-o", help="output .gguf (default: <model_dir>/<name>-<outtype>.gguf)")
+    ap.add_argument("--outtype", choices=sorted(OUTTYPES), default="bf16",
+                    help="weight type; norms, convs, clips, biases, router and loop tensors stay F32")
+    ap.add_argument("--arch", choices=("auto", "inkling2_loop", "inkling2"), default="auto",
+                    help="auto: inkling2_loop when the config loops, else inkling2")
+    ap.add_argument("--model-name", help="general.name (default: directory name)")
+    ap.add_argument("--num-hidden-layers", type=int, help="keep only the first N physical layers")
+    ap.add_argument("--core-start", type=int, help="override loop_config.core_start")
+    ap.add_argument("--core-end", type=int, help="override loop_config.core_end")
+    ap.add_argument("--num-loops", type=int, help="override loop_config.num_passes (1 disables the loop)")
+    ap.add_argument("--num-experts", type=int, help="keep only the first N experts (router rows sliced too)")
+    ap.add_argument("--num-experts-per-tok", type=int, help="override expert_used_count")
+    ap.add_argument("--sliding-window", type=int, help="override attention.sliding_window")
+    ap.add_argument("--shortconv-l-cache", type=int, help="override shortconv.l_cache")
+    ap.add_argument("--threads", type=int, default=os.cpu_count() or 1, help="conversion worker processes")
+    ap.add_argument("--skip-unknown", action="store_true", help="ignore tensors with no GGUF mapping")
+    ap.add_argument("--dry-run", action="store_true", help="print the plan without writing")
+    return ap.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    if sys.byteorder != "little":
+        log("error: big-endian hosts are not supported")
+        return 1
+    args = parse_args(argv)
+    try:
+        plan = build_plan(args)
+    except (ValueError, FileNotFoundError, KeyError) as e:
+        log(f"error: {e}")
+        return 1
+    total = sum(t.nbytes for t in plan.tensors)
+    if args.dry_run:
+        for key, vtype, value, _ in plan.kv:
+            shown = f"[{len(value)} items]" if isinstance(value, list) and len(value) > 8 else repr(value)
+            if isinstance(value, str) and len(value) > 80:
+                shown = repr(value[:77] + "...")
+            print(f"KV  {key} = {shown}")
+        for t in plan.tensors:
+            print(f"T   {t.name:44s} {GGML_NAMES[t.qtype]:5s} {str(tuple(reversed(t.shape))):26s} {t.nbytes:>14,d}")
+        print(f"{len(plan.tensors)} tensors, {len(plan.kv)} KV, {total / 2**30:.3f} GiB tensor data (dry run)")
+        return 0
+    out = Path(args.outfile) if args.outfile else Path(args.model_dir) / f"{Path(args.model_dir).resolve().name}-{args.outtype}.gguf"
+    log(f"writing {out}: {len(plan.tensors)} tensors, {len(plan.kv)} KV, {total / 2**30:.3f} GiB")
+    write_gguf(plan, out, max(1, args.threads))
+    nt, nkv = verify_gguf(out)
+    log(f"done: {out} (GGUF v3, {nt} tensors, {nkv} KV)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

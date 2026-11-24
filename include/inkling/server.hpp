@@ -1,0 +1,27 @@
+#pragma once
+
+#include "dspark.hpp"
+#include "engine.hpp"
+#include "tokenizer.hpp"
+#include <string>
+
+namespace inkling {
+
+// OpenAI-compatible HTTP/1.1 + SSE server (POSIX sockets only).
+// Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, OPTIONS *.
+// Blocks until SIGINT/SIGTERM; returns 0 on clean shutdown, non-zero if the socket could not be bound.
+// With engine.max_batch() == 1, generation is serialized by an internal mutex (one KV/conv state). With
+// max_batch > 1, a continuous-batching scheduler decodes up to max_batch requests together (one GPU worker
+// thread; requests beyond that queue) and /health reports max_batch, active_slots, queued, prefix_cache_slots.
+// With a DSpark `draft`, every request decodes speculatively (greedy and temperature > 0).
+// prefix_cache_slots > 0 keeps that many host checkpoints of prompt prefixes (see PrefixCheckpoint) so requests
+// that share a prefix with an earlier one (multi-turn chat, shared system prompt) skip prefilling it.
+int run_http_server(InklingEngine& engine,
+                    const InklingTokenizer& tokenizer,
+                    const std::string& model_name,
+                    int port,
+                    const std::string& host = "127.0.0.1",
+                    DSparkDraft* draft = nullptr,
+                    int prefix_cache_slots = 4);
+
+} // namespace inkling

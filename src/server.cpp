@@ -1,0 +1,1418 @@
+#include "inkling/server.hpp"
+
+#include "inkling/json.hpp"
+#include "inkling/openai_api.hpp"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <functional>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <numeric>
+#include <optional>
+#include <poll.h>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace inkling {
+
+namespace {
+
+// Signal handlers may only touch lock-free atomics; everything else polls this flag.
+std::atomic<bool> g_stop{false};
+
+void on_stop_signal(int) { g_stop.store(true); }
+
+constexpr size_t kMaxHeaderBytes = 64 * 1024;
+constexpr size_t kMaxBodyBytes = 64 * 1024 * 1024;
+constexpr int kMaxConnections = 64;
+constexpr int kIdleTimeoutMs = 30000;
+constexpr int kPollTickMs = 200;
+constexpr int kDefaultMaxTokens = 4096;
+
+// ---------------------------------------------------------------------------------------------
+// HTTP plumbing
+// ---------------------------------------------------------------------------------------------
+
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::string version;
+    std::vector<std::pair<std::string, std::string>> headers; // names lower-cased
+    std::string body;
+
+    std::string header(const std::string& name) const {
+        for (const auto& [k, v] : headers) {
+            if (k == name) return v;
+        }
+        return "";
+    }
+};
+
+std::string to_lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
+    return s.substr(a, b - a);
+}
+
+bool send_all(int fd, const char* data, size_t len) {
+    while (len > 0) {
+        ssize_t n = ::send(fd, data, len, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        data += n;
+        len -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_all(int fd, const std::string& s) { return send_all(fd, s.data(), s.size()); }
+
+enum class ReadResult { Ok, Closed, Timeout, Stopped, Error };
+
+// poll() in short ticks so a blocked reader notices shutdown without SO_RCVTIMEO.
+ReadResult recv_more(int fd, std::string& buf, int timeout_ms) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (true) {
+        if (g_stop.load()) return ReadResult::Stopped;
+        pollfd pfd{fd, POLLIN, 0};
+        int r = ::poll(&pfd, 1, kPollTickMs);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return ReadResult::Error;
+        }
+        if (r == 0) {
+            if (std::chrono::steady_clock::now() >= deadline) return ReadResult::Timeout;
+            continue;
+        }
+        char tmp[16384];
+        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            return ReadResult::Error;
+        }
+        if (n == 0) return ReadResult::Closed;
+        buf.append(tmp, static_cast<size_t>(n));
+        return ReadResult::Ok;
+    }
+}
+
+const char* status_text(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 411: return "Length Required";
+        case 413: return "Payload Too Large";
+        case 431: return "Request Header Fields Too Large";
+        case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
+        case 503: return "Service Unavailable";
+        default: return "Unknown";
+    }
+}
+
+const char* kCorsHeaders =
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    "Access-Control-Allow-Headers: Content-Type, Authorization, OpenAI-Organization, OpenAI-Project\r\n"
+    "Access-Control-Max-Age: 86400\r\n";
+
+bool send_response(int fd, int code, const std::string& content_type, const std::string& body, bool keep_alive) {
+    std::ostringstream os;
+    os << "HTTP/1.1 " << code << " " << status_text(code) << "\r\n"
+       << kCorsHeaders
+       << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n"
+       << "Content-Length: " << body.size() << "\r\n";
+    if (!content_type.empty()) os << "Content-Type: " << content_type << "\r\n";
+    os << "\r\n";
+    std::string head = os.str();
+    return send_all(fd, head) && send_all(fd, body);
+}
+
+std::string error_json(const std::string& message, const std::string& type = "invalid_request_error",
+                       const std::string& param = "") {
+    return "{\"error\":{\"message\":" + jstr(message) + ",\"type\":" + jstr(type) +
+           ",\"param\":" + (param.empty() ? std::string("null") : jstr(param)) + ",\"code\":null}}";
+}
+
+// Server-Sent Events over chunked transfer encoding.
+class SseWriter {
+public:
+    explicit SseWriter(int fd) : fd_(fd) {}
+
+    bool begin() {
+        std::string head = std::string("HTTP/1.1 200 OK\r\n") + kCorsHeaders +
+                           "Content-Type: text/event-stream\r\n"
+                           "Cache-Control: no-cache\r\n"
+                           "X-Accel-Buffering: no\r\n"
+                           "Connection: keep-alive\r\n"
+                           "Transfer-Encoding: chunked\r\n\r\n";
+        ok_ = send_all(fd_, head);
+        return ok_;
+    }
+    bool event(const std::string& data) {
+        if (!ok_) return false;
+        std::string payload = "data: " + data + "\n\n";
+        char sz[32];
+        std::snprintf(sz, sizeof(sz), "%zx\r\n", payload.size());
+        ok_ = send_all(fd_, std::string(sz) + payload + "\r\n");
+        return ok_;
+    }
+    bool end() {
+        if (!ok_) return false;
+        event("[DONE]");
+        ok_ = ok_ && send_all(fd_, "0\r\n\r\n");
+        return ok_;
+    }
+    bool ok() const { return ok_; }
+
+private:
+    int fd_;
+    bool ok_ = true;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Generation
+// ---------------------------------------------------------------------------------------------
+
+struct GenResult {
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+    std::string finish_reason = "stop";
+    int cached_tokens = 0;     // prompt prefix restored from a prefix checkpoint instead of prefilled
+    double restore_ms = 0.0;
+    double prefill_ms = 0.0;   // checkpoint restore + suffix prefill + first sample
+    double decode_ms = 0.0;
+    bool speculative = false;
+    bool host_sampled = false; // TokenPolicy path (response_format / penalties)
+    DSparkStats spec;
+};
+
+enum class EmitAction { Continue, Stop, Abort };
+
+class Generator {
+public:
+    Generator(InklingEngine& engine, const InklingTokenizer& tok, DSparkDraft* draft, int prefix_slots)
+        : engine_(engine), tok_(tok), draft_(draft), prefix_slots_(std::max(0, prefix_slots)) {}
+
+    int prefix_slots() const { return prefix_slots_; }
+
+    std::mutex& mutex() { return mu_; }
+    bool busy() const { return busy_.load(); }
+    bool speculative() const { return draft_ != nullptr; }
+
+    // Caller must hold mutex(). The engine is reset before and after so no KV/conv state leaks
+    // between requests even when generation throws or the client disconnects; prompt prefixes are reused only
+    // through host checkpoints, which hold the exact state of a prefill at a chunk boundary.
+    GenResult run(const std::vector<int32_t>& prompt, const GenParams& gp,
+                  const std::function<EmitAction(int32_t)>& emit) {
+        struct BusyGuard {
+            Generator& g;
+            // snap_pos >= 0: snapshot the conv state (and the draft's extra feature) when a chunk ends there
+            BusyGuard(Generator& gen, int snap_pos, std::vector<float>* extra) : g(gen) {
+                g.busy_.store(true);
+                g.engine_.reset();
+                DSparkDraft* d = g.draft_;
+                g.engine_.set_chunk_callback([&eng = g.engine_, d, snap_pos, extra](int pos0, int n) {
+                    // prefill chunks feed the draft's context K/V while their target features are resident
+                    if (d) d->inject(pos0, 0, n);
+                    if (pos0 + n == snap_pos) {
+                        eng.snapshot_conv();
+                        if (d) *extra = d->extra_feature();
+                    }
+                });
+            }
+            ~BusyGuard() {
+                try {
+                    g.engine_.set_chunk_callback(nullptr);
+                    g.engine_.reset();
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[server] engine reset failed: %s\n", e.what());
+                }
+                g.busy_.store(false);
+            }
+        };
+
+        GenResult res;
+        res.prompt_tokens = static_cast<int>(prompt.size());
+        res.host_sampled = gp.policy != nullptr;
+        const int ctx = engine_.max_context();
+        if (prompt.empty()) throw RequestError(400, "prompt is empty after tokenization");
+        if (res.prompt_tokens >= ctx) {
+            throw RequestError(400, "prompt has " + std::to_string(prompt.size()) +
+                                        " tokens, which exceeds the context window (" + std::to_string(ctx) + ")");
+        }
+        const int room = ctx - res.prompt_tokens;
+        int max_new = gp.max_tokens < 0 ? std::min(room, kDefaultMaxTokens) : std::min(room, gp.max_tokens);
+        if (max_new <= 0) {
+            res.finish_reason = "length";
+            return res;
+        }
+
+        // Checkpoints sit on prefill chunk boundaries: a cold prefill of any prompt runs the same chunks up to
+        // there, and the prefill after a restore continues on the same boundaries, so a cached request computes
+        // bit for bit what the cold one does (a mid-chunk checkpoint would change the suffix's batch shapes).
+        const int L = static_cast<int>(prompt.size());
+        const int Lc = L / engine_.prefill_chunk() * engine_.prefill_chunk();
+        const bool keep_prompt = prefix_slots_ > 0 && Lc >= kMinCheckpointTokens && !has_checkpoint(prompt, Lc);
+        std::vector<float> draft_extra;
+        BusyGuard guard(*this, keep_prompt ? Lc : -1, &draft_extra);
+        SamplerParams sp;
+        sp.temperature = gp.temperature;
+        sp.top_k = gp.top_k;
+        sp.top_p = gp.top_p;
+        sp.min_p = gp.min_p;
+
+        auto t0 = std::chrono::steady_clock::now();
+        if (const PrefixCheckpoint* cp = find_prefix(prompt)) {
+            engine_.restore_checkpoint(*cp);
+            if (draft_) draft_->restore_context(static_cast<int>(cp->tokens.size()), cp->draft);
+            res.cached_tokens = static_cast<int>(cp->tokens.size());
+            res.restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        std::vector<float> logits;
+        engine_.prefill(std::vector<int32_t>(prompt.begin() + res.cached_tokens, prompt.end()), &logits);
+        int32_t tok = gp.policy ? gp.policy->sample(logits, gp, gp.seed) : sample_host(logits, gp, gp.seed);
+        auto t1 = std::chrono::steady_clock::now();
+        res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        // Store the prompt checkpoint at the end of the request (off the time-to-first-token path) unless decoding
+        // could overwrite the kept SWA K/V by then.
+        const std::vector<int32_t> cp_tokens(prompt.begin(), prompt.begin() + Lc);
+        const bool defer = keep_prompt && engine_.kept_kv_intact(Lc, L + max_new + InklingEngine::kMaxVerify);
+        if (keep_prompt && !defer) try_store_checkpoint(cp_tokens, draft_extra);
+        struct DeferredCapture {
+            Generator& g;
+            const std::vector<int32_t>& tokens;
+            const std::vector<float>& extra;
+            bool armed;
+            ~DeferredCapture() { if (armed) g.try_store_checkpoint(tokens, extra); }
+        } deferred{*this, cp_tokens, draft_extra, defer};
+
+        res.finish_reason = "length";
+        // A TokenPolicy needs every step's logits on the host, which speculative decoding never materializes for
+        // the token it commits: such requests decode one token per step instead.
+        if (draft_ && !gp.policy) {
+            res.speculative = true;
+            sp.seed = gp.seed;
+            // speculative_generate stops when this returns false; finish_reason records why
+            res.spec = speculative_generate(engine_, *draft_, tok, max_new, sp, [&](int32_t t) {
+                if (g_stop.load()) {
+                    res.finish_reason = "abort";
+                    return false;
+                }
+                if (t == tok_.eos_id() || t == tok_.eot_id()) {
+                    res.finish_reason = "stop";
+                    return false;
+                }
+                ++res.completion_tokens;
+                EmitAction act = emit(t);
+                if (act == EmitAction::Stop) {
+                    res.finish_reason = "stop";
+                    return false;
+                }
+                if (act == EmitAction::Abort) {
+                    res.finish_reason = "abort";
+                    return false;
+                }
+                return true;
+            });
+            res.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+            return res;
+        }
+        for (int step = 0; step < max_new; ++step) {
+            if (g_stop.load()) {
+                res.finish_reason = "abort";
+                break;
+            }
+            if (tok == tok_.eos_id() || tok == tok_.eot_id()) {
+                res.finish_reason = "stop";
+                break;
+            }
+            ++res.completion_tokens;
+            EmitAction act = emit(tok);
+            if (act == EmitAction::Stop) {
+                res.finish_reason = "stop";
+                break;
+            }
+            if (act == EmitAction::Abort) {
+                res.finish_reason = "abort";
+                break;
+            }
+            if (step + 1 == max_new) break;
+            // Same per-step seed schedule as the CLI so a given seed reproduces across front-ends.
+            sp.seed = gp.seed + static_cast<uint64_t>(step) * 1315423911ULL;
+            if (gp.policy) {
+                // Same sampler (and CUDA Graph) as an unconstrained request; the host row is the fallback.
+                const int32_t g = engine_.decode_step(tok, sp, &step_logits_);
+                tok = gp.policy->try_accept(g) ? g : gp.policy->sample(step_logits_, gp, sp.seed);
+            } else {
+                tok = engine_.decode_step(tok, sp, nullptr);
+            }
+        }
+        res.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+        return res;
+    }
+
+private:
+    static constexpr int kMinCheckpointTokens = 16;
+    // Host RAM bound across all checkpoints (a 16k-token checkpoint is ~0.7 GB: full layers keep every position).
+    static constexpr size_t kMaxCheckpointBytes = size_t(3) << 30;
+
+    // Longest checkpoint that is a strict prefix of the prompt (at least one token is always prefilled, which
+    // yields the first-token logits). Moves it to the front (most recently used).
+    const PrefixCheckpoint* find_prefix(const std::vector<int32_t>& prompt) {
+        auto best = prefix_cache_.end();
+        for (auto it = prefix_cache_.begin(); it != prefix_cache_.end(); ++it) {
+            const auto& t = it->tokens;
+            if (t.size() < prompt.size() && (best == prefix_cache_.end() || t.size() > best->tokens.size()) &&
+                std::equal(t.begin(), t.end(), prompt.begin())) {
+                best = it;
+            }
+        }
+        if (best == prefix_cache_.end()) return nullptr;
+        prefix_cache_.splice(prefix_cache_.begin(), prefix_cache_, best);
+        return &prefix_cache_.front();
+    }
+
+    bool has_checkpoint(const std::vector<int32_t>& prompt, int n) const {
+        for (const auto& c : prefix_cache_) {
+            if (static_cast<int>(c.tokens.size()) == n && std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin())) return true;
+        }
+        return false;
+    }
+
+    // A failed checkpoint (e.g. no pinned host memory left) only costs the reuse, never the request.
+    void try_store_checkpoint(const std::vector<int32_t>& tokens, const std::vector<float>& draft_extra) noexcept {
+        try {
+            store_checkpoint(tokens, draft_ ? &draft_extra : nullptr);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[server] prefix checkpoint failed: %s\n", e.what());
+        }
+    }
+
+    // tokens: a chunk-aligned prompt prefix whose conv state was snapshotted during this request's prefill
+    void store_checkpoint(const std::vector<int32_t>& tokens, const std::vector<float>* draft_extra) {
+        const auto t0 = std::chrono::steady_clock::now();
+        PrefixCheckpoint cp;
+        engine_.capture_checkpoint(tokens, cp, true);
+        if (draft_) draft_->capture_context(static_cast<int>(tokens.size()), cp.draft, draft_extra);
+        std::fprintf(stderr, "[server] prefix checkpoint: %zu tokens, %.1f MB in %.1f ms\n", tokens.size(),
+                     static_cast<double>(cp.bytes()) / (1 << 20),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        prefix_cache_.push_front(std::move(cp));
+        size_t total = 0;
+        for (const auto& c : prefix_cache_) total += c.bytes();
+        while (prefix_cache_.size() > 1 &&
+               (prefix_cache_.size() > static_cast<size_t>(prefix_slots_) || total > kMaxCheckpointBytes)) {
+            total -= prefix_cache_.back().bytes();
+            prefix_cache_.pop_back();
+        }
+    }
+
+    InklingEngine& engine_;
+    const InklingTokenizer& tok_;
+    DSparkDraft* draft_ = nullptr;
+    int prefix_slots_ = 0;
+    std::list<PrefixCheckpoint> prefix_cache_;  // most recently used first
+    std::vector<float> step_logits_;           // host logits row of TokenPolicy requests
+    std::mutex mu_;
+    std::atomic<bool> busy_{false};
+};
+
+// ---------------------------------------------------------------------------------------------
+// Continuous batching (engine.max_batch() > 1)
+// ---------------------------------------------------------------------------------------------
+
+// Host checkpoints of chunk-aligned prompt prefixes for the batch scheduler (same policy as Generator's cache:
+// longest strict prefix wins, LRU order, slot count and byte bound). Only the GPU worker thread touches it.
+class SlotPrefixCache {
+public:
+    explicit SlotPrefixCache(int slots) : slots_(std::max(0, slots)) {}
+    int slots() const { return slots_; }
+    size_t size() const { return entries_.size(); }
+
+    const PrefixCheckpoint* find(const std::vector<int32_t>& prompt) {
+        auto best = entries_.end();
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            const auto& t = it->tokens;
+            if (t.size() < prompt.size() && (best == entries_.end() || t.size() > best->tokens.size()) &&
+                std::equal(t.begin(), t.end(), prompt.begin())) {
+                best = it;
+            }
+        }
+        if (best == entries_.end()) return nullptr;
+        entries_.splice(entries_.begin(), entries_, best);
+        return &entries_.front();
+    }
+
+    bool has(const std::vector<int32_t>& prompt, int n) const {
+        for (const auto& c : entries_) {
+            if (static_cast<int>(c.tokens.size()) == n && std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin())) return true;
+        }
+        return false;
+    }
+
+    void store(PrefixCheckpoint&& cp) {
+        entries_.push_front(std::move(cp));
+        size_t total = 0;
+        for (const auto& c : entries_) total += c.bytes();
+        while (entries_.size() > 1 && (entries_.size() > static_cast<size_t>(slots_) || total > kMaxBytes)) {
+            total -= entries_.back().bytes();
+            entries_.pop_back();
+        }
+    }
+
+private:
+    static constexpr size_t kMaxBytes = size_t(3) << 30;
+    int slots_;
+    std::list<PrefixCheckpoint> entries_;
+};
+
+// One GPU worker thread owns the engine. Each step it admits queued requests into free slots (restoring a prefix
+// checkpoint when one matches), prefills one chunk of one admitted request, then decodes every decoding slot in a
+// single decode_batch. Tokens travel to the request's connection thread through a per-request queue, so socket
+// writes never block the GPU loop; a client that stops reading or disconnects cancels its request, and the slot
+// is released on the next step. Prefill chunks keep the boundaries of a cold single-sequence prefill and every
+// decode row computes exactly what decode_step would, so a request's tokens do not depend on its neighbours.
+class BatchScheduler {
+public:
+    BatchScheduler(InklingEngine& engine, const InklingTokenizer& tok, int prefix_slots)
+        : engine_(engine), tok_(tok), cache_(prefix_slots), slot_free_(engine.max_batch(), true) {
+        worker_ = std::thread([this] { loop(); });
+    }
+    ~BatchScheduler() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    int max_batch() const { return engine_.max_batch(); }
+    int active_slots() const { return active_count_.load(); }
+    int queued() const { return queued_count_.load(); }
+    int prefix_slots() const { return cache_.slots(); }
+
+    GenResult run(const std::vector<int32_t>& prompt, const GenParams& gp, const std::function<EmitAction(int32_t)>& emit) {
+        GenResult res;
+        res.prompt_tokens = static_cast<int>(prompt.size());
+        res.host_sampled = gp.policy != nullptr;
+        const int ctx = engine_.max_context();
+        if (prompt.empty()) throw RequestError(400, "prompt is empty after tokenization");
+        if (res.prompt_tokens >= ctx) {
+            throw RequestError(400, "prompt has " + std::to_string(prompt.size()) +
+                                        " tokens, which exceeds the context window (" + std::to_string(ctx) + ")");
+        }
+        const int room = ctx - res.prompt_tokens;
+        const int max_new = gp.max_tokens < 0 ? std::min(room, kDefaultMaxTokens) : std::min(room, gp.max_tokens);
+        if (max_new <= 0) {
+            res.finish_reason = "length";
+            return res;
+        }
+        auto job = std::make_shared<Job>();
+        job->prompt = prompt;
+        job->gp = gp;
+        job->max_new = max_new;
+        job->t_submit = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending_.push_back(job);
+            queued_count_.store(static_cast<int>(pending_.size()));
+        }
+        cv_.notify_all();
+
+        std::string finish;
+        std::chrono::steady_clock::time_point t_first_seen{};
+        while (true) {
+            std::deque<int32_t> got;
+            bool done = false;
+            {
+                std::unique_lock<std::mutex> lk(job->mu);
+                job->cv.wait(lk, [&] { return !job->q.empty() || job->done; });
+                got.swap(job->q);
+                done = job->done;
+            }
+            if (!got.empty() && res.completion_tokens == 0) t_first_seen = std::chrono::steady_clock::now();
+            for (int32_t t : got) {
+                ++res.completion_tokens;
+                const EmitAction act = emit(t);
+                if (act != EmitAction::Continue) {
+                    finish = act == EmitAction::Stop ? "stop" : "abort";
+                    break;
+                }
+            }
+            if (!finish.empty()) {
+                job->cancel.store(true);
+                cv_.notify_all();
+                break;
+            }
+            if (done) break;
+        }
+        std::lock_guard<std::mutex> lk(job->mu);
+        if (!job->error.empty() && finish.empty()) throw std::runtime_error(job->error);
+        res.finish_reason = finish.empty() ? job->finish : finish;
+        res.cached_tokens = job->cached;
+        res.restore_ms = job->restore_ms;
+        res.prefill_ms = job->prefill_ms;
+        res.decode_ms = job->done || res.completion_tokens == 0
+                            ? job->decode_ms
+                            : std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_first_seen).count();
+        return res;
+    }
+
+private:
+    struct Job {
+        std::vector<int32_t> prompt;
+        GenParams gp;
+        int max_new = 0;
+        // worker thread only
+        int slot = -1;
+        int prefilled = 0;
+        int emitted = 0;
+        int32_t next = 0;
+        bool decoding = false;
+        int keep_len = 0; // chunk-aligned prefix to checkpoint once prefilled (0: none)
+        std::chrono::steady_clock::time_point t_submit, t_admit, t_first;
+        // shared with the connection thread (mu)
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<int32_t> q;
+        bool done = false;
+        std::string finish = "length";
+        std::string error;
+        int cached = 0;
+        double restore_ms = 0.0, prefill_ms = 0.0, decode_ms = 0.0;
+        std::atomic<bool> cancel{false};
+    };
+    using JobPtr = std::shared_ptr<Job>;
+    static constexpr int kMinCheckpointTokens = 16;
+    static constexpr uint64_t kSeedStride = 1315423911ULL; // same per-step seed schedule as Generator / CLI
+
+    void push_token(Job& j, int32_t t) {
+        {
+            std::lock_guard<std::mutex> lk(j.mu);
+            j.q.push_back(t);
+        }
+        j.cv.notify_one();
+    }
+
+    void finish(const JobPtr& j, const std::string& reason, const std::string& error = "") {
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(j->mu);
+            j->done = true;
+            j->finish = reason;
+            j->error = error;
+            if (j->decoding || j->emitted > 0) j->decode_ms = std::chrono::duration<double, std::milli>(now - j->t_first).count();
+        }
+        j->cv.notify_one();
+        if (j->slot >= 0) slot_free_[j->slot] = true;
+        j->slot = -1;
+        j->decoding = false;
+    }
+
+    // Generator's emission rule: EOS/EOT ends the request, otherwise the token is delivered and the request either
+    // reaches max_new or feeds the token back into the next decode step.
+    void on_token(const JobPtr& j, int32_t t) {
+        if (t == tok_.eos_id() || t == tok_.eot_id()) {
+            finish(j, "stop");
+            return;
+        }
+        push_token(*j, t);
+        ++j->emitted;
+        if (j->emitted >= j->max_new) {
+            finish(j, "length");
+            return;
+        }
+        j->next = t;
+        j->decoding = true;
+    }
+
+    void admit(const JobPtr& j) {
+        j->t_admit = std::chrono::steady_clock::now();
+        engine_.reset_slot(j->slot);
+        const int L = static_cast<int>(j->prompt.size());
+        const int chunk = engine_.prefill_chunk();
+        const int Lc = L / chunk * chunk;
+        if (cache_.slots() > 0 && Lc >= kMinCheckpointTokens && !cache_.has(j->prompt, Lc)) j->keep_len = Lc;
+        if (const PrefixCheckpoint* cp = cache_.find(j->prompt)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            engine_.restore_checkpoint_slot(j->slot, *cp);
+            std::lock_guard<std::mutex> lk(j->mu);
+            j->cached = static_cast<int>(cp->tokens.size());
+            j->restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        j->prefilled = j->cached;
+    }
+
+    // One chunk of the oldest admitted request still prefilling; returns the tokens prefilled (0: none pending).
+    int prefill_step() {
+        for (const JobPtr& j : active_) {
+            if (j->decoding || j->slot < 0) continue;
+            const int L = static_cast<int>(j->prompt.size());
+            const int n = std::min(engine_.prefill_chunk(), L - j->prefilled);
+            std::vector<float> logits;
+            engine_.prefill_slot_chunk(j->slot, j->prompt.data() + j->prefilled, n, j->prefilled + n == L ? &logits : nullptr);
+            j->prefilled += n;
+            if (j->keep_len > 0 && j->prefilled == j->keep_len && !cache_.has(j->prompt, j->keep_len)) {
+                // the slot is exactly at the chunk boundary now: K/V and conv state are those of the prefix
+                try {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    PrefixCheckpoint cp;
+                    engine_.capture_checkpoint_slot(j->slot, std::vector<int32_t>(j->prompt.begin(), j->prompt.begin() + j->keep_len), cp);
+                    std::fprintf(stderr, "[server] prefix checkpoint: %d tokens, %.1f MB in %.1f ms (slot %d)\n", j->keep_len,
+                                 static_cast<double>(cp.bytes()) / (1 << 20),
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), j->slot);
+                    cache_.store(std::move(cp));
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[server] prefix checkpoint failed: %s\n", e.what());
+                }
+            }
+            if (j->prefilled == L) {
+                const int32_t t = j->gp.policy ? j->gp.policy->sample(logits, j->gp, j->gp.seed) : sample_host(logits, j->gp, j->gp.seed);
+                j->t_first = std::chrono::steady_clock::now();
+                {
+                    std::lock_guard<std::mutex> lk(j->mu);
+                    j->prefill_ms = std::chrono::duration<double, std::milli>(j->t_first - j->t_admit).count();
+                }
+                on_token(j, t);
+            }
+            return n;
+        }
+        return 0;
+    }
+
+    bool decode_step() {
+        std::vector<int> slots;
+        std::vector<int32_t> toks, out;
+        std::vector<SamplerParams> sps;
+        std::vector<JobPtr> rows;
+        std::vector<bool> want;
+        bool any_policy = false;
+        for (const JobPtr& j : active_) {
+            if (!j->decoding || j->slot < 0) continue;
+            SamplerParams sp;
+            sp.seed = j->gp.seed + static_cast<uint64_t>(j->emitted - 1) * kSeedStride;
+            sp.temperature = j->gp.temperature;
+            sp.top_k = j->gp.top_k;
+            sp.top_p = j->gp.top_p;
+            sp.min_p = j->gp.min_p;
+            slots.push_back(j->slot);
+            toks.push_back(j->next);
+            sps.push_back(sp);
+            rows.push_back(j);
+            want.push_back(j->gp.policy != nullptr);
+            any_policy = any_policy || j->gp.policy;
+        }
+        if (rows.empty()) return false;
+        engine_.decode_batch(slots, toks, sps, out, any_policy ? &want : nullptr, any_policy ? &row_logits_ : nullptr);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const JobPtr& j = rows[i];
+            if (j->gp.policy && !j->gp.policy->try_accept(out[i])) out[i] = j->gp.policy->sample(row_logits_[i], j->gp, sps[i].seed);
+            on_token(j, out[i]);
+        }
+        return true;
+    }
+
+    void loop() {
+        while (true) {
+            std::vector<JobPtr> admitted;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                const auto idle = [&] { return active_.empty() && pending_.empty(); };
+                while (!quit_ && idle()) cv_.wait_for(lk, std::chrono::milliseconds(kPollTickMs));
+                if (quit_) break;
+                for (int s = 0; s < static_cast<int>(slot_free_.size()) && !pending_.empty(); ++s) {
+                    if (!slot_free_[s]) continue;
+                    JobPtr j = pending_.front();
+                    pending_.pop_front();
+                    if (j->cancel.load()) { finish(j, "abort"); --s; continue; }
+                    slot_free_[s] = false;
+                    j->slot = s;
+                    admitted.push_back(j);
+                }
+                queued_count_.store(static_cast<int>(pending_.size()));
+            }
+            try {
+                for (const JobPtr& j : admitted) {
+                    active_.push_back(j);
+                    admit(j);
+                }
+                // cancelled (client gone / stop sequence) or server stopping: release the slots first
+                for (const JobPtr& j : active_) {
+                    if (j->slot >= 0 && (j->cancel.load() || g_stop.load())) finish(j, "abort");
+                }
+                prune();
+                // While nothing decodes yet (a burst of new requests), spend up to one chunk's worth of tokens on
+                // prefills before the first decode step; otherwise one chunk per step keeps decode latency bounded.
+                const bool any_decoding = std::any_of(active_.begin(), active_.end(), [](const JobPtr& j) { return j->decoding; });
+                int budget = any_decoding ? 1 : engine_.prefill_chunk();
+                while (budget > 0) {
+                    const int n = prefill_step();
+                    if (n == 0) break;
+                    budget -= n;
+                }
+                decode_step();
+            } catch (const std::exception& e) {
+                // An engine failure poisons every in-flight sequence (shared stream); fail them and start clean.
+                std::fprintf(stderr, "[server] batch step failed: %s\n", e.what());
+                for (const JobPtr& j : active_) if (j->slot >= 0) finish(j, "abort", e.what());
+                try { engine_.reset(); } catch (...) {}
+            }
+            prune();
+            if (g_stop.load()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (const JobPtr& j : pending_) finish(j, "abort");
+                pending_.clear();
+                queued_count_.store(0);
+            }
+        }
+        for (const JobPtr& j : active_) if (j->slot >= 0) finish(j, "abort");
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const JobPtr& j : pending_) finish(j, "abort");
+        pending_.clear();
+    }
+
+    void prune() {
+        active_.erase(std::remove_if(active_.begin(), active_.end(), [](const JobPtr& j) { return j->slot < 0; }), active_.end());
+        active_count_.store(static_cast<int>(active_.size()));
+    }
+
+    InklingEngine& engine_;
+    const InklingTokenizer& tok_;
+    SlotPrefixCache cache_;           // worker thread only
+    std::vector<bool> slot_free_;     // worker thread only
+    std::vector<JobPtr> active_;      // worker thread only, admission order
+    std::vector<std::vector<float>> row_logits_; // worker thread only: host rows of TokenPolicy requests
+    std::mutex mu_;                   // guards pending_ / quit_
+    std::condition_variable cv_;
+    std::deque<JobPtr> pending_;
+    bool quit_ = false;
+    std::atomic<int> active_count_{0};
+    std::atomic<int> queued_count_{0};
+    std::thread worker_;
+};
+
+std::string usage_json(const GenResult& r) {
+    return "{\"prompt_tokens\":" + std::to_string(r.prompt_tokens) +
+           ",\"completion_tokens\":" + std::to_string(r.completion_tokens) +
+           ",\"total_tokens\":" + std::to_string(r.prompt_tokens + r.completion_tokens) +
+           ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(r.cached_tokens) + "}}";
+}
+
+// OpenAI has no "abort" finish_reason; clients only see stop/length (tool_calls is decided by the chat handler).
+std::string public_finish(const std::string& f) { return f == "length" ? "length" : "stop"; }
+
+void log_gen(const char* what, const GenResult& r) {
+    double tps = r.decode_ms > 0.0 ? r.completion_tokens * 1000.0 / r.decode_ms : 0.0;
+    std::fprintf(stderr, "[server] %s prompt=%d (cached=%d restored in %.1f ms, prefill=%d, total %.1f ms) gen=%d (%.1f ms, %.2f t/s) finish=%s",
+                 what, r.prompt_tokens, r.cached_tokens, r.restore_ms, r.prompt_tokens - r.cached_tokens, r.prefill_ms,
+                 r.completion_tokens, r.decode_ms, tps, r.finish_reason.c_str());
+    if (r.speculative) {
+        const int64_t steps = r.spec.steps + r.spec.decode_steps;
+        std::fprintf(stderr, " spec: steps=%lld decode_steps=%lld mean_accept=%.3f tokens/step=%.3f",
+                     static_cast<long long>(r.spec.steps), static_cast<long long>(r.spec.decode_steps),
+                     r.spec.steps ? static_cast<double>(r.spec.accepted) / r.spec.steps : 0.0,
+                     steps ? static_cast<double>(r.spec.tokens) / steps : 0.0);
+    }
+    if (r.host_sampled) std::fprintf(stderr, " host_sampled");
+    std::fprintf(stderr, "\n");
+}
+
+void log_policy(const GenParams& gp) {
+    if (gp.policy && gp.policy->masked_steps() > 0) {
+        std::fprintf(stderr, "[server] grammar: %d masked steps, %.3f ms/step mask+sample\n", gp.policy->masked_steps(),
+                     gp.policy->mask_ms() / gp.policy->masked_steps());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------------------------
+
+struct ServerCtx {
+    Generator gen;
+    std::unique_ptr<BatchScheduler> sched; // max_batch > 1: continuous batching instead of gen
+    const InklingTokenizer& tok;
+    std::string model;
+    long created;
+    KVCacheType kv_type = KVCacheType::F16;
+};
+
+// The single-sequence path runs under the caller's Generator lock exactly as before; the batch scheduler queues.
+GenResult run_gen(ServerCtx& ctx, const std::vector<int32_t>& prompt, const GenParams& gp,
+                  const std::function<EmitAction(int32_t)>& emit) {
+    return ctx.sched ? ctx.sched->run(prompt, gp, emit) : ctx.gen.run(prompt, gp, emit);
+}
+
+struct Reply {
+    int status = 200;
+    std::string body;
+    bool streamed = false; // response already written by an SSE handler
+};
+
+std::string tool_calls_json(const std::vector<ToolCallOut>& calls) {
+    std::string out = "[";
+    for (size_t i = 0; i < calls.size(); ++i) {
+        if (i) out += ",";
+        out += "{\"id\":" + jstr(calls[i].id) + ",\"type\":\"function\",\"function\":{\"name\":" + jstr(calls[i].name) +
+               ",\"arguments\":" + jstr(calls[i].arguments) + "}}";
+    }
+    return out + "]";
+}
+
+Reply handle_chat(ServerCtx& ctx, const Json& req, int fd) {
+    ChatRequest cr = parse_chat_request(req);
+    cr.gp.policy = make_token_policy(ctx.tok, cr);
+    const GenParams& gp = cr.gp;
+
+    std::string prompt_text = ctx.tok.format_chat(cr.messages, cr.fmt);
+    std::vector<int32_t> prompt = ctx.tok.encode(prompt_text);
+
+    const std::string id = random_id("chatcmpl-");
+    const long created = static_cast<long>(std::time(nullptr));
+    const std::string head = "{\"id\":" + jstr(id) + ",\"object\":\"chat.completion.chunk\",\"created\":" +
+                             std::to_string(created) + ",\"model\":" + jstr(ctx.model) + ",\"choices\":[";
+    ChannelSplitter splitter(ctx.tok, cr.tools_active);
+    StopFilter stop(gp.stop);
+
+    // Splitter delta -> what the client sees: `stop` applies to the content channel only.
+    struct Visible {
+        std::string reasoning, content;
+        std::vector<ToolCallOut> calls;
+    };
+    auto visible = [&](const ChannelSplitter::Delta& d, bool final, Visible& v) {
+        v.reasoning = d.reasoning;
+        auto f = stop.push(d.content);
+        v.content = std::move(f.text);
+        if (final && !f.matched) v.content += stop.flush();
+        v.calls = d.tool_calls;
+        if (f.matched || d.stop) return EmitAction::Stop;
+        if (!v.calls.empty() && !cr.parallel_tool_calls) return EmitAction::Stop;
+        return EmitAction::Continue;
+    };
+    auto finish_reason = [&](const GenResult& r) {
+        const std::string f = public_finish(r.finish_reason);
+        return splitter.tool_call_count() > 0 && f != "length" ? std::string("tool_calls") : f;
+    };
+
+    std::unique_lock<std::mutex> lk;
+    if (!ctx.sched) lk = std::unique_lock<std::mutex>(ctx.gen.mutex());
+    if (!cr.stream) {
+        std::string reasoning, content;
+        std::vector<ToolCallOut> calls;
+        auto absorb = [&](const ChannelSplitter::Delta& d, bool final) {
+            Visible v;
+            const EmitAction a = visible(d, final, v);
+            reasoning += v.reasoning;
+            content += v.content;
+            calls.insert(calls.end(), v.calls.begin(), v.calls.end());
+            return a;
+        };
+        GenResult r = run_gen(ctx, prompt, gp, [&](int32_t id_) { return absorb(splitter.feed(id_), false); });
+        absorb(splitter.finish(), true);
+        log_gen("chat", r);
+        log_policy(gp);
+        std::string msg = "{\"role\":\"assistant\",\"content\":" +
+                          (content.empty() && !calls.empty() ? std::string("null") : jstr(content));
+        if (!reasoning.empty()) msg += ",\"reasoning_content\":" + jstr(reasoning);
+        if (!calls.empty()) msg += ",\"tool_calls\":" + tool_calls_json(calls);
+        msg += "}";
+        Reply rep;
+        rep.body = "{\"id\":" + jstr(id) + ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
+                   ",\"model\":" + jstr(ctx.model) + ",\"choices\":[{\"index\":0,\"message\":" + msg +
+                   ",\"logprobs\":null,\"finish_reason\":" + jstr(finish_reason(r)) +
+                   "}],\"usage\":" + usage_json(r) + "}";
+        return rep;
+    }
+
+    SseWriter sse(fd);
+    Reply rep;
+    rep.streamed = true;
+    if (!sse.begin()) return rep;
+    auto send_delta = [&](const std::string& delta_body) {
+        return sse.event(head + "{\"index\":0,\"delta\":" + delta_body + ",\"logprobs\":null,\"finish_reason\":null}]}");
+    };
+    auto send_visible = [&](const Visible& v) {
+        bool ok = true;
+        if (!v.reasoning.empty()) ok = send_delta("{\"reasoning_content\":" + jstr(v.reasoning) + "}") && ok;
+        if (!v.content.empty()) ok = send_delta("{\"content\":" + jstr(v.content) + "}") && ok;
+        for (const ToolCallOut& tc : v.calls) {
+            const std::string idx = std::to_string(tc.index);
+            ok = send_delta("{\"tool_calls\":[{\"index\":" + idx + ",\"id\":" + jstr(tc.id) +
+                            ",\"type\":\"function\",\"function\":{\"name\":" + jstr(tc.name) + ",\"arguments\":\"\"}}]}") && ok;
+            ok = send_delta("{\"tool_calls\":[{\"index\":" + idx + ",\"function\":{\"arguments\":" + jstr(tc.arguments) +
+                            "}}]}") && ok;
+        }
+        return ok;
+    };
+    send_delta("{\"role\":\"assistant\",\"content\":\"\"}");
+
+    GenResult r;
+    try {
+        r = run_gen(ctx, prompt, gp, [&](int32_t id_) {
+            Visible v;
+            const EmitAction a = visible(splitter.feed(id_), false, v);
+            if (!send_visible(v)) return EmitAction::Abort;
+            return a;
+        });
+    } catch (const RequestError& e) {
+        sse.event(error_json(e.what(), "invalid_request_error", e.param));
+        sse.end();
+        return rep;
+    } catch (const std::exception& e) {
+        sse.event(error_json(e.what(), "server_error"));
+        sse.end();
+        return rep;
+    }
+    {
+        Visible v;
+        visible(splitter.finish(), true, v);
+        send_visible(v);
+    }
+    log_gen("chat(stream)", r);
+    log_policy(gp);
+    if (r.finish_reason == "abort" && !sse.ok()) return rep;
+    sse.event(head + "{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":" + jstr(finish_reason(r)) + "}]}");
+    if (cr.include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
+    sse.end();
+    return rep;
+}
+
+std::vector<int32_t> parse_completion_prompt(const ServerCtx& ctx, const Json& req) {
+    const Json* p = req.get("prompt");
+    if (!p) throw RequestError(400, "'prompt' is required", "prompt");
+    if (p->is_str()) return ctx.tok.encode(p->str);
+    if (p->is_arr() && !p->arr.empty()) {
+        if (p->arr.size() == 1 && p->arr[0].is_str()) return ctx.tok.encode(p->arr[0].str);
+        // Pre-tokenized prompt: an array of token ids.
+        std::vector<int32_t> ids;
+        for (const auto& v : p->arr) {
+            if (!v.is_num() || v.num < 0 || v.num >= ctx.tok.vocab_size()) {
+                throw RequestError(400, "'prompt' must be a string, [string] or an array of valid token ids", "prompt");
+            }
+            ids.push_back(static_cast<int32_t>(v.num));
+        }
+        return ids;
+    }
+    throw RequestError(400, "'prompt' must be a string, [string] or an array of token ids", "prompt");
+}
+
+Reply handle_completions(ServerCtx& ctx, const Json& req, int fd) {
+    std::vector<int32_t> prompt = parse_completion_prompt(ctx, req);
+    GenParams gp = parse_gen_params(req);
+    if (gp.max_tokens < 0) gp.max_tokens = 16; // OpenAI /v1/completions default
+    if (gp.presence_penalty != 0.0f || gp.frequency_penalty != 0.0f) {
+        gp.policy = std::make_shared<TokenPolicy>(ctx.tok, gp.presence_penalty, gp.frequency_penalty, nullptr, false);
+    }
+    StopFilter stop(gp.stop);
+    bool stream = bool_field(req, "stream", false);
+    bool include_usage = false;
+    if (const Json* so = req.get("stream_options"); so && so->is_obj()) {
+        include_usage = bool_field(*so, "include_usage", false);
+    }
+
+    const std::string id = random_id("cmpl-");
+    const long created = static_cast<long>(std::time(nullptr));
+    const std::string head = "{\"id\":" + jstr(id) + ",\"object\":\"text_completion\",\"created\":" +
+                             std::to_string(created) + ",\"model\":" + jstr(ctx.model) + ",\"choices\":[";
+    // Raw completions keep special tokens verbatim; only EOS/EOT (handled by Generator) ends the text.
+    Utf8Stream utf8;
+
+    std::unique_lock<std::mutex> lk;
+    if (!ctx.sched) lk = std::unique_lock<std::mutex>(ctx.gen.mutex());
+    if (!stream) {
+        std::string text;
+        GenResult r = run_gen(ctx, prompt, gp, [&](int32_t t) {
+            auto f = stop.push(ctx.tok.decode_token(t));
+            text += f.text;
+            return f.matched ? EmitAction::Stop : EmitAction::Continue;
+        });
+        text += stop.flush();
+        log_gen("completion", r);
+        Reply rep;
+        rep.body = head + "{\"text\":" + jstr(text) + ",\"index\":0,\"logprobs\":null,\"finish_reason\":" +
+                   jstr(public_finish(r.finish_reason)) + "}],\"usage\":" + usage_json(r) + "}";
+        return rep;
+    }
+
+    SseWriter sse(fd);
+    Reply rep;
+    rep.streamed = true;
+    if (!sse.begin()) return rep;
+    auto send_text = [&](const std::string& t) {
+        if (t.empty()) return true;
+        return sse.event(head + "{\"text\":" + jstr(t) + ",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}");
+    };
+    GenResult r;
+    try {
+        r = run_gen(ctx, prompt, gp, [&](int32_t t) {
+            auto f = stop.push(utf8.push(ctx.tok.decode_token(t)));
+            if (!send_text(f.text)) return EmitAction::Abort;
+            return f.matched ? EmitAction::Stop : EmitAction::Continue;
+        });
+    } catch (const RequestError& e) {
+        sse.event(error_json(e.what(), "invalid_request_error", e.param));
+        sse.end();
+        return rep;
+    } catch (const std::exception& e) {
+        sse.event(error_json(e.what(), "server_error"));
+        sse.end();
+        return rep;
+    }
+    if (!stop.matched()) send_text(stop.push(utf8.flush()).text + stop.flush());
+    log_gen("completion(stream)", r);
+    if (r.finish_reason == "abort" && !sse.ok()) return rep;
+    sse.event(head + "{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":" +
+              jstr(public_finish(r.finish_reason)) + "}]}");
+    if (include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
+    sse.end();
+    return rep;
+}
+
+std::string model_obj(const ServerCtx& ctx) {
+    return "{\"id\":" + jstr(ctx.model) + ",\"object\":\"model\",\"created\":" + std::to_string(ctx.created) +
+           ",\"owned_by\":\"inkling\"}";
+}
+
+Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd) {
+    const std::string& m = req.method;
+    const std::string& p = req.path;
+    if (p == "/health" || p == "/v1/health") {
+        if (m != "GET" && m != "HEAD") return {405, error_json("method not allowed")};
+        if (ctx.sched) {
+            const BatchScheduler& b = *ctx.sched;
+            return {200, std::string("{\"status\":\"ok\",\"model\":") + jstr(ctx.model) +
+                             ",\"busy\":" + (b.active_slots() + b.queued() > 0 ? "true" : "false") +
+                             ",\"speculative\":false,\"max_batch\":" + std::to_string(b.max_batch()) +
+                             ",\"active_slots\":" + std::to_string(b.active_slots()) +
+                             ",\"queued\":" + std::to_string(b.queued()) +
+                             ",\"prefix_cache_slots\":" + std::to_string(b.prefix_slots()) +
+                             ",\"kv_dtype\":" + jstr(kv_cache_type_name(ctx.kv_type)) +
+                             ",\"tools\":true,\"structured_outputs\":true}"};
+        }
+        return {200, std::string("{\"status\":\"ok\",\"model\":") + jstr(ctx.model) +
+                         ",\"busy\":" + (ctx.gen.busy() ? "true" : "false") +
+                         ",\"speculative\":" + (ctx.gen.speculative() ? "true" : "false") +
+                         ",\"prefix_cache_slots\":" + std::to_string(ctx.gen.prefix_slots()) +
+                         ",\"kv_dtype\":" + jstr(kv_cache_type_name(ctx.kv_type)) +
+                         ",\"tools\":true,\"structured_outputs\":true}"};
+    }
+    if (p == "/v1/models" || p == "/models") {
+        if (m != "GET") return {405, error_json("method not allowed")};
+        return {200, "{\"object\":\"list\",\"data\":[" + model_obj(ctx) + "]}"};
+    }
+    if (p.rfind("/v1/models/", 0) == 0) {
+        if (m != "GET") return {405, error_json("method not allowed")};
+        if (p.substr(11) != ctx.model) return {404, error_json("model not found: " + p.substr(11), "invalid_request_error", "model")};
+        return {200, model_obj(ctx)};
+    }
+    const bool is_chat = (p == "/v1/chat/completions" || p == "/chat/completions");
+    const bool is_cmpl = (p == "/v1/completions" || p == "/completions");
+    if (is_chat || is_cmpl) {
+        if (m != "POST") return {405, error_json("method not allowed")};
+        Json body;
+        try {
+            body = parse_json(req.body);
+        } catch (const std::exception& e) {
+            return {400, error_json(e.what())};
+        }
+        if (!body.is_obj()) return {400, error_json("request body must be a JSON object")};
+        return is_chat ? handle_chat(ctx, body, fd) : handle_completions(ctx, body, fd);
+    }
+    return {404, error_json("unknown endpoint: " + m + " " + p)};
+}
+
+// Returns false when the connection must be closed.
+bool read_request(int fd, std::string& buf, HttpRequest& req, int& err_status) {
+    err_status = 0;
+    size_t hdr_end;
+    while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
+        if (buf.size() > kMaxHeaderBytes) {
+            err_status = 431;
+            return false;
+        }
+        ReadResult rr = recv_more(fd, buf, kIdleTimeoutMs);
+        if (rr != ReadResult::Ok) {
+            if (rr == ReadResult::Timeout && !buf.empty()) err_status = 408;
+            return false;
+        }
+    }
+    std::istringstream hs(buf.substr(0, hdr_end));
+    std::string line;
+    std::getline(hs, line);
+    {
+        std::istringstream ls(trim(line));
+        std::string target;
+        ls >> req.method >> target >> req.version;
+        if (req.method.empty() || target.empty() || req.version.rfind("HTTP/1.", 0) != 0) {
+            err_status = 400;
+            return false;
+        }
+        size_t q = target.find('?');
+        req.path = q == std::string::npos ? target : target.substr(0, q);
+        if (req.path.size() > 1 && req.path.back() == '/') req.path.pop_back();
+    }
+    while (std::getline(hs, line)) {
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        req.headers.emplace_back(to_lower(trim(line.substr(0, colon))), trim(line.substr(colon + 1)));
+    }
+    buf.erase(0, hdr_end + 4);
+
+    if (to_lower(req.header("transfer-encoding")).find("chunked") != std::string::npos) {
+        if (to_lower(req.header("expect")) == "100-continue" && buf.empty()) {
+            if (!send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return false;
+        }
+        ChunkedDecoder dec(kMaxBodyBytes);
+        while (true) {
+            const ChunkedDecoder::Status st = dec.feed(buf, req.body);
+            if (st == ChunkedDecoder::Status::Done) return true;
+            if (st == ChunkedDecoder::Status::Error || st == ChunkedDecoder::Status::TooLarge) {
+                err_status = st == ChunkedDecoder::Status::Error ? 400 : 413;
+                return false;
+            }
+            ReadResult rr = recv_more(fd, buf, kIdleTimeoutMs);
+            if (rr != ReadResult::Ok) {
+                if (rr == ReadResult::Timeout) err_status = 408;
+                return false;
+            }
+        }
+    }
+    size_t content_len = 0;
+    std::string cl = req.header("content-length");
+    if (!cl.empty()) {
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(cl.c_str(), &end, 10);
+        if (end == cl.c_str() || *end != '\0') {
+            err_status = 400;
+            return false;
+        }
+        if (v > kMaxBodyBytes) {
+            err_status = 413;
+            return false;
+        }
+        content_len = static_cast<size_t>(v);
+    } else if (req.method == "POST") {
+        err_status = 411;
+        return false;
+    }
+    if (content_len > 0 && to_lower(req.header("expect")) == "100-continue" && buf.size() < content_len) {
+        if (!send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return false;
+    }
+    while (buf.size() < content_len) {
+        ReadResult rr = recv_more(fd, buf, kIdleTimeoutMs);
+        if (rr != ReadResult::Ok) {
+            if (rr == ReadResult::Timeout) err_status = 408;
+            return false;
+        }
+    }
+    req.body = buf.substr(0, content_len);
+    buf.erase(0, content_len);
+    return true;
+}
+
+void serve_connection(ServerCtx& ctx, int fd) {
+    std::string buf;
+    while (!g_stop.load()) {
+        HttpRequest req;
+        int err = 0;
+        if (!read_request(fd, buf, req, err)) {
+            if (err) send_response(fd, err, "application/json", error_json(status_text(err)), false);
+            break;
+        }
+        const bool keep_alive = (req.version == "HTTP/1.1")
+                                    ? to_lower(req.header("connection")) != "close"
+                                    : to_lower(req.header("connection")) == "keep-alive";
+        auto t0 = std::chrono::steady_clock::now();
+        if (req.method == "OPTIONS") {
+            send_response(fd, 204, "", "", keep_alive);
+            if (!keep_alive) break;
+            continue;
+        }
+        Reply rep;
+        try {
+            rep = dispatch(ctx, req, fd);
+        } catch (const RequestError& e) {
+            rep = {e.status, error_json(e.what(), "invalid_request_error", e.param), false};
+        } catch (const std::exception& e) {
+            rep = {500, error_json(e.what(), "server_error"), false};
+        }
+        bool ok = true;
+        if (!rep.streamed) {
+            std::string body = req.method == "HEAD" ? std::string() : rep.body;
+            ok = send_response(fd, rep.status, "application/json", body, keep_alive);
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[server] %s %s -> %d%s (%.1f ms)\n", req.method.c_str(), req.path.c_str(),
+                     rep.status, rep.streamed ? " sse" : "", ms);
+        if (!ok || !keep_alive) break;
+    }
+}
+
+int bind_listen(const std::string& host, int port) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    addrinfo* res = nullptr;
+    std::string port_s = std::to_string(port);
+    int rc = ::getaddrinfo(host.empty() ? nullptr : host.c_str(), port_s.c_str(), &hints, &res);
+    if (rc != 0) {
+        std::fprintf(stderr, "[server] getaddrinfo(%s): %s\n", host.c_str(), gai_strerror(rc));
+        return -1;
+    }
+    int fd = -1;
+    for (addrinfo* ai = res; ai; ai = ai->ai_next) {
+        fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        if (fd < 0) continue;
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (::bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(fd, 128) == 0) break;
+        std::fprintf(stderr, "[server] bind/listen failed: %s\n", std::strerror(errno));
+        ::close(fd);
+        fd = -1;
+    }
+    ::freeaddrinfo(res);
+    return fd;
+}
+
+} // namespace
+
+int run_http_server(InklingEngine& engine,
+                    const InklingTokenizer& tokenizer,
+                    const std::string& model_name,
+                    int port,
+                    const std::string& host,
+                    DSparkDraft* draft,
+                    int prefix_cache_slots) {
+    int lfd = bind_listen(host, port);
+    if (lfd < 0) {
+        std::fprintf(stderr, "[server] could not listen on %s:%d\n", host.c_str(), port);
+        return 1;
+    }
+
+    g_stop.store(false);
+    struct sigaction sa{};
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // no SA_RESTART: poll() must return EINTR so shutdown is immediate
+    struct sigaction old_int{}, old_term{}, old_pipe{};
+    ::sigaction(SIGINT, &sa, &old_int);
+    ::sigaction(SIGTERM, &sa, &old_term);
+    struct sigaction ign{};
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    ::sigaction(SIGPIPE, &ign, &old_pipe);
+
+    ServerCtx ctx{Generator(engine, tokenizer, draft, prefix_cache_slots), nullptr, tokenizer, model_name, static_cast<long>(std::time(nullptr)),
+                  engine.kv_type()};
+    if (engine.max_batch() > 1) {
+        if (draft) {
+            std::fprintf(stderr, "[server] a draft model cannot be combined with max_batch > 1\n");
+            ::close(lfd);
+            return 1;
+        }
+        ctx.sched = std::make_unique<BatchScheduler>(engine, tokenizer, prefix_cache_slots);
+    }
+
+    std::mutex conn_mu;
+    std::condition_variable conn_cv;
+    int active = 0;
+
+    std::fprintf(stderr, "[server] %s listening on http://%s:%d (ctx=%d, max_batch=%d, kv_dtype=%s)\n", model_name.c_str(),
+                 host.c_str(), port, engine.max_context(), engine.max_batch(), kv_cache_type_name(engine.kv_type()));
+
+    while (!g_stop.load()) {
+        pollfd pfd{lfd, POLLIN, 0};
+        int r = ::poll(&pfd, 1, 500);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            std::fprintf(stderr, "[server] poll: %s\n", std::strerror(errno));
+            break;
+        }
+        if (r == 0) continue;
+        int cfd = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) continue;
+            std::fprintf(stderr, "[server] accept: %s\n", std::strerror(errno));
+            continue;
+        }
+        int one = 1;
+        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        timeval snd_to{30, 0};
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof(snd_to));
+        {
+            std::lock_guard<std::mutex> lk(conn_mu);
+            if (active >= kMaxConnections) {
+                send_response(cfd, 503, "application/json", error_json("too many connections", "server_error"), false);
+                ::close(cfd);
+                continue;
+            }
+            ++active;
+        }
+        std::thread([&ctx, &conn_mu, &conn_cv, &active, cfd] {
+            try {
+                serve_connection(ctx, cfd);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[server] connection error: %s\n", e.what());
+            }
+            ::shutdown(cfd, SHUT_RDWR);
+            ::close(cfd);
+            std::lock_guard<std::mutex> lk(conn_mu);
+            --active;
+            conn_cv.notify_all();
+        }).detach();
+    }
+
+    std::fprintf(stderr, "[server] shutting down...\n");
+    ::close(lfd);
+    {
+        // Workers hold references to ctx/engine; they observe g_stop within one poll tick or one
+        // decode step, so this wait is short.
+        std::unique_lock<std::mutex> lk(conn_mu);
+        conn_cv.wait(lk, [&] { return active == 0; });
+    }
+    ::sigaction(SIGINT, &old_int, nullptr);
+    ::sigaction(SIGTERM, &old_term, nullptr);
+    ::sigaction(SIGPIPE, &old_pipe, nullptr);
+    return 0;
+}
+
+} // namespace inkling

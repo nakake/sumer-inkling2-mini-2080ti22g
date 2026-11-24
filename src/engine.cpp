@@ -1,0 +1,1507 @@
+#include "inkling/engine.hpp"
+#include "kernels.cuh"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <vector>
+
+namespace inkling {
+
+#define CUDA_CHECK(call)                                                                 \
+    do {                                                                                 \
+        cudaError_t err__ = (call);                                                      \
+        if (err__ != cudaSuccess) {                                                      \
+            throw std::runtime_error(std::string("CUDA error at ") + __FILE__ + ":" +    \
+                                     std::to_string(__LINE__) + ": " +                   \
+                                     cudaGetErrorString(err__));                         \
+        }                                                                                \
+    } while (0)
+
+namespace {
+
+void check_finite_helper(const std::string& path, std::vector<float>& out, int expected_dim) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) throw std::runtime_error("Cannot open steering vector file: " + path);
+    size_t sz = static_cast<size_t>(ifs.tellg());
+    ifs.seekg(0);
+    std::vector<uint8_t> raw(sz);
+    ifs.read(reinterpret_cast<char*>(raw.data()), sz);
+
+    // Raw float32 vector
+    if (sz == static_cast<size_t>(expected_dim) * sizeof(float)) {
+        out.resize(expected_dim);
+        std::memcpy(out.data(), raw.data(), sz);
+        return;
+    }
+    // Check .npy header ("\x93NUMPY")
+    if (sz > 16 && raw[0] == 0x93 && raw[1] == 'N' && raw[2] == 'U' && raw[3] == 'M') {
+        uint8_t ver = raw[6];
+        size_t hdr_len = 0;
+        size_t hdr_off = 0;
+        if (ver == 1) {
+            hdr_len = raw[8] | (raw[9] << 8);
+            hdr_off = 10;
+        } else {
+            hdr_len = raw[8] | (raw[9] << 8) | (raw[10] << 16) | (raw[11] << 24);
+            hdr_off = 12;
+        }
+        size_t data_off = hdr_off + hdr_len;
+        std::string hdr(reinterpret_cast<const char*>(raw.data() + hdr_off), hdr_len);
+        if (hdr.find("'<f4'") != std::string::npos || hdr.find("\"f4\"") != std::string::npos ||
+            hdr.find("'float32'") != std::string::npos) {
+            if (sz - data_off >= static_cast<size_t>(expected_dim) * 4) {
+                out.resize(expected_dim);
+                std::memcpy(out.data(), raw.data() + data_off, expected_dim * 4);
+                return;
+            }
+        } else if (hdr.find("'<f2'") != std::string::npos || hdr.find("'float16'") != std::string::npos) {
+            if (sz - data_off >= static_cast<size_t>(expected_dim) * 2) {
+                out.resize(expected_dim);
+                const uint16_t* p = reinterpret_cast<const uint16_t*>(raw.data() + data_off);
+                for (int i = 0; i < expected_dim; ++i) out[i] = host_fp16_to_fp32(p[i]);
+                return;
+            }
+        }
+    }
+    throw std::runtime_error("Unsupported steering vector format or wrong dimension (expected " +
+                             std::to_string(expected_dim) + "): " + path);
+}
+
+bool weight_supports_fused_moe_decode(const LayerWeights& lw, int n_embd, int n_ff, int top_k) {
+    bool gu_ok = lw.ffn_gate_up_exps.is_valid() &&
+                 (lw.ffn_gate_up_exps.type == QuantType::SOA_NVFP4 || lw.ffn_gate_up_exps.type == QuantType::SOA_Q8_0) &&
+                 (n_embd % 32 == 0) && (n_ff % 32 == 0);
+    bool dn_ok = lw.ffn_down_exps.is_valid() &&
+                 (lw.ffn_down_exps.type == QuantType::SOA_NVFP4 || lw.ffn_down_exps.type == QuantType::SOA_Q8_0) &&
+                 (n_ff % 32 == 0);
+    return gu_ok && dn_ok && (n_embd / 32 * sizeof(block_q8_1) + 128 <= 44000) &&
+           (static_cast<size_t>(top_k) * (n_ff / 32) * sizeof(block_q8_1) <= 44000);
+}
+
+} // namespace
+
+void* InklingEngine::alloc_gpu(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    bytes = align_up(bytes, 256);
+    void* p = nullptr;
+    CUDA_CHECK(cudaMalloc(&p, bytes));
+    allocs_.push_back(p);
+    workspace_vram_bytes_ += bytes;
+    return p;
+}
+
+void InklingEngine::build_exec_plan() {
+    const auto& cfg = weights_.cfg;
+    exec_plan_.clear();
+    if (cfg.n_passes <= 1) {
+        for (int il = 0; il < cfg.n_layer_phys; ++il) {
+            exec_plan_.push_back({il, il, il, 0, false});
+        }
+        return;
+    }
+
+    int step = 0;
+    for (int il = 0; il < cfg.core_start; ++il) {
+        exec_plan_.push_back({step++, il, il, 0, false});
+    }
+    for (int pass = 0; pass < cfg.n_passes; ++pass) {
+        for (int ip = cfg.core_start; ip < cfg.core_end; ++ip) {
+            exec_plan_.push_back({step++, ip, ip, pass, pass > 0});
+        }
+    }
+    for (int il = cfg.core_end; il < cfg.n_layer_phys; ++il) {
+        exec_plan_.push_back({step++, il, il, 0, false});
+    }
+}
+
+InklingEngine::InklingEngine(const InklingWeights& weights, const EngineOptions& opts)
+    : weights_(weights), opts_(opts) {
+    cuda::init_device_constants();
+    CUDA_CHECK(cudaStreamCreate(&stream_));
+    if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("cublasCreate failed");
+    }
+    cublasSetStream(cublas_, stream_);
+
+    build_exec_plan();
+
+    const auto& cfg = weights_.cfg;
+    if (opts_.max_batch < 1 || opts_.max_batch > kMaxBatch) {
+        throw std::runtime_error("max_batch must be in [1, " + std::to_string(kMaxBatch) + "]");
+    }
+    max_batch_ = opts_.max_batch;
+    slot_pos_.assign(max_batch_, 0);
+    full_cache_len_ = std::min(opts_.max_context, cfg.max_context);
+    B_max_ = std::max({8, opts_.prefill_chunk, max_batch_});
+    // A forward writes all B tokens' K/V before attending, so the ring must hold the oldest window key of the
+    // first token (pos - n_swa + 1) while the last token (pos + B - 1) is written: n_swa + B - 1 slots. The old
+    // n_swa + 64 let 512-token chunks past position 1088 overwrite keys their first queries still read.
+    swa_cache_len_ = std::min(full_cache_len_ + 64, cfg.n_swa + std::max(64, B_max_));
+    if (max_batch_ > 1) {
+        // Every slot pays for its rings: a context that fits in n_swa never wraps (pos < full_cache_len_ <= n_swa),
+        // so the 64-row slack of the single-sequence ring would be pure waste per slot.
+        swa_cache_len_ = full_cache_len_ <= cfg.n_swa ? full_cache_len_
+                                                       : std::min(full_cache_len_, cfg.n_swa + std::max(64, B_max_));
+        fa_max_tok_splits_ = std::max(kFaMaxTokSplits, 8 * max_batch_);
+        pass_msg_rows_ = std::max(kMaxVerify, max_batch_);
+        auto env_int = [](const char* name, int def) {
+            const char* v = std::getenv(name);
+            return (v && *v) ? std::atoi(v) : def;
+        };
+        // Measured crossovers (README, Stage 4B); the environment overrides exist for re-tuning on other GPUs.
+        slot_cublas_min_b_ = env_int("INKLING_BATCH_CUBLAS_MIN_B", slot_cublas_min_b_);
+        slot_moe_grouped_min_b_ = env_int("INKLING_BATCH_MOE_GROUPED_MIN_B", slot_moe_grouped_min_b_);
+        slot_pgemm_min_b_ = env_int("INKLING_BATCH_PGEMM_MIN_B", slot_pgemm_min_b_);
+        slot_moe_group_ = env_int("INKLING_BATCH_MOE_GROUP", slot_moe_group_);
+    }
+
+    // Check whether all layers can run CUDA graph decode (i.e. fused MoE decode path supported without host sync)
+    can_use_cuda_graph_ = opts_.use_cuda_graph;
+    for (int i = 0; i < cfg.n_layer_phys; ++i) {
+        if (!weight_supports_fused_moe_decode(weights_.layers[i], cfg.n_embd, cfg.n_ff, cfg.n_expert_used)) {
+            can_use_cuda_graph_ = false;
+            break;
+        }
+    }
+
+    // Allocate KV caches and short-conv slab across all logical steps
+    const int n_steps = static_cast<int>(exec_plan_.size());
+    const int kv_dim = cfg.n_head_kv * cfg.head_dim;
+    if (opts_.kv_type != KVCacheType::F16 && cfg.head_dim % kKVQuantGroup != 0) {
+        throw std::runtime_error(std::string("--kv-dtype ") + kv_cache_type_name(opts_.kv_type) +
+                                 " needs head_dim % 32 == 0 (model head_dim=" + std::to_string(cfg.head_dim) + ")");
+    }
+    kv_row_bytes_ = static_cast<size_t>(inkling::kv_row_bytes(opts_.kv_type, kv_dim));
+    const int q_dim = cfg.n_head * cfg.head_dim;
+    const int r_dim = cfg.n_head * cfg.n_relative;
+    const int n_past = std::max(0, cfg.n_shortconv_l_cache - 1);
+
+    const size_t per_layer_conv_floats = static_cast<size_t>(n_past) * (2 * kv_dim + 2 * cfg.n_embd);
+    slot_conv_floats_ = static_cast<size_t>(n_steps) * per_layer_conv_floats;
+    conv_slab_bytes_ = slot_conv_floats_ * sizeof(float); // one slot; the slab holds max_batch of them
+    d_conv_slab_ = reinterpret_cast<float*>(alloc_gpu(conv_slab_bytes_ * max_batch_));
+    if (max_batch_ == 1) d_conv_backup_ = reinterpret_cast<float*>(alloc_gpu(conv_slab_bytes_)); // speculative only
+    d_conv_snapshot_ = reinterpret_cast<float*>(alloc_gpu(conv_slab_bytes_));
+
+    kv_states_.resize(n_steps);
+    conv_ptrs_.resize(n_steps);
+    for (int s = 0; s < n_steps; ++s) {
+        const auto& st = exec_plan_[s];
+        const bool is_swa = weights_.layers[st.phys_il].is_swa;
+        int clen = is_swa ? swa_cache_len_ : full_cache_len_;
+        const size_t kv_bytes = static_cast<size_t>(clen) * kv_row_bytes_ * max_batch_;
+        kv_cache_bytes_ += 2 * align_up(kv_bytes, 256);
+        kv_states_[s].is_swa = is_swa;
+        kv_states_[s].cache_len = clen;
+        kv_states_[s].k_cache = reinterpret_cast<uint8_t*>(alloc_gpu(kv_bytes));
+        kv_states_[s].v_cache = reinterpret_cast<uint8_t*>(alloc_gpu(kv_bytes));
+
+        float* cbase = d_conv_slab_ + static_cast<size_t>(s) * per_layer_conv_floats;
+        conv_ptrs_[s].k_conv = cbase;
+        conv_ptrs_[s].v_conv = cbase + n_past * kv_dim;
+        conv_ptrs_[s].attn_post = conv_ptrs_[s].v_conv + n_past * kv_dim;
+        conv_ptrs_[s].ffn_post = conv_ptrs_[s].attn_post + n_past * cfg.n_embd;
+    }
+
+    // Dedicated non-aliasing per-step outputs
+    d_embd_out_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_embd * sizeof(float)));
+    d_layer_out_.resize(n_steps);
+    for (int s = 0; s < n_steps; ++s) {
+        d_layer_out_[s] = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_embd * sizeof(float)));
+    }
+
+    const int64_t nb_embd = (cfg.n_embd + 31) / 32;
+    const int64_t nb_q = (q_dim + 31) / 32;
+    const int64_t nb_ff = (cfg.n_ff + 31) / 32;
+
+    d_attn_inp_f32_ = reinterpret_cast<float*>(alloc_gpu(3ULL * B_max_ * cfg.n_embd * sizeof(float)));
+    d_attn_inp_q8_ = reinterpret_cast<block_q8_1*>(alloc_gpu(3ULL * B_max_ * nb_embd * sizeof(block_q8_1)));
+    d_mixed_tmp_ = reinterpret_cast<float*>(alloc_gpu(3ULL * B_max_ * cfg.n_embd * sizeof(float)));
+    d_ctrl_msg_ = reinterpret_cast<float*>(alloc_gpu(4ULL * B_max_ * cfg.n_embd * sizeof(float)));
+    if (weights_.core_msg_query != nullptr) {
+        const size_t n_core = static_cast<size_t>(cfg.core_end - cfg.core_start);
+        d_pass_ctrl_msg_ = reinterpret_cast<float*>(alloc_gpu(n_core * 4 * pass_msg_rows_ * cfg.n_embd * sizeof(float)));
+    }
+    d_ctrl_down_ = reinterpret_cast<float*>(alloc_gpu(3ULL * B_max_ * std::max(1, cfg.loop_gate_rank) * sizeof(float)));
+    d_ctrl_partial_ss_ = reinterpret_cast<float*>(alloc_gpu(3ULL * B_max_ * ((cfg.n_embd + 63) / 64) * sizeof(float)));
+    d_ctrl_counter_ = reinterpret_cast<unsigned int*>(alloc_gpu(3ULL * B_max_ * sizeof(unsigned int)));
+    CUDA_CHECK(cudaMemset(d_ctrl_counter_, 0, 3ULL * B_max_ * sizeof(unsigned int)));
+    d_router_counter_ = reinterpret_cast<unsigned int*>(alloc_gpu(static_cast<size_t>(B_max_) * sizeof(unsigned int)));
+    CUDA_CHECK(cudaMemset(d_router_counter_, 0, static_cast<size_t>(B_max_) * sizeof(unsigned int)));
+    {
+        // Slot decode runs up to max_batch_ tokens and can fall through to the per-token B=1 gate+up, whose
+        // tickets are indexed by token (moe.cu launch_gate_up_b1), so kMaxVerify alone overruns for max_batch > 16.
+        const int counter_tokens = std::max(kMaxVerify, max_batch_);
+        const size_t n = static_cast<size_t>(cuda::moe_decode_counter_count(cfg.n_embd, cfg.n_ff, std::max(1, cfg.n_expert_used),
+                                                                            counter_tokens)) * sizeof(unsigned int);
+        d_moe_counter_ = reinterpret_cast<unsigned int*>(alloc_gpu(n));
+        CUDA_CHECK(cudaMemset(d_moe_counter_, 0, n));
+        d_moe_route_ = reinterpret_cast<int32_t*>(alloc_gpu(cuda::moe_route_table_ints(max_batch_ > 1) * sizeof(int32_t)));
+    }
+
+    const int qrgkv_dim = 2 * q_dim + r_dim + 2 * kv_dim;
+    d_qrgkv_buf_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * qrgkv_dim * sizeof(float)));
+    d_q_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * q_dim * sizeof(float)));
+    d_r_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * r_dim * sizeof(float)));
+    d_k_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * kv_dim * sizeof(float)));
+    d_v_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * kv_dim * sizeof(float)));
+    d_sinks_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_head * sizeof(float)));
+    d_k_taps_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_shortconv_l_cache * cfg.n_head_kv * sizeof(float)));
+    d_v_taps_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_shortconv_l_cache * cfg.n_head_kv * sizeof(float)));
+    d_attn_out_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * q_dim * sizeof(float)));
+    d_wo_in_f32_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * q_dim * sizeof(float)));
+    d_wo_in_q8_ = reinterpret_cast<block_q8_1*>(alloc_gpu(static_cast<size_t>(B_max_) * nb_q * sizeof(block_q8_1)));
+    d_wo_out_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_embd * sizeof(float)));
+    d_ffn_inp_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_embd * sizeof(float)));
+
+    d_ffn_norm_f32_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_embd * sizeof(float)));
+    d_ffn_norm_q8_ = reinterpret_cast<block_q8_1*>(alloc_gpu(static_cast<size_t>(B_max_) * nb_embd * sizeof(block_q8_1)));
+    d_topk_ids_ = reinterpret_cast<int32_t*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_expert * sizeof(int32_t)));
+    d_topk_weights_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_expert * sizeof(float)));
+
+    const int max_top_k = std::min(cfg.n_expert, std::max(cfg.n_expert_used, 1));
+    d_moe_q8_ = reinterpret_cast<block_q8_1*>(alloc_gpu(static_cast<size_t>(B_max_) * max_top_k * std::max(nb_embd, nb_ff) * sizeof(block_q8_1)));
+    const size_t moe_batch_floats = static_cast<size_t>(B_max_) * max_top_k * (2 * cfg.n_ff + cfg.n_ff + cfg.n_embd) +
+                                    static_cast<size_t>(B_max_) * cfg.n_embd;
+    d_moe_batch_scratch_ = reinterpret_cast<float*>(alloc_gpu(std::max<size_t>(moe_batch_floats, 2ULL * B_max_ * cfg.n_expert) * sizeof(float)));
+    d_moe_f32_ = d_moe_batch_scratch_;
+    d_moe_grouped_scratch_ = alloc_gpu(cuda::moe_grouped_scratch_bytes(B_max_, max_top_k, cfg.n_embd, cfg.n_ff, cfg.n_expert));
+
+    // Policy launches (verify, decode_batch: B <= kMaxVerify tokens) index the partials with max_policy_splits().
+    const size_t fa_rows = std::max<size_t>(fa_max_tok_splits_, static_cast<size_t>(kMaxVerify) * max_policy_splits());
+    d_fa_split_partial_ = reinterpret_cast<float*>(alloc_gpu(fa_rows * cfg.n_head * cfg.head_dim * sizeof(float)));
+    d_fa_split_meta_ = reinterpret_cast<float2*>(alloc_gpu(fa_rows * cfg.n_head * sizeof(float2)));
+    {
+        const size_t cnt_bytes = static_cast<size_t>(B_max_) * std::max(1, cfg.n_head) * sizeof(unsigned int);
+        d_fa_split_counter_ = reinterpret_cast<unsigned int*>(alloc_gpu(cnt_bytes));
+        CUDA_CHECK(cudaMemset(d_fa_split_counter_, 0, cnt_bytes));
+    }
+
+    // Dequantization scratch for cublas prefill (covers stacked qrgkv / wo / qrg, never output lm_head)
+    max_dequant_elems_ = static_cast<int64_t>(std::max(qrgkv_dim, q_dim)) * std::max(cfg.n_embd, q_dim);
+    // + FP16 GEMM outputs ([B, M] halves) for the FP16-accumulate cuBLAS path
+    max_gemm16_m_ = std::max({qrgkv_dim, q_dim, cfg.n_embd});
+    size_t dq_bytes = static_cast<size_t>(max_dequant_elems_ + B_max_ * std::max(cfg.n_embd, q_dim) +
+                                          B_max_ * max_gemm16_m_) * sizeof(half);
+    d_scratch_dequant_ = alloc_gpu(dq_bytes);
+    scratch_dequant_bytes_ = dq_bytes;
+
+    logits_rows_ = std::max(std::min(B_max_, kMaxLogitsRows), max_batch_);
+    d_logits_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(logits_rows_) * cfg.n_vocab * sizeof(float)));
+    d_tokens_ = reinterpret_cast<int32_t*>(alloc_gpu(static_cast<size_t>(B_max_) * sizeof(int32_t)));
+    d_pos_ = reinterpret_cast<int32_t*>(alloc_gpu(static_cast<size_t>(B_max_) * sizeof(int32_t)));
+    d_sampled_token_ = reinterpret_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
+    d_rng_seed_ = reinterpret_cast<uint64_t*>(alloc_gpu(sizeof(uint64_t)));
+    CUDA_CHECK(cudaMemset(d_rng_seed_, 0, sizeof(uint64_t)));
+    d_samp_scratch_ = alloc_gpu(cuda::gpu_sampler_scratch_bytes());
+    CUDA_CHECK(cudaMemset(d_samp_scratch_, 0, cuda::gpu_sampler_scratch_bytes()));
+
+    CUDA_CHECK(cudaHostAlloc(&h_pinned_token_, sizeof(int32_t), cudaHostAllocDefault));
+    if (max_batch_ == 1) {
+        d_conv_hist_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(n_steps) * kMaxVerify * (2 * kv_dim + 2 * cfg.n_embd) * sizeof(float)));
+    }
+    d_verify_tok_ = reinterpret_cast<int32_t*>(alloc_gpu(kMaxVerify * sizeof(int32_t)));
+    CUDA_CHECK(cudaHostAlloc(&h_verify_tok_, kMaxVerify * sizeof(int32_t), cudaHostAllocDefault));
+    if (max_batch_ > 1) {
+        d_slot_ids_ = reinterpret_cast<int32_t*>(alloc_gpu(static_cast<size_t>(max_batch_) * sizeof(int32_t)));
+        d_batch_tokens_out_ = reinterpret_cast<int32_t*>(alloc_gpu(static_cast<size_t>(max_batch_) * sizeof(int32_t)));
+        CUDA_CHECK(cudaHostAlloc(&h_batch_io_, 4ULL * max_batch_ * sizeof(int32_t), cudaHostAllocDefault));
+    }
+
+    if (!opts_.steering_vec_path.empty() && opts_.steering_scale != 0.0f) {
+        load_steering_vec(opts_.steering_vec_path);
+    }
+
+    if (max_batch_ > 1 || full_cache_len_ > 16384) {
+        // WSL2 / WDDM does not fail an oversubscribed cudaMalloc: the excess silently lands in system memory and
+        // decode drops to PCIe speed. Refuse a configuration that leaves no room for cuBLAS / lazily loaded kernels.
+        // Long single-stream contexts are checked too; the default 16384 (which DSpark allocates on top of) is not.
+        size_t free_b = 0, total_b = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+        constexpr size_t kHeadroom = size_t(160) << 20;
+        if (free_b < kHeadroom) {
+            const double mib = 1024.0 * 1024.0;
+            const std::string msg =
+                "max_batch=" + std::to_string(max_batch_) + " x ctx=" + std::to_string(full_cache_len_) +
+                " (kv-dtype " + kv_cache_type_name(opts_.kv_type) + ")" +
+                " needs " + std::to_string(static_cast<long long>(workspace_vram_bytes_ / mib)) + " MiB (KV " +
+                std::to_string(static_cast<long long>(kv_cache_bytes_ / mib)) + " MiB) but leaves only " +
+                std::to_string(static_cast<long long>(free_b / mib)) + " MiB of " +
+                std::to_string(static_cast<long long>(total_b / mib)) +
+                " MiB free (oversubscribed memory spills to system RAM); lower --ctx, --max-batch or --chunk, or use a smaller --kv-dtype";
+            for (void* p : allocs_) cudaFree(p);
+            allocs_.clear();
+            if (h_pinned_token_) { cudaFreeHost(h_pinned_token_); h_pinned_token_ = nullptr; }
+            if (h_verify_tok_) { cudaFreeHost(h_verify_tok_); h_verify_tok_ = nullptr; }
+            if (h_batch_io_) { cudaFreeHost(h_batch_io_); h_batch_io_ = nullptr; }
+            cublasDestroy(cublas_);
+            cudaStreamDestroy(stream_);
+            throw std::runtime_error(msg);
+        }
+    }
+
+    reset();
+}
+
+InklingEngine::~InklingEngine() {
+    free_graphs();
+    if (h_pinned_token_) cudaFreeHost(h_pinned_token_);
+    if (h_verify_tok_) cudaFreeHost(h_verify_tok_);
+    if (h_verify_logits_) cudaFreeHost(h_verify_logits_);
+    if (h_batch_io_) cudaFreeHost(h_batch_io_);
+    for (void* p : allocs_) {
+        if (p) cudaFree(p);
+    }
+    allocs_.clear();
+    if (cublas_) cublasDestroy(cublas_);
+    if (stream_) cudaStreamDestroy(stream_);
+}
+
+void InklingEngine::free_graphs() {
+    for (int b = 0; b <= kMaxVerify; ++b) {
+        if (verify_graphs_[b]) { cudaGraphExecDestroy(verify_graphs_[b]); verify_graphs_[b] = nullptr; }
+        if (verify_graph_defs_[b]) { cudaGraphDestroy(verify_graph_defs_[b]); verify_graph_defs_[b] = nullptr; }
+    }
+    for (auto& dg : decode_graphs_) {
+        if (dg.exec) { cudaGraphExecDestroy(dg.exec); dg.exec = nullptr; }
+        if (dg.graph) { cudaGraphDestroy(dg.graph); dg.graph = nullptr; }
+        dg.valid = false;
+    }
+}
+
+void InklingEngine::load_steering_vec(const std::string& path) {
+    std::vector<float> hv;
+    check_finite_helper(path, hv, weights_.cfg.n_embd);
+    d_steering_vec_ = reinterpret_cast<float*>(alloc_gpu(hv.size() * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyAsync(d_steering_vec_, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void InklingEngine::reset() {
+    cur_pos_ = 0;
+    std::fill(slot_pos_.begin(), slot_pos_.end(), 0);
+    if (conv_slab_bytes_ > 0) {
+        CUDA_CHECK(cudaMemsetAsync(d_conv_slab_, 0, conv_slab_bytes_ * max_batch_, stream_));
+    }
+    cuda::launch_fill_iota(d_pos_, 0, 1, stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void PinnedBytes::resize(size_t n) {
+    if (n == n_) return;
+    if (p_) { CUDA_CHECK(cudaFreeHost(p_)); p_ = nullptr; n_ = 0; }
+    if (n) { CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&p_), n)); n_ = n; }
+}
+
+template <typename Fn>
+void InklingEngine::for_each_kept_run(int L, Fn&& fn) const {
+    const int n_swa = weights_.cfg.n_swa;
+    for (const KVState& kv : kv_states_) {
+        const int lo = kv.is_swa ? std::max(0, L - n_swa) : 0;
+        for (int p = lo; p < L;) {
+            const int slot = kv.is_swa ? p % kv.cache_len : p;
+            const int n = std::min(L - p, kv.cache_len - slot);
+            fn(kv, p, n, slot);
+            p += n;
+        }
+    }
+}
+
+void InklingEngine::check_slot(int slot) const {
+    if (slot < 0 || slot >= max_batch_) {
+        throw std::runtime_error("slot " + std::to_string(slot) + " out of range [0, " + std::to_string(max_batch_) + ")");
+    }
+}
+
+int InklingEngine::slot_pos(int slot) const {
+    check_slot(slot);
+    return slot == 0 ? cur_pos_ : slot_pos_[slot];
+}
+
+size_t InklingEngine::slot_kv_bytes(const KVState& kv) const {
+    return static_cast<size_t>(kv.cache_len) * kv_row_bytes_;
+}
+
+void InklingEngine::reset_slot(int slot) {
+    check_slot(slot);
+    if (conv_slab_bytes_ > 0) {
+        CUDA_CHECK(cudaMemsetAsync(d_conv_slab_ + slot * slot_conv_floats_, 0, conv_slab_bytes_, stream_));
+    }
+    slot_pos_ref(slot) = 0;
+    if (slot == 0) cuda::launch_fill_iota(d_pos_, 0, 1, stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void InklingEngine::snapshot_conv() { snapshot_conv_slot(0); }
+
+void InklingEngine::snapshot_conv_slot(int slot) {
+    check_slot(slot);
+    if (conv_slab_bytes_ > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(d_conv_snapshot_, d_conv_slab_ + slot * slot_conv_floats_, conv_slab_bytes_,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    }
+}
+
+bool InklingEngine::kept_kv_intact(int L, int max_written_pos) const {
+    // Writing position q into an SWA ring clobbers position q - swa_cache_len_; the oldest kept one is L - n_swa.
+    return max_written_pos < std::max(0, L - weights_.cfg.n_swa) + swa_cache_len_ && max_written_pos < full_cache_len_;
+}
+
+bool InklingEngine::kept_kv_intact_slot(int slot, int L, int max_written_pos) const {
+    check_slot(slot);
+    return kept_kv_intact(L, max_written_pos); // every slot has the same ring geometry
+}
+
+void InklingEngine::capture_checkpoint(const std::vector<int32_t>& tokens, PrefixCheckpoint& out, bool from_snapshot) {
+    capture_checkpoint_slot(0, tokens, out, from_snapshot);
+}
+
+void InklingEngine::capture_checkpoint_slot(int slot, const std::vector<int32_t>& tokens, PrefixCheckpoint& out,
+                                            bool from_snapshot) {
+    check_slot(slot);
+    const int L = static_cast<int>(tokens.size());
+    const int pos = slot_pos(slot);
+    if (from_snapshot ? L > pos : L != pos) throw std::runtime_error("capture_checkpoint: token count != position");
+    const size_t row = kv_row_bytes_;
+    size_t total = 0;
+    for_each_kept_run(L, [&](const KVState&, int, int n, int) { total += 2 * n * row; });
+    out.tokens = tokens;
+    out.kv_type = opts_.kv_type;
+    out.kv.resize(total);
+    out.conv.resize(conv_slab_bytes_);
+    uint8_t* dst = out.kv.data();
+    for_each_kept_run(L, [&](const KVState& kv, int, int n, int ring) {
+        const size_t off = slot * slot_kv_bytes(kv) + static_cast<size_t>(ring) * row;
+        CUDA_CHECK(cudaMemcpyAsync(dst, kv.k_cache + off, n * row, cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(dst + n * row, kv.v_cache + off, n * row, cudaMemcpyDeviceToHost, stream_));
+        dst += 2 * n * row;
+    });
+    if (conv_slab_bytes_ > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(out.conv.data(), from_snapshot ? d_conv_snapshot_ : d_conv_slab_ + slot * slot_conv_floats_,
+                                   conv_slab_bytes_, cudaMemcpyDeviceToHost, stream_));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void InklingEngine::restore_checkpoint(const PrefixCheckpoint& cp) { restore_checkpoint_slot(0, cp); }
+
+void InklingEngine::restore_checkpoint_slot(int slot, const PrefixCheckpoint& cp) {
+    check_slot(slot);
+    const int L = static_cast<int>(cp.tokens.size());
+    if (L > full_cache_len_ || cp.conv.size() != conv_slab_bytes_) throw std::runtime_error("restore_checkpoint: shape mismatch");
+    if (cp.kv_type != opts_.kv_type) throw std::runtime_error("restore_checkpoint: K/V cache format mismatch");
+    const size_t row = kv_row_bytes_;
+    size_t total = 0;
+    for_each_kept_run(L, [&](const KVState&, int, int n, int) { total += 2 * n * row; });
+    if (total != cp.kv.size()) throw std::runtime_error("restore_checkpoint: KV size mismatch");
+    const uint8_t* src = cp.kv.data();
+    for_each_kept_run(L, [&](const KVState& kv, int, int n, int ring) {
+        const size_t off = slot * slot_kv_bytes(kv) + static_cast<size_t>(ring) * row;
+        CUDA_CHECK(cudaMemcpyAsync(kv.k_cache + off, src, n * row, cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(kv.v_cache + off, src + n * row, n * row, cudaMemcpyHostToDevice, stream_));
+        src += 2 * n * row;
+    });
+    if (conv_slab_bytes_ > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(d_conv_slab_ + slot * slot_conv_floats_, cp.conv.data(), conv_slab_bytes_,
+                                   cudaMemcpyHostToDevice, stream_));
+    }
+    slot_pos_ref(slot) = L;
+    if (slot == 0) cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
+    // the copies must finish before cp can be evicted
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void InklingEngine::save_conv_state() {
+    if (max_batch_ > 1) throw std::runtime_error("speculative verify needs max_batch == 1");
+    if (conv_slab_bytes_ > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(d_conv_backup_, d_conv_slab_, conv_slab_bytes_, cudaMemcpyDeviceToDevice, stream_));
+    }
+}
+
+void InklingEngine::restore_conv_state(int new_pos) {
+    if (max_batch_ > 1) throw std::runtime_error("speculative verify needs max_batch == 1");
+    cur_pos_ = new_pos;
+    if (conv_slab_bytes_ > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(d_conv_slab_, d_conv_backup_, conv_slab_bytes_, cudaMemcpyDeviceToDevice, stream_));
+    }
+    cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
+}
+
+// Bucket bounds are the largest KV length each captured decode graph is sized for (attention splits).
+static constexpr int kKvBucketBound[] = {256, 1024, 4096, 16384};
+
+void InklingEngine::verify_launch(const std::vector<int32_t>& tokens) {
+    const int B = static_cast<int>(tokens.size());
+    if (B < 1 || B > kMaxVerify || B > B_max_ || B > logits_rows_) throw std::runtime_error("verify_tokens: bad batch size");
+    if (cur_pos_ + B > full_cache_len_) throw std::runtime_error("verify_tokens: context limit exceeded");
+    save_conv_state();
+    CUDA_CHECK(cudaMemcpyAsync(d_tokens_, tokens.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    cuda::launch_fill_iota(d_pos_, cur_pos_, B, stream_);
+    recording_ = true;
+    verify_argmax_ = true;
+    try {
+        if (opts_.use_cuda_graph && can_use_cuda_graph_) {
+            if (!verify_graphs_[B]) {
+                CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+                run_forward_internal(B, cur_pos_ + B, nullptr, true, false);
+                CUDA_CHECK(cudaStreamEndCapture(stream_, &verify_graph_defs_[B]));
+                CUDA_CHECK(cudaGraphInstantiate(&verify_graphs_[B], verify_graph_defs_[B], nullptr, nullptr, 0));
+            }
+            CUDA_CHECK(cudaGraphLaunch(verify_graphs_[B], stream_));
+        } else {
+            run_forward_internal(B, cur_pos_ + B, nullptr, true, false);
+        }
+    } catch (...) {
+        recording_ = verify_argmax_ = false;
+        throw;
+    }
+    recording_ = verify_argmax_ = false;
+    CUDA_CHECK(cudaMemcpyAsync(h_verify_tok_, d_verify_tok_, B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+}
+
+std::vector<int32_t> InklingEngine::verify_tokens(const std::vector<int32_t>& tokens) {
+    verify_launch(tokens);
+    const int B = static_cast<int>(tokens.size());
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    verify_base_ = cur_pos_;
+    verify_B_ = B;
+    cur_pos_ += B;
+    return std::vector<int32_t>(h_verify_tok_, h_verify_tok_ + B);
+}
+
+std::vector<int32_t> InklingEngine::verify_tokens_logits(const std::vector<int32_t>& tokens, std::vector<float>& logits_out) {
+    const auto& cfg = weights_.cfg;
+    const size_t nv = static_cast<size_t>(cfg.n_vocab_unpadded);
+    if (!h_verify_logits_) {
+        CUDA_CHECK(cudaHostAlloc(&h_verify_logits_, kMaxVerify * nv * sizeof(float), cudaHostAllocDefault));
+    }
+    verify_launch(tokens);
+    const int B = static_cast<int>(tokens.size());
+    // The verify graph softcaps every d_logits_ row in place before its argmax, so the rows are final.
+    CUDA_CHECK(cudaMemcpy2DAsync(h_verify_logits_, nv * sizeof(float), d_logits_, static_cast<size_t>(cfg.n_vocab) * sizeof(float),
+                                 nv * sizeof(float), B, cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    logits_out.assign(h_verify_logits_, h_verify_logits_ + B * nv);
+    verify_base_ = cur_pos_;
+    verify_B_ = B;
+    cur_pos_ += B;
+    return std::vector<int32_t>(h_verify_tok_, h_verify_tok_ + B);
+}
+
+void InklingEngine::accept_verified(int n_keep) {
+    if (n_keep < 1 || n_keep > verify_B_) throw std::runtime_error("accept_verified: bad row count");
+    if (max_batch_ > 1) throw std::runtime_error("speculative verify needs max_batch == 1");
+    const auto& cfg = weights_.cfg;
+    if (n_keep < verify_B_) {
+        cuda::launch_conv_rollback(d_conv_backup_, d_conv_slab_, d_conv_hist_, static_cast<int>(exec_plan_.size()),
+                                   cfg.n_head_kv * cfg.head_dim, cfg.n_embd, std::max(0, cfg.n_shortconv_l_cache - 1),
+                                   kMaxVerify, n_keep, stream_);
+    }
+    cur_pos_ = verify_base_ + n_keep;
+    // No sync: every consumer (dsp.inject, verify_tokens, decode_step) is ordered on stream_ after this.
+    cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
+    verify_B_ = 0;
+}
+
+int InklingEngine::kv_bucket_for_pos(int pos) const {
+    for (int b = 0; b < kNumKvBuckets - 1; ++b) {
+        if (pos < kKvBucketBound[b]) return b;
+    }
+    return kNumKvBuckets - 1;
+}
+
+int InklingEngine::max_policy_splits() const {
+    return cuda::attn_decode_split_cap(full_cache_len_, opts_.kv_type); // the cap only grows with the key count
+}
+
+int InklingEngine::max_ctx_hint_for_bucket(int bucket) const {
+    if (bucket < kNumKvBuckets - 1) return std::min(kKvBucketBound[bucket], full_cache_len_);
+    return full_cache_len_;
+}
+
+void InklingEngine::run_layer(
+        const ExecStep& st,
+        const float* cur_in,
+        float* cur_out,
+        std::vector<const float*>& blocks,
+        const std::vector<const float*>& bank_states_rev,
+        int64_t B, int max_ctx_hint, const float* pass_msg) {
+    const auto& cfg = weights_.cfg;
+    const auto& lw = weights_.layers[st.phys_il];
+    // A single-sequence forward of another slot (prefill_slot_chunk) addresses that slot's cache rows and conv
+    // segment; decode_batch keeps slot 0's bases and maps each row through d_slot_ids_ instead.
+    KVState kv = kv_states_[st.step_idx];
+    ConvPtrs cp = conv_ptrs_[st.step_idx];
+    const int64_t kv_slot_bytes = static_cast<int64_t>(slot_kv_bytes(kv));
+    if (cur_slot_ != 0) {
+        kv.k_cache += cur_slot_ * kv_slot_bytes;
+        kv.v_cache += cur_slot_ * kv_slot_bytes;
+        const size_t co = cur_slot_ * slot_conv_floats_;
+        cp.k_conv += co;
+        cp.v_conv += co;
+        cp.attn_post += co;
+        cp.ffn_post += co;
+    }
+    const bool slots = slot_mode_;
+    const int64_t slot_cf = static_cast<int64_t>(slot_conv_floats_);
+
+    const float eps = cfg.f_norm_rms_eps;
+    const int n_embd = cfg.n_embd;
+    const int q_dim = cfg.n_head * cfg.head_dim;
+    const int r_dim = cfg.n_head * cfg.n_relative;
+    const int kv_dim = cfg.n_head_kv * cfg.head_dim;
+    float* hist_k = nullptr;
+    float* hist_v = nullptr;
+    float* hist_ap = nullptr;
+    float* hist_fp = nullptr;
+    if (recording_) {
+        float* base = d_conv_hist_ + static_cast<size_t>(st.step_idx) * kMaxVerify * (2 * kv_dim + 2 * n_embd);
+        hist_k = base;
+        hist_v = hist_k + kMaxVerify * kv_dim;
+        hist_ap = hist_v + kMaxVerify * kv_dim;
+        hist_fp = hist_ap + kMaxVerify * n_embd;
+    }
+    const int64_t nb_embd = (n_embd + 31) / 32;
+    // decode_batch rows take the GEMV / per-row kernels of decode until the measured GEMM crossovers.
+    const bool use_cublas = B > 8 && (!slots || B >= slot_cublas_min_b_);
+    void* dq_scratch = use_cublas ? d_scratch_dequant_ : nullptr;
+    cublasHandle_t cb = use_cublas ? cublas_ : nullptr;
+
+    cuda::PrefillGemm pgemm;
+    if (B > 16 && (!slots || B >= slot_pgemm_min_b_)) {
+        pgemm.handle = cublas_;
+        pgemm.scratch = d_scratch_dequant_;
+        pgemm.scratch_bytes = scratch_dequant_bytes_;
+    }
+
+    auto scratch_for = [&](const PackedWeight& W) -> void* {
+        if (B <= 8 || W.M * W.K > max_dequant_elems_) return nullptr;
+        return dq_scratch;
+    };
+    auto g16 = [&](const PackedWeight& W) { return !opts_.prefill_fp32_accum && W.M <= max_gemm16_m_; };
+
+    // ------------------------------------------------------------------------
+    // 1. Attention inputs (DepthAttn + optional Loop Control + Input RMSNorm + Q8_1)
+    // ------------------------------------------------------------------------
+    const float* x_f32[3] = {nullptr, nullptr, nullptr};
+    const block_q8_1* x_q8[3] = {nullptr, nullptr, nullptr};
+
+    if (!st.has_loop_ctrl) {
+        if (lw.is_swa) {
+            if (lw.has_attn_res_query) {
+                std::vector<const float*> states(blocks.rbegin(), blocks.rend());
+                states.push_back(cur_in);
+                cuda::launch_depth_attn(
+                    states.data(), static_cast<int>(states.size()),
+                    lw.attn_res_query, d_attn_inp_f32_,
+                    lw.attn_norm, d_attn_inp_q8_,
+                    n_embd, 1, B, eps, stream_);
+            } else {
+                cuda::launch_rms_norm_q8_1(
+                    cur_in, lw.attn_norm, d_attn_inp_f32_, d_attn_inp_q8_,
+                    n_embd, B, eps, stream_);
+            }
+            for (int j = 0; j < 3; ++j) {
+                x_f32[j] = d_attn_inp_f32_;
+                x_q8[j] = d_attn_inp_q8_;
+            }
+        } else {
+            const float* pre_norm = nullptr;
+            if (lw.has_attn_res_query) {
+                std::vector<const float*> states(blocks.rbegin(), blocks.rend());
+                states.push_back(cur_in);
+                if (!cuda::launch_depth_attn_v2(states.data(), static_cast<int>(states.size()),
+                                                lw.attn_res_query, 3,
+                                                lw.attn_q_inp_norm, lw.attn_k_inp_norm, lw.attn_v_inp_norm, true,
+                                                d_attn_inp_f32_, d_attn_inp_q8_, n_embd, B, eps, stream_)) {
+                    cuda::launch_depth_attn(
+                        states.data(), static_cast<int>(states.size()),
+                        lw.attn_res_query, d_mixed_tmp_,
+                        nullptr, nullptr,
+                        n_embd, 3, B, eps, stream_);
+                    pre_norm = d_mixed_tmp_;
+                    cuda::launch_norm_q8_1_multi(
+                        pre_norm, lw.attn_q_inp_norm, lw.attn_k_inp_norm, lw.attn_v_inp_norm,
+                        d_attn_inp_f32_, d_attn_inp_q8_, 3, n_embd, B, eps, stream_);
+                }
+            } else {
+                cuda::launch_rms_norm_q8_1(cur_in, lw.attn_q_inp_norm, d_attn_inp_f32_ + 0 * B * n_embd, d_attn_inp_q8_ + 0 * B * nb_embd, n_embd, B, eps, stream_);
+                cuda::launch_rms_norm_q8_1(cur_in, lw.attn_k_inp_norm, d_attn_inp_f32_ + 1 * B * n_embd, d_attn_inp_q8_ + 1 * B * nb_embd, n_embd, B, eps, stream_);
+                cuda::launch_rms_norm_q8_1(cur_in, lw.attn_v_inp_norm, d_attn_inp_f32_ + 2 * B * n_embd, d_attn_inp_q8_ + 2 * B * nb_embd, n_embd, B, eps, stream_);
+            }
+            for (int j = 0; j < 3; ++j) {
+                x_f32[j] = d_attn_inp_f32_ + j * B * n_embd;
+                x_q8[j] = d_attn_inp_q8_ + j * B * nb_embd;
+            }
+        }
+    } else {
+        const float* inp0 = cur_in;
+        const float* inp1 = cur_in;
+        const float* inp2 = cur_in;
+        if (lw.has_attn_res_query) {
+            std::vector<const float*> states(blocks.rbegin(), blocks.rend());
+            states.push_back(cur_in);
+            int n_q = lw.is_swa ? 1 : 3;
+            cuda::launch_depth_attn(
+                states.data(), static_cast<int>(states.size()),
+                lw.attn_res_query, d_mixed_tmp_,
+                nullptr, nullptr,
+                n_embd, n_q, B, eps, stream_);
+            inp0 = d_mixed_tmp_;
+            inp1 = lw.is_swa ? d_mixed_tmp_ : (d_mixed_tmp_ + B * n_embd);
+            inp2 = lw.is_swa ? d_mixed_tmp_ : (d_mixed_tmp_ + 2 * B * n_embd);
+        }
+
+        // Stage 1: the 4 messages [0..3] (Q, K, V, FFN), unless the pass already computed them, + ctrl_down[0..2]
+        if (pass_msg == nullptr) {
+            cuda::launch_loop_ctrl_stage1(
+                bank_states_rev.data(), static_cast<int>(bank_states_rev.size()),
+                lw.loop_msg_query, inp0, inp1, inp2, &lw.ctrl_down[0], lw.ctrl_dtype,
+                d_ctrl_msg_, d_ctrl_down_, 4, 3, n_embd, cfg.loop_gate_rank, B, eps, stream_, pgemm, slots);
+        } else {
+            cuda::launch_loop_ctrl_stage1(
+                nullptr, 0, nullptr, inp0, inp1, inp2, &lw.ctrl_down[0], lw.ctrl_dtype,
+                const_cast<float*>(pass_msg), d_ctrl_down_, 0, 3, n_embd, cfg.loop_gate_rank, B, eps, stream_,
+                cuda::PrefillGemm{}, slots);
+        }
+        float* const ctrl_msg = pass_msg ? const_cast<float*>(pass_msg) : d_ctrl_msg_;
+
+        const float* nw0 = lw.is_swa ? lw.attn_norm : lw.attn_q_inp_norm;
+        const float* nw1 = lw.is_swa ? lw.attn_norm : lw.attn_k_inp_norm;
+        const float* nw2 = lw.is_swa ? lw.attn_norm : lw.attn_v_inp_norm;
+        cuda::launch_loop_ctrl_stage2_norm_q8_1(
+            inp0, inp1, inp2, ctrl_msg, d_ctrl_down_, &lw.ctrl_gain_forget[0], lw.ctrl_dtype,
+            nw0, nw1, nw2, d_attn_inp_f32_, d_attn_inp_q8_,
+            3, n_embd, cfg.loop_gate_rank, B, eps, stream_, d_ctrl_partial_ss_, d_ctrl_counter_, pgemm, slots);
+
+        for (int j = 0; j < 3; ++j) {
+            x_f32[j] = d_attn_inp_f32_ + j * B * n_embd;
+            x_q8[j] = d_attn_inp_q8_ + j * B * nb_embd;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Q / Rel / Gate / K / V + Sinks + Dynamic Conv Taps Projections
+    // ------------------------------------------------------------------------
+    const float *q_in = nullptr, *r_in = nullptr, *gate_ptr = nullptr;
+    const float *k_proj = nullptr, *v_proj = nullptr;
+    int64_t q_stride = q_dim, r_stride = r_dim, k_stride = kv_dim, v_stride = kv_dim, gate_stride = q_dim;
+
+    if (!st.has_loop_ctrl && lw.attn_qrgkv.is_valid()) {
+        cuda::launch_linear(lw.attn_qrgkv, x_f32[0], x_q8[0], d_qrgkv_buf_, B, scratch_for(lw.attn_qrgkv), cb, stream_, g16(lw.attn_qrgkv));
+        int64_t stot = 2 * q_dim + r_dim + 2 * kv_dim;
+        q_in = d_qrgkv_buf_;
+        r_in = d_qrgkv_buf_ + q_dim;
+        gate_ptr = d_qrgkv_buf_ + q_dim + r_dim;
+        k_proj = d_qrgkv_buf_ + 2 * q_dim + r_dim;
+        v_proj = d_qrgkv_buf_ + 2 * q_dim + r_dim + kv_dim;
+        q_stride = r_stride = k_stride = v_stride = gate_stride = stot;
+    } else {
+        const PackedWeight* mw[3] = {&lw.attn_qrg, &lw.wk, &lw.wv};
+        const block_q8_1* mx[3] = {x_q8[0], x_q8[1], x_q8[2]};
+        float* md[3] = {d_qrgkv_buf_, d_k_, d_v_};
+        const bool multi = B == 1 && lw.attn_qrg.is_valid() && lw.wk.is_valid() && lw.wv.is_valid() &&
+                           cuda::launch_linear_multi3_b1(mw, mx, md, 3, stream_);
+        if (multi) {
+            const int64_t sqrg = 2 * q_dim + r_dim;
+            q_in = d_qrgkv_buf_;
+            r_in = d_qrgkv_buf_ + q_dim;
+            gate_ptr = d_qrgkv_buf_ + q_dim + r_dim;
+            q_stride = r_stride = gate_stride = sqrg;
+        } else if (lw.attn_qrg.is_valid()) {
+            cuda::launch_linear(lw.attn_qrg, x_f32[0], x_q8[0], d_qrgkv_buf_, B, scratch_for(lw.attn_qrg), cb, stream_, g16(lw.attn_qrg));
+            int64_t sqrg = 2 * q_dim + r_dim;
+            q_in = d_qrgkv_buf_;
+            r_in = d_qrgkv_buf_ + q_dim;
+            gate_ptr = d_qrgkv_buf_ + q_dim + r_dim;
+            q_stride = r_stride = gate_stride = sqrg;
+        } else {
+            // Put Q, Rel, Gate into disjoint regions of d_qrgkv_buf_ so Q_out (d_q_) and R_out (d_r_) never alias
+            float* buf_q = d_qrgkv_buf_;
+            float* buf_r = buf_q + B * q_dim;
+            float* buf_g = buf_r + B * r_dim;
+            cuda::launch_linear(lw.wq, x_f32[0], x_q8[0], buf_q, B, scratch_for(lw.wq), cb, stream_, g16(lw.wq));
+            cuda::launch_linear(lw.wrel, x_f32[0], x_q8[0], buf_r, B, scratch_for(lw.wrel), cb, stream_, g16(lw.wrel));
+            cuda::launch_linear(lw.wgate, x_f32[0], x_q8[0], buf_g, B, scratch_for(lw.wgate), cb, stream_, g16(lw.wgate));
+            q_in = buf_q;
+            r_in = buf_r;
+            gate_ptr = buf_g;
+        }
+        if (!multi) {
+            cuda::launch_linear(lw.wk, x_f32[1], x_q8[1], d_k_, B, scratch_for(lw.wk), cb, stream_, g16(lw.wk));
+            cuda::launch_linear(lw.wv, x_f32[2], x_q8[2], d_v_, B, scratch_for(lw.wv), cb, stream_, g16(lw.wv));
+        }
+        k_proj = d_k_;
+        v_proj = d_v_;
+    }
+
+    auto post_proj = [&](bool fuse_small) {
+        return cuda::launch_qkv_post_proj(
+            q_in, r_in, d_q_, d_r_, k_proj, v_proj,
+            q_stride, r_stride, k_stride, v_stride,
+            lw.attn_q_clip, lw.attn_rel_clip, lw.attn_k_conv, lw.attn_v_conv,
+            lw.is_swa ? nullptr : d_k_taps_, lw.is_swa ? nullptr : d_v_taps_,
+            cp.k_conv, cp.v_conv, kv.k_cache, kv.v_cache,
+            d_pos_, B, kv.cache_len, lw.is_swa, cfg.n_swa,
+            cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative, cfg.n_shortconv_l_cache,
+            cfg.f_qk_clip, cfg.f_relative_clip, eps,
+            cfg.n_log_scale_floor, cfg.f_log_scale_alpha, stream_,
+            fuse_small ? &lw.attn_sink_proj : nullptr, fuse_small ? &lw.attn_k_conv_proj : nullptr,
+            fuse_small ? &lw.attn_v_conv_proj : nullptr,
+            x_f32[0], x_f32[1], x_f32[2], d_sinks_, hist_k, hist_v, opts_.kv_type);
+    };
+    auto post_proj_slots = [&](bool fuse) {
+        return cuda::launch_qkv_post_proj_slots(
+            q_in, r_in, d_q_, d_r_, k_proj, v_proj, q_stride, r_stride, k_stride, v_stride,
+            lw.attn_q_clip, lw.attn_rel_clip, lw.attn_k_conv, lw.attn_v_conv,
+            lw.is_swa ? nullptr : d_k_taps_, lw.is_swa ? nullptr : d_v_taps_,
+            cp.k_conv, cp.v_conv, kv.k_cache, kv.v_cache, d_pos_, d_slot_ids_, slot_cf, kv_slot_bytes,
+            B, kv.cache_len, lw.is_swa, cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative, cfg.n_shortconv_l_cache,
+            cfg.f_qk_clip, cfg.f_relative_clip, eps, cfg.n_log_scale_floor, cfg.f_log_scale_alpha, stream_,
+            fuse ? &lw.attn_sink_proj : nullptr, fuse ? &lw.attn_k_conv_proj : nullptr,
+            fuse ? &lw.attn_v_conv_proj : nullptr, x_f32[0], x_f32[1], x_f32[2], d_sinks_, opts_.kv_type);
+    };
+    if (slots) {
+        if (!post_proj_slots(true)) {
+            cuda::launch_linear(lw.attn_sink_proj, x_f32[0], nullptr, d_sinks_, B, scratch_for(lw.attn_sink_proj), cb, stream_, g16(lw.attn_sink_proj));
+            if (!lw.is_swa) {
+                cuda::launch_linear(lw.attn_k_conv_proj, x_f32[1], nullptr, d_k_taps_, B, scratch_for(lw.attn_k_conv_proj), cb, stream_, g16(lw.attn_k_conv_proj));
+                cuda::launch_linear(lw.attn_v_conv_proj, x_f32[2], nullptr, d_v_taps_, B, scratch_for(lw.attn_v_conv_proj), cb, stream_, g16(lw.attn_v_conv_proj));
+            }
+            if (!post_proj_slots(false)) throw std::runtime_error("decode_batch: unsupported K/V conv shape");
+        }
+    } else if (B > 16 || !post_proj(true)) {
+        // Small batches fold the sink / conv-tap projections into the post-proj launch (prefill keeps cuBLAS).
+        cuda::launch_linear(lw.attn_sink_proj, x_f32[0], nullptr, d_sinks_, B, scratch_for(lw.attn_sink_proj), cb, stream_, g16(lw.attn_sink_proj));
+        if (!lw.is_swa) {
+            cuda::launch_linear(lw.attn_k_conv_proj, x_f32[1], nullptr, d_k_taps_, B, scratch_for(lw.attn_k_conv_proj), cb, stream_, g16(lw.attn_k_conv_proj));
+            cuda::launch_linear(lw.attn_v_conv_proj, x_f32[2], nullptr, d_v_taps_, B, scratch_for(lw.attn_v_conv_proj), cb, stream_, g16(lw.attn_v_conv_proj));
+        }
+        post_proj(false);
+    }
+
+    const int attn_extent = lw.is_swa ? cfg.n_swa : cfg.n_relative_extent;
+    // Prefill Wo goes through cuBLAS on the f32 activations, so the Q8_1 copy is only needed without it.
+    const bool tiled = !slots && B > 16 && opts_.tiled_prefill_attn && cfg.head_dim == 128 && cfg.n_relative == 16 &&
+        cuda::launch_attn_prefill_tiled(
+            d_q_, d_r_, d_sinks_, kv.k_cache, kv.v_cache, lw.attn_rel_bias, gate_ptr, gate_stride,
+            d_wo_in_f32_, scratch_for(lw.wo) ? nullptr : d_wo_in_q8_, d_pos_, B, kv.cache_len, lw.is_swa, cfg.n_swa,
+            cfg.n_head, cfg.n_head_kv, attn_extent, stream_, opts_.kv_type);
+    if (tiled) {
+        // gated attention output is already in d_wo_in_f32_
+    } else if (cuda::attn_gqa_supported(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative)) {
+        cuda::AttnPlan plan = cuda::attn_gqa_plan(max_ctx_hint, lw.is_swa, cfg.n_swa, B, cfg.n_head, cfg.n_head_kv,
+                                                  kFaMaxSplits, fa_max_tok_splits_, opts_.kv_type);
+        cuda::AttnSplitPolicy policy;
+        if ((B > 1 || slots) && B <= kMaxVerify) {
+            // Small batches (speculative verify) reproduce the per-position decode plan exactly.
+            policy.enabled = true;
+            policy.n_bounds = kNumKvBuckets - 1;
+            for (int i = 0; i < policy.n_bounds; ++i) policy.bounds[i] = kKvBucketBound[i];
+            policy.full_len = full_cache_len_;
+            policy.kv_type = opts_.kv_type;
+            plan.share_kv = false;
+            plan.n_splits = max_policy_splits();
+        }
+        cuda::launch_attn_gqa_gated(
+            d_q_, d_r_, d_sinks_, kv.k_cache, kv.v_cache, lw.attn_rel_bias,
+            gate_ptr, gate_stride, d_wo_in_f32_, d_wo_in_q8_,
+            d_fa_split_partial_, d_fa_split_meta_, d_fa_split_counter_,
+            d_pos_, B, plan.n_splits, plan.share_kv, kv.cache_len, lw.is_swa, cfg.n_swa,
+            cfg.n_head, cfg.n_head_kv, lw.is_swa ? cfg.n_swa : cfg.n_relative_extent, stream_, policy,
+            slots ? d_slot_ids_ : nullptr, kv_slot_bytes, opts_.kv_type);
+    } else {
+        if (slots) throw std::runtime_error("decode_batch: attention shape needs k_attn_gqa");
+        cuda::launch_inkling2_flash_attn(
+            d_q_, d_r_, d_sinks_, kv.k_cache, kv.v_cache, lw.attn_rel_bias,
+            d_attn_out_, d_fa_split_partial_, d_fa_split_meta_,
+            d_pos_, B, max_ctx_hint, kv.cache_len, lw.is_swa, cfg.n_swa,
+            cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative,
+            lw.is_swa ? cfg.n_swa : cfg.n_relative_extent, stream_, opts_.kv_type);
+        cuda::launch_sigmoid_mul_q8_1(d_attn_out_, gate_ptr, d_wo_in_f32_, d_wo_in_q8_, q_dim, B, gate_stride, stream_);
+    }
+    const float* attn_residual = nullptr;
+    if (st.ip % cfg.attn_res_block_size == 0) {
+        blocks.push_back(cur_in);
+        attn_residual = nullptr;
+    } else {
+        attn_residual = cur_in;
+    }
+
+    if (slots) {
+        if (cb != nullptr || !cuda::launch_linear_conv_residual_slots(lw.wo, d_wo_in_q8_, d_ffn_inp_, B, lw.attn_post_conv,
+                                                                      cp.attn_post, attn_residual, cfg.n_shortconv_l_cache,
+                                                                      d_slot_ids_, slot_cf, stream_)) {
+            cuda::launch_linear(lw.wo, d_wo_in_f32_, d_wo_in_q8_, d_wo_out_, B, scratch_for(lw.wo), cb, stream_, g16(lw.wo));
+            cuda::launch_conv_residual_add_slots(d_wo_out_, lw.attn_post_conv, cp.attn_post, attn_residual, d_ffn_inp_,
+                                                 n_embd, B, cfg.n_shortconv_l_cache, d_slot_ids_, slot_cf, stream_);
+        }
+    }
+    const bool wo_fused = slots || ((B <= 16) &&
+        cuda::launch_linear_conv_residual(lw.wo, d_wo_in_q8_, d_ffn_inp_, B, lw.attn_post_conv, cp.attn_post,
+                                          attn_residual, cfg.n_shortconv_l_cache, stream_, hist_ap));
+    if (!wo_fused) {
+        if (recording_) throw std::runtime_error("verify: Wo layout has no recording path");
+        cuda::launch_linear(lw.wo, d_wo_in_f32_, d_wo_in_q8_, d_wo_out_, B, scratch_for(lw.wo), cb, stream_, g16(lw.wo));
+        cuda::launch_conv_residual_add(
+            d_wo_out_, lw.attn_post_conv, cp.attn_post, attn_residual, d_ffn_inp_,
+            n_embd, B, cfg.n_shortconv_l_cache, stream_);
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. MoE FFN (DepthAttn + optional Loop Ctrl FFN + Router + Experts + Post-Conv + Res)
+    // ------------------------------------------------------------------------
+    {
+        std::vector<const float*> states(blocks.rbegin(), blocks.rend());
+        states.push_back(d_ffn_inp_);
+        if (!st.has_loop_ctrl) {
+            cuda::launch_depth_attn(
+                states.data(), static_cast<int>(states.size()),
+                lw.ffn_res_query, d_ffn_norm_f32_,
+                lw.ffn_norm, d_ffn_norm_q8_,
+                n_embd, 1, B, eps, stream_);
+        } else {
+            cuda::launch_depth_attn(
+                states.data(), static_cast<int>(states.size()),
+                lw.ffn_res_query, d_mixed_tmp_,
+                nullptr, nullptr,
+                n_embd, 1, B, eps, stream_);
+
+            // The FFN message (row 3) was computed together with Q/K/V in step 1.
+            float* msg_ffn = (pass_msg ? const_cast<float*>(pass_msg) : d_ctrl_msg_) + 3 * B * n_embd;
+            cuda::launch_loop_ctrl_stage1(
+                nullptr, 0, nullptr, d_mixed_tmp_, nullptr, nullptr,
+                &lw.ctrl_down[3], lw.ctrl_dtype,
+                msg_ffn, d_ctrl_down_, 0, 1, n_embd, cfg.loop_gate_rank, B, eps, stream_, pgemm, slots);
+            cuda::launch_loop_ctrl_stage2_norm_q8_1(
+                d_mixed_tmp_, nullptr, nullptr, msg_ffn, d_ctrl_down_,
+                &lw.ctrl_gain_forget[3], lw.ctrl_dtype,
+                lw.ffn_norm, nullptr, nullptr,
+                d_ffn_norm_f32_, d_ffn_norm_q8_,
+                1, n_embd, cfg.loop_gate_rank, B, eps, stream_, d_ctrl_partial_ss_, d_ctrl_counter_, pgemm, slots);
+        }
+    }
+
+    cuda::launch_moe_router_topk(
+        lw.ffn_gate_inp, lw.ffn_exp_probs_b, d_ffn_norm_f32_,
+        d_topk_ids_, d_topk_weights_,
+        n_embd, cfg.n_expert, cfg.n_expert_used, B, cfg.expert_weights_scale, stream_,
+        d_moe_batch_scratch_, d_router_counter_, pgemm);
+
+    if (slots) {
+        const int top_k = cfg.n_expert_used;
+        if (B >= slot_moe_grouped_min_b_ &&
+            cuda::moe_grouped_supported(lw.ffn_gate_up_exps, lw.ffn_down_exps, n_embd, cfg.n_ff, cfg.n_expert)) {
+            cuda::launch_moe_ffn_grouped(
+                lw.ffn_gate_up_exps, lw.ffn_down_exps, d_ffn_norm_f32_, d_topk_ids_, d_topk_weights_,
+                lw.ffn_post_conv, cp.ffn_post, d_ffn_inp_, cur_out, d_moe_grouped_scratch_,
+                n_embd, cfg.n_ff, cfg.n_expert, top_k, B, cfg.n_shortconv_l_cache,
+                cfg.situ_beta, cfg.situ_linear_beta, stream_, opts_.prefill_fp32_accum, d_slot_ids_, slot_cf);
+        } else {
+            // n_tokens = 1 checks only the layout: the slot path takes B up to max_batch_ (> the 16-token dedup
+            // limit) and d_moe_counter_ is sized for max(kMaxVerify, max_batch_) tokens.
+            if (!cuda::moe_decode_tokens_supported(lw.ffn_gate_up_exps, lw.ffn_down_exps, n_embd, cfg.n_ff, top_k, 1)) {
+                throw std::runtime_error("decode_batch: MoE layout has no multi-sequence path");
+            }
+            cuda::launch_moe_ffn_decode_tokens(
+                lw.ffn_gate_up_exps, lw.ffn_down_exps, d_ffn_norm_q8_, d_topk_ids_, d_topk_weights_,
+                lw.ffn_post_conv, cp.ffn_post, d_ffn_inp_, cur_out, d_moe_q8_, d_moe_batch_scratch_, d_moe_counter_,
+                n_embd, cfg.n_ff, top_k, B, cfg.n_shortconv_l_cache, cfg.situ_beta, cfg.situ_linear_beta, stream_,
+                nullptr, B >= 2 ? d_moe_route_ : nullptr, d_slot_ids_, slot_cf, cfg.n_expert, slot_moe_group_);
+        }
+    } else if (B <= 16 && cuda::moe_decode_tokens_supported(lw.ffn_gate_up_exps, lw.ffn_down_exps, n_embd, cfg.n_ff,
+                                                            cfg.n_expert_used, B)) {
+        cuda::launch_moe_ffn_decode_tokens(
+            lw.ffn_gate_up_exps, lw.ffn_down_exps,
+            d_ffn_norm_q8_, d_topk_ids_, d_topk_weights_,
+            lw.ffn_post_conv, cp.ffn_post, d_ffn_inp_, cur_out,
+            d_moe_q8_, d_moe_batch_scratch_, d_moe_counter_,
+            n_embd, cfg.n_ff, cfg.n_expert_used, B, cfg.n_shortconv_l_cache,
+            cfg.situ_beta, cfg.situ_linear_beta, stream_, hist_fp, B >= 2 ? d_moe_route_ : nullptr);
+    } else if (recording_) {
+        throw std::runtime_error("verify: MoE layout has no recording path");
+    } else if (B == 1 && weight_supports_fused_moe_decode(lw, n_embd, cfg.n_ff, cfg.n_expert_used)) {
+        cuda::launch_moe_ffn_fused_decode(
+            lw.ffn_gate_up_exps, lw.ffn_down_exps, lw.ffn_gate_exps, lw.ffn_up_exps,
+            d_ffn_norm_q8_, d_topk_ids_, d_topk_weights_,
+            lw.ffn_post_conv, cp.ffn_post, d_ffn_inp_, cur_out,
+            d_moe_q8_, d_moe_f32_,
+            n_embd, cfg.n_ff, cfg.n_expert_used, cfg.n_shortconv_l_cache,
+            cfg.situ_beta, cfg.situ_linear_beta, stream_);
+    } else if (B > 16 && cuda::moe_grouped_supported(lw.ffn_gate_up_exps, lw.ffn_down_exps, n_embd, cfg.n_ff, cfg.n_expert)) {
+        cuda::launch_moe_ffn_grouped(
+            lw.ffn_gate_up_exps, lw.ffn_down_exps, d_ffn_norm_f32_, d_topk_ids_, d_topk_weights_,
+            lw.ffn_post_conv, cp.ffn_post, d_ffn_inp_, cur_out, d_moe_grouped_scratch_,
+            n_embd, cfg.n_ff, cfg.n_expert, cfg.n_expert_used, B, cfg.n_shortconv_l_cache,
+            cfg.situ_beta, cfg.situ_linear_beta, stream_, opts_.prefill_fp32_accum);
+    } else {
+        cuda::launch_moe_ffn_batch(
+            lw.ffn_gate_up_exps, lw.ffn_down_exps, lw.ffn_gate_exps, lw.ffn_up_exps,
+            d_ffn_norm_f32_, d_ffn_norm_q8_, d_topk_ids_, d_topk_weights_,
+            lw.ffn_post_conv, cp.ffn_post, d_ffn_inp_, cur_out,
+            d_moe_batch_scratch_, d_moe_q8_,
+            n_embd, cfg.n_ff, cfg.n_expert_used, B, cfg.n_shortconv_l_cache,
+            cfg.situ_beta, cfg.situ_linear_beta, stream_);
+    }
+
+    if (d_steering_vec_ != nullptr && opts_.steering_layer == st.step_idx) {
+        cuda::launch_add_vec_f32(cur_out, d_steering_vec_, opts_.steering_scale, n_embd, B, stream_);
+    }
+}
+
+void InklingEngine::run_forward_internal(
+        int64_t B, int max_ctx_hint, const SamplerParams* decode_sampler,
+        bool compute_logits, bool only_last_logits) {
+    const auto& cfg = weights_.cfg;
+
+    cuda::launch_embedding_lookup(weights_.tok_embd, d_tokens_, d_mixed_tmp_, B, stream_);
+    cuda::launch_rms_norm(d_mixed_tmp_, weights_.tok_norm, d_embd_out_, cfg.n_embd, B, cfg.f_norm_rms_eps, stream_);
+
+    const float* cur = d_embd_out_;
+    std::vector<const float*> blocks;
+
+    if (cfg.n_passes <= 1) {
+        for (int s = 0; s < static_cast<int>(exec_plan_.size()); ++s) {
+            float* out = d_layer_out_[s];
+            run_layer(exec_plan_[s], cur, out, blocks, {}, B, max_ctx_hint);
+            cur = out;
+        }
+    } else {
+        int s = 0;
+        for (int il = 0; il < cfg.core_start; ++il, ++s) {
+            float* out = d_layer_out_[s];
+            run_layer(exec_plan_[s], cur, out, blocks, {}, B, max_ctx_hint);
+            cur = out;
+        }
+
+        const float* prelude = cur;
+        const std::vector<const float*> prelude_blocks = blocks;
+
+        for (int pass = 0; pass < cfg.n_passes; ++pass) {
+            std::vector<const float*> bank_states_rev;
+            if (pass > 0) {
+                const float* bank_out = cur;
+                size_t skip = prelude_blocks.size() + 1;
+                if (blocks.size() > skip) {
+                    for (size_t i = blocks.size(); i-- > skip;) {
+                        bank_states_rev.push_back(blocks[i]);
+                    }
+                }
+                bank_states_rev.push_back(bank_out);
+                cur = prelude;
+                blocks = prelude_blocks;
+            }
+            // pass > 0: the bank is fixed for the whole pass, so all n_core x 4 messages are one launch (one
+            // query per CTA). Decode and verify both take this launch, which keeps verify bitwise equal to
+            // decode; prefill keeps the per-layer messages so the buffer stays sized for verify batches.
+            const bool batched_msg = pass > 0 && d_pass_ctrl_msg_ != nullptr && B <= (slot_mode_ ? pass_msg_rows_ : kMaxVerify) &&
+                cuda::launch_depth_attn_v2(bank_states_rev.data(), static_cast<int>(bank_states_rev.size()),
+                                           weights_.core_msg_query, 4 * (cfg.core_end - cfg.core_start),
+                                           nullptr, nullptr, nullptr, false, d_pass_ctrl_msg_, nullptr,
+                                           cfg.n_embd, B, cfg.f_norm_rms_eps, stream_, true);
+            for (int ip = cfg.core_start; ip < cfg.core_end; ++ip, ++s) {
+                float* out = d_layer_out_[s];
+                const float* pmsg = batched_msg ? d_pass_ctrl_msg_ + static_cast<size_t>(ip - cfg.core_start) * 4 * B * cfg.n_embd
+                                                : nullptr;
+                run_layer(exec_plan_[s], cur, out, blocks, bank_states_rev, B, max_ctx_hint, pmsg);
+                cur = out;
+            }
+        }
+
+        for (int il = cfg.core_end; il < cfg.n_layer_phys; ++il, ++s) {
+            float* out = d_layer_out_[s];
+            run_layer(exec_plan_[s], cur, out, blocks, {}, B, max_ctx_hint);
+            cur = out;
+        }
+    }
+
+    if (!compute_logits && !decode_sampler) return;
+
+    // Final output depth_attn + output_norm + LM Head
+    std::vector<const float*> out_states(blocks.rbegin(), blocks.rend());
+    out_states.push_back(cur);
+
+    const int64_t nb_embd = (cfg.n_embd + 31) / 32;
+    if (only_last_logits && B > 1) {
+        std::vector<const float*> last_states(out_states.size());
+        for (size_t i = 0; i < out_states.size(); ++i) {
+            last_states[i] = out_states[i] + (B - 1) * cfg.n_embd;
+        }
+        cuda::launch_depth_attn(
+            last_states.data(), static_cast<int>(last_states.size()),
+            weights_.output_res_query, d_attn_inp_f32_,
+            weights_.output_norm, d_attn_inp_q8_,
+            cfg.n_embd, 1, 1, cfg.f_norm_rms_eps, stream_);
+        cuda::launch_linear(weights_.output, d_attn_inp_f32_, d_attn_inp_q8_, d_logits_, 1, nullptr, nullptr, stream_);
+        cuda::launch_softcap_and_sample(
+            d_logits_, cfg.n_vocab_unpadded, 1, cfg.f_final_logit_softcapping,
+            decode_sampler ? decode_sampler->temperature : 0.0f,
+            decode_sampler ? decode_sampler->top_k : 0,
+            decode_sampler ? decode_sampler->top_p : 1.0f,
+            decode_sampler ? decode_sampler->min_p : 0.0f,
+            decode_sampler ? decode_sampler->seed : 0,
+            nullptr, nullptr, false, stream_);
+    } else {
+        cuda::launch_depth_attn(
+            out_states.data(), static_cast<int>(out_states.size()),
+            weights_.output_res_query, d_attn_inp_f32_,
+            weights_.output_norm, d_attn_inp_q8_,
+            cfg.n_embd, 1, B, cfg.f_norm_rms_eps, stream_);
+
+        // decode_batch: one launch_linear over all rows (the K-tiled SoA GEMV takes up to 32 per launch; per-row
+        // arithmetic is that of the 8-row pieces, only the weight re-reads drop).
+        const int64_t lm_rows = slot_mode_ ? B : 8;
+        for (int64_t b0 = 0; b0 < B; b0 += lm_rows) {
+            int64_t chunk = std::min<int64_t>(lm_rows, B - b0);
+            cuda::launch_linear(
+                weights_.output,
+                d_attn_inp_f32_ + b0 * cfg.n_embd,
+                d_attn_inp_q8_ + b0 * nb_embd,
+                d_logits_ + b0 * cfg.n_vocab,
+                chunk, nullptr, nullptr, stream_);
+        }
+
+        const bool all_greedy = slot_mode_ && std::all_of(batch_samplers_->begin(), batch_samplers_->end(),
+                                                          [](const SamplerParams& sp) { return sp.temperature <= 0.0f; });
+        if (all_greedy) {
+            cuda::launch_softcap_argmax_rows(d_logits_, cfg.n_vocab_unpadded, cfg.n_vocab, static_cast<int>(B),
+                                             cfg.f_final_logit_softcapping, d_batch_tokens_out_, d_moe_batch_scratch_, stream_);
+        } else if (slot_mode_) {
+            // Row b samples like the B=1 decode graph of its sequence (seeded by its own position).
+            for (int64_t b = 0; b < B; ++b) {
+                const SamplerParams& sp = (*batch_samplers_)[b];
+                cuda::launch_softcap_and_sample(
+                    d_logits_ + b * cfg.n_vocab, cfg.n_vocab_unpadded, 1, cfg.f_final_logit_softcapping,
+                    sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.seed,
+                    d_batch_tokens_out_ + b, d_pos_ + b, false, stream_, d_moe_batch_scratch_, d_samp_scratch_);
+            }
+        } else if (B == 1) {
+            SamplerParams sp = decode_sampler ? *decode_sampler : SamplerParams{};
+            cuda::launch_softcap_and_sample(
+                d_logits_, cfg.n_vocab_unpadded, 1, cfg.f_final_logit_softcapping,
+                sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.seed,
+                decode_sampler ? d_sampled_token_ : nullptr,
+                decode_sampler ? d_pos_ : nullptr,
+                decode_sampler != nullptr, stream_,
+                d_moe_batch_scratch_, d_samp_scratch_,
+                decode_sampler ? d_rng_seed_ : nullptr);
+        } else if (verify_argmax_) {
+            // Same softcap + two-pass argmax kernels as the B=1 greedy decode path, one row at a time
+            for (int64_t b = 0; b < B; ++b) {
+                cuda::launch_softcap_and_sample(
+                    d_logits_ + b * cfg.n_vocab, cfg.n_vocab_unpadded, 1, cfg.f_final_logit_softcapping,
+                    0.0f, 0, 1.0f, 0.0f, 0, d_verify_tok_ + b, nullptr, false, stream_, d_moe_batch_scratch_);
+            }
+        } else {
+            // Note: B>1 row stride is n_vocab if n_vocab != n_vocab_unpadded!
+            // Project B rows independently with stride n_vocab to softcap accurately
+            for (int64_t b = 0; b < B; ++b) {
+                cuda::launch_softcap_and_sample(
+                    d_logits_ + b * cfg.n_vocab, cfg.n_vocab_unpadded, 1, cfg.f_final_logit_softcapping,
+                    0.0f, 0, 1.0f, 0.0f, 0, nullptr, nullptr, false, stream_);
+            }
+        }
+    }
+}
+
+void InklingEngine::forward_batch(
+        const std::vector<int32_t>& tokens,
+        std::vector<float>* all_logits_host,
+        bool only_last_logits) {
+    if (tokens.empty()) return;
+    const auto& cfg = weights_.cfg;
+    const size_t n_tok = tokens.size();
+
+    if (cur_pos_ + static_cast<int>(n_tok) > full_cache_len_) {
+        throw std::runtime_error("Context limit exceeded (" + std::to_string(cur_pos_ + n_tok) +
+                                 " > " + std::to_string(full_cache_len_) + ")");
+    }
+
+    if (all_logits_host) {
+        all_logits_host->clear();
+        if (!only_last_logits) all_logits_host->resize(n_tok * cfg.n_vocab_unpadded);
+    }
+
+    // All-token logits need one d_logits_ row per token, so those runs use logits-buffer-sized chunks.
+    const int64_t chunk = (all_logits_host && !only_last_logits) ? logits_rows_ : B_max_;
+    for (size_t off = 0; off < n_tok; off += chunk) {
+        int64_t B = std::min<int64_t>(chunk, n_tok - off);
+        bool is_last_chunk = (off + static_cast<size_t>(B) == n_tok);
+        CUDA_CHECK(cudaMemcpyAsync(d_tokens_, tokens.data() + off, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        cuda::launch_fill_iota(d_pos_, cur_pos_, B, stream_);
+
+        bool need_logits = (all_logits_host != nullptr) && (!only_last_logits || is_last_chunk);
+        int hint = cur_pos_ + static_cast<int>(B);
+        run_forward_internal(B, hint, nullptr, need_logits, only_last_logits);
+
+        if (need_logits) {
+            if (only_last_logits) {
+                all_logits_host->resize(cfg.n_vocab_unpadded);
+                CUDA_CHECK(cudaMemcpyAsync(all_logits_host->data(), d_logits_,
+                                           cfg.n_vocab_unpadded * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+            } else {
+                for (int64_t b = 0; b < B; ++b) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        all_logits_host->data() + (off + b) * cfg.n_vocab_unpadded,
+                        d_logits_ + b * cfg.n_vocab,
+                        cfg.n_vocab_unpadded * sizeof(float),
+                        cudaMemcpyDeviceToHost, stream_));
+                }
+            }
+        }
+        if (chunk_cb_) chunk_cb_(cur_pos_, static_cast<int>(B));
+        cur_pos_ += static_cast<int>(B);
+        cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void InklingEngine::prefill(
+        const std::vector<int32_t>& tokens,
+        std::vector<float>* last_logits_host,
+        std::vector<float>* all_logits_host) {
+    if (all_logits_host) {
+        forward_batch(tokens, all_logits_host, false);
+        if (last_logits_host && !all_logits_host->empty()) {
+            const int nv = weights_.cfg.n_vocab_unpadded;
+            last_logits_host->assign(all_logits_host->end() - nv, all_logits_host->end());
+        }
+    } else if (last_logits_host) {
+        forward_batch(tokens, last_logits_host, true);
+    } else {
+        forward_batch(tokens, nullptr, true);
+    }
+}
+
+int32_t InklingEngine::decode_step(
+        int32_t token,
+        const SamplerParams& sampler,
+        std::vector<float>* logits_host) {
+    if (cur_pos_ >= full_cache_len_) {
+        throw std::runtime_error("Context limit exceeded in decode_step");
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(d_tokens_, &token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    if (sampler.temperature > 0.0f) {
+        CUDA_CHECK(cudaMemcpyAsync(d_rng_seed_, &sampler.seed, sizeof(uint64_t), cudaMemcpyHostToDevice, stream_));
+    }
+
+    int bucket = kv_bucket_for_pos(cur_pos_);
+    int max_hint = max_ctx_hint_for_bucket(bucket);
+
+    // Step-dependent RNG inside k_gpu_sample_stochastic allows CUDA Graph capture even when sampling stochastically!
+    bool graph_eligible = can_use_cuda_graph_;
+
+    if (graph_eligible) {
+        auto& dg = decode_graphs_[bucket];
+        bool match = dg.valid &&
+                     dg.captured_temp == sampler.temperature &&
+                     dg.captured_top_k == sampler.top_k &&
+                     dg.captured_top_p == sampler.top_p &&
+                     dg.captured_min_p == sampler.min_p;
+        if (!match) {
+            if (dg.exec) { cudaGraphExecDestroy(dg.exec); dg.exec = nullptr; }
+            if (dg.graph) { cudaGraphDestroy(dg.graph); dg.graph = nullptr; }
+            dg.valid = false;
+
+            // Ensure d_pos_ matches cur_pos_ before capture (wait: capture records kernels reading *d_pos_)
+            cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+            CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+            run_forward_internal(1, max_hint, &sampler, true, false);
+            CUDA_CHECK(cudaStreamEndCapture(stream_, &dg.graph));
+            CUDA_CHECK(cudaGraphInstantiate(&dg.exec, dg.graph, nullptr, nullptr, 0));
+            dg.captured_temp = sampler.temperature;
+            dg.captured_top_k = sampler.top_k;
+            dg.captured_top_p = sampler.top_p;
+            dg.captured_min_p = sampler.min_p;
+            dg.valid = true;
+            // Notice BeginCapture does NOT execute kernels; now replay immediately!
+        }
+        CUDA_CHECK(cudaGraphLaunch(dg.exec, stream_));
+    } else {
+        cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
+        run_forward_internal(1, max_hint, &sampler, true, false);
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(h_pinned_token_, d_sampled_token_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+    if (logits_host) {
+        logits_host->resize(weights_.cfg.n_vocab_unpadded);
+        CUDA_CHECK(cudaMemcpyAsync(logits_host->data(), d_logits_,
+                                   weights_.cfg.n_vocab_unpadded * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    cur_pos_ += 1;
+    return *h_pinned_token_;
+}
+
+// Points the single-sequence forward machinery (cur_pos_, run_layer's cache bases) at one slot for the duration
+// of a prefill, then restores slot 0's view (cur_pos_ and the device position the B=1 decode graph reads).
+struct InklingEngine::SlotScope {
+    InklingEngine& e;
+    int slot;
+    int saved_pos0;
+    SlotScope(InklingEngine& eng, int s) : e(eng), slot(s), saved_pos0(eng.cur_pos_) {
+        if (slot != 0) {
+            e.cur_pos_ = e.slot_pos_[slot];
+            e.cur_slot_ = slot;
+        }
+    }
+    ~SlotScope() {
+        if (slot == 0) return;
+        e.slot_pos_[slot] = e.cur_pos_;
+        e.cur_pos_ = saved_pos0;
+        e.cur_slot_ = 0;
+        cuda::launch_fill_iota(e.d_pos_, e.cur_pos_, 1, e.stream_);
+    }
+};
+
+void InklingEngine::prefill_slot(int slot, const std::vector<int32_t>& tokens, std::vector<float>* last_logits_host) {
+    check_slot(slot);
+    SlotScope scope(*this, slot);
+    prefill(tokens, last_logits_host);
+}
+
+void InklingEngine::prefill_slot_chunk(int slot, const int32_t* tokens, int n_tokens, std::vector<float>* last_logits_host) {
+    check_slot(slot);
+    if (n_tokens <= 0) return;
+    SlotScope scope(*this, slot);
+    prefill(std::vector<int32_t>(tokens, tokens + n_tokens), last_logits_host);
+}
+
+void InklingEngine::decode_batch(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
+                                 const std::vector<SamplerParams>& samplers, std::vector<int32_t>& out_tokens,
+                                 const std::vector<bool>* want_logits, std::vector<std::vector<float>>* out_logits) {
+    const int B = static_cast<int>(slots.size());
+    if (B < 1 || B > max_batch_ || tokens.size() != slots.size() || samplers.size() != slots.size()) {
+        throw std::runtime_error("decode_batch: need 1..max_batch rows with one token and sampler each");
+    }
+    const bool any_logits = want_logits && out_logits &&
+                            std::find(want_logits->begin(), want_logits->end(), true) != want_logits->end();
+    if (any_logits) {
+        if (want_logits->size() != slots.size()) throw std::runtime_error("decode_batch: want_logits needs one entry per row");
+        out_logits->resize(slots.size());
+    }
+    if (max_batch_ == 1) {
+        if (slots[0] != 0) check_slot(slots[0]);
+        out_tokens.assign(1, decode_step(tokens[0], samplers[0], any_logits && (*want_logits)[0] ? &(*out_logits)[0] : nullptr));
+        return;
+    }
+    uint64_t seen = 0;
+    int hint = 1;
+    int32_t* h_tok = h_batch_io_;
+    int32_t* h_pos = h_batch_io_ + max_batch_;
+    int32_t* h_slot = h_batch_io_ + 2 * max_batch_;
+    int32_t* h_out = h_batch_io_ + 3 * max_batch_;
+    for (int b = 0; b < B; ++b) {
+        const int s = slots[b];
+        check_slot(s);
+        if (seen & (1ULL << s)) throw std::runtime_error("decode_batch: slot " + std::to_string(s) + " listed twice");
+        seen |= 1ULL << s;
+        const int pos = slot_pos(s);
+        if (pos >= full_cache_len_) throw std::runtime_error("Context limit exceeded in decode_batch (slot " + std::to_string(s) + ")");
+        h_tok[b] = tokens[b];
+        h_pos[b] = pos;
+        h_slot[b] = s;
+        hint = std::max(hint, pos + 1);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_tokens_, h_tok, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_pos, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(d_slot_ids_, h_slot, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    struct ModeGuard {
+        InklingEngine& e;
+        ~ModeGuard() { e.slot_mode_ = false; e.batch_samplers_ = nullptr; }
+    } guard{*this};
+    slot_mode_ = true;
+    batch_samplers_ = &samplers;
+    run_forward_internal(B, hint, nullptr, true, false);
+    CUDA_CHECK(cudaMemcpyAsync(h_out, d_batch_tokens_out_, B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+    if (any_logits) {
+        // Row b's sampler already softcapped d_logits_ row b in place (stride n_vocab).
+        const int nv = weights_.cfg.n_vocab_unpadded;
+        for (int b = 0; b < B; ++b) {
+            if (!(*want_logits)[b]) continue;
+            (*out_logits)[b].resize(nv);
+            CUDA_CHECK(cudaMemcpyAsync((*out_logits)[b].data(), d_logits_ + static_cast<size_t>(b) * weights_.cfg.n_vocab,
+                                       nv * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        }
+    }
+    // d_pos_ held the batch positions; slot 0's B=1 decode graph reads its own position from d_pos_[0].
+    cuda::launch_fill_iota(d_pos_, cur_pos_ + (seen & 1ULL ? 1 : 0), 1, stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    out_tokens.assign(h_out, h_out + B);
+    for (int b = 0; b < B; ++b) slot_pos_ref(slots[b]) += 1;
+}
+
+double InklingEngine::bench_decode_loop(int n_gen, const SamplerParams& sampler) {
+    // Capture/warmup 3 decode steps first, then time n_gen steps cleanly!
+    int32_t tok = 1;
+    for (int i = 0; i < 3; ++i) {
+        tok = decode_step(tok, sampler, nullptr);
+    }
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    if (can_use_cuda_graph_) {
+        CUDA_CHECK(cudaEventRecord(ev0, stream_));
+        for (int i = 0; i < n_gen; ++i) {
+            if (cur_pos_ >= full_cache_len_) break;
+            // Fast loop: zero redundant D2H token copy until end (only next token feedback!)
+            CUDA_CHECK(cudaMemcpyAsync(d_tokens_, d_sampled_token_, sizeof(int32_t), cudaMemcpyDeviceToDevice, stream_));
+            int bucket = kv_bucket_for_pos(cur_pos_);
+            auto& dg = decode_graphs_[bucket];
+            if (!dg.valid) {
+                // Fallback through decode_step if bucket crossed mid-bench
+                decode_step(tok, sampler, nullptr);
+            } else {
+                CUDA_CHECK(cudaGraphLaunch(dg.exec, stream_));
+                cur_pos_ += 1;
+            }
+        }
+        CUDA_CHECK(cudaEventRecord(ev1, stream_));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+    } else {
+        CUDA_CHECK(cudaEventRecord(ev0, stream_));
+        for (int i = 0; i < n_gen; ++i) {
+            if (cur_pos_ >= full_cache_len_) break;
+            tok = decode_step(tok, sampler, nullptr);
+        }
+        CUDA_CHECK(cudaEventRecord(ev1, stream_));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+    }
+
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    return static_cast<double>(ms);
+}
+
+double InklingEngine::bench_prefill(int n_prompt) {
+    std::vector<int32_t> dummy(n_prompt, 42);
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    CUDA_CHECK(cudaEventRecord(ev0, stream_));
+    prefill(dummy, nullptr, nullptr);
+    CUDA_CHECK(cudaEventRecord(ev1, stream_));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    return static_cast<double>(ms);
+}
+
+} // namespace inkling

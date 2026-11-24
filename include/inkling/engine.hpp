@@ -1,0 +1,367 @@
+#pragma once
+
+#include "config.hpp"
+#include "gguf.hpp"
+#include "tokenizer.hpp"
+#include "types.hpp"
+#include "weights.hpp"
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace inkling {
+
+struct SamplerParams {
+    float temperature = 0.0f; // <= 0.0f means greedy argmax
+    int top_k = 0;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    uint64_t seed = 42;
+};
+
+struct EngineOptions {
+    int max_context = 16384;
+    int prefill_chunk = 512; // tokens per prefill forward; the grouped MoE amortizes expert weights over it
+    bool use_cuda_graph = true;
+    bool tiled_prefill_attn = true;   // B > 16: tensor-core attention over shared K/V tiles (else k_attn_gqa)
+    bool prefill_fp32_accum = false;  // grouped MoE prefill: strict FP32 accumulation instead of FP16 + flush
+    // Independent sequences (slots) with their own K/V + short-conv state, decoded together by decode_batch().
+    // 1 keeps the single-sequence engine exactly as before (no extra VRAM, CUDA Graph decode, speculative verify).
+    int max_batch = 1;
+    // Element format of the main K/V cache (the DSpark draft keeps its own FP16 cache). F16 is bit-exact with the
+    // engine before quantized caches existed; INT8 / INT4 hold 1.9x / 3.2x the tokens per byte.
+    KVCacheType kv_type = KVCacheType::F16;
+
+    // Optional steering vector (loads raw float32 [n_embd] or 1D .npy float32/float16)
+    std::string steering_vec_path;
+    float steering_scale = 0.0f;
+    int steering_layer = -1; // logical layer [0..n_layer_logical-1]
+};
+
+// Everything a forward at position `tokens.size()` depends on: the K/V each layer can still attend to (full
+// layers: all positions; SWA layers: the last n_swa) and the short-conv state. Restoring it and prefilling the
+// rest of a prompt continues exactly where the captured prefill stopped (prefix reuse across requests).
+// Page-locked host bytes: WSL2 moves pageable memory at ~1 GB/s, pinned at ~10 GB/s, and the restore is on the
+// time-to-first-token path.
+class PinnedBytes {
+public:
+    PinnedBytes() = default;
+    PinnedBytes(PinnedBytes&& o) noexcept : p_(o.p_), n_(o.n_) { o.p_ = nullptr; o.n_ = 0; }
+    PinnedBytes& operator=(PinnedBytes&& o) noexcept { std::swap(p_, o.p_); std::swap(n_, o.n_); return *this; }
+    PinnedBytes(const PinnedBytes&) = delete;
+    PinnedBytes& operator=(const PinnedBytes&) = delete;
+    ~PinnedBytes() { if (p_) cudaFreeHost(p_); }
+    void resize(size_t n);
+    uint8_t* data() { return p_; }
+    const uint8_t* data() const { return p_; }
+    size_t size() const { return n_; }
+private:
+    uint8_t* p_ = nullptr;
+    size_t n_ = 0;
+};
+
+struct PrefixCheckpoint {
+    std::vector<int32_t> tokens;
+    KVCacheType kv_type = KVCacheType::F16; // row format of kv (restore refuses a mismatch)
+    PinnedBytes kv;    // per layer: K rows then V rows of the stored positions, in position order
+    PinnedBytes conv;  // the whole short-conv slab
+    PinnedBytes draft; // DSpark context K/V + extra feature (empty without a draft model)
+    size_t bytes() const { return tokens.size() * sizeof(int32_t) + kv.size() + conv.size() + draft.size(); }
+};
+
+struct StepTiming {
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    int prompt_tokens = 0;
+    int gen_tokens = 0;
+};
+
+class InklingEngine {
+public:
+    InklingEngine(const InklingWeights& weights, const EngineOptions& opts = {});
+    ~InklingEngine();
+
+    InklingEngine(const InklingEngine&) = delete;
+    InklingEngine& operator=(const InklingEngine&) = delete;
+
+    void reset();
+
+    // Copy the state at position tokens.size() to host memory. Either tokens.size() == current_pos(), or
+    // (from_snapshot) the short-conv state comes from the last snapshot_conv() taken at tokens.size() and the
+    // K/V of the kept positions must not have been overwritten since (see kept_kv_intact).
+    void capture_checkpoint(const std::vector<int32_t>& tokens, PrefixCheckpoint& out, bool from_snapshot = false);
+    // Device-side copy of the short-conv state, so a checkpoint at this position can be taken after decoding on.
+    void snapshot_conv();
+    // True while every K/V row a checkpoint at L keeps is still resident, assuming positions up to
+    // max_written_pos have been written since (the SWA rings wrap after cache_len positions).
+    bool kept_kv_intact(int L, int max_written_pos) const;
+    // Make the engine continue from cp (current_pos() == cp.tokens.size()). DSpark state is the draft's job.
+    void restore_checkpoint(const PrefixCheckpoint& cp);
+
+    // Prefill prompt tokens (returns logits of the last token on host if host_logits != nullptr, or all B tokens if all_logits_host != nullptr)
+    void prefill(const std::vector<int32_t>& tokens,
+                 std::vector<float>* last_logits_host = nullptr,
+                 std::vector<float>* all_logits_host = nullptr);
+
+    // Run B=1 decode for `token`, advance position by 1, and sample next token on GPU.
+    // Reads GPU-side sampled token back to host (uses single CUDA Graph per KV bucket when enabled).
+    int32_t decode_step(int32_t token, const SamplerParams& sampler = {},
+                        std::vector<float>* logits_host = nullptr);
+
+    // Multi-token verify / speculative forward (B >= 1) starting at current cur_pos_.
+    // Advances cur_pos_ by B. Optionally returns logits [B, n_vocab_unpadded] on host.
+    void forward_batch(const std::vector<int32_t>& tokens,
+                       std::vector<float>* all_logits_host = nullptr,
+                       bool only_last_logits = false);
+
+    // Fast device-side token lookup helper for zero-copy verify (no host sync required before logits readout)
+    void save_conv_state();
+    void restore_conv_state(int new_pos);
+
+    // Speculative verification (greedy). Runs `tokens` (<= kMaxVerify) at positions cur_pos.. and returns the
+    // target's argmax after each row. Every row is computed with exactly the kernels and reduction order of a
+    // B=1 decode_step at that position, so accepted tokens match non-speculative greedy decoding bit for bit.
+    // The short-conv inputs are recorded so accept_verified() can rewind to any prefix.
+    static constexpr int kMaxVerify = 16;
+    std::vector<int32_t> verify_tokens(const std::vector<int32_t>& tokens);
+    // Same graphed verify forward, plus the softcapped logits of every row ([B][n_vocab_unpadded], row-major)
+    // for speculative rejection sampling. Returns the per-row argmax like verify_tokens.
+    std::vector<int32_t> verify_tokens_logits(const std::vector<int32_t>& tokens, std::vector<float>& logits_out);
+    // Keep the first n_keep rows of the last verify_tokens() call (KV beyond them is simply overwritten later).
+    void accept_verified(int n_keep);
+
+    // ---- Multi-sequence (continuous batching) API; slot 0 is the sequence the single-slot methods above use ----
+    static constexpr int kMaxBatch = 32;
+    int max_batch() const { return max_batch_; }
+    int slot_pos(int slot) const;
+    void reset_slot(int slot);
+    void prefill_slot(int slot, const std::vector<int32_t>& tokens, std::vector<float>* last_logits_host = nullptr);
+    // Prefill n_tokens more tokens of one slot (chunks of different slots may be interleaved with decode_batch).
+    void prefill_slot_chunk(int slot, const int32_t* tokens, int n_tokens, std::vector<float>* last_logits_host = nullptr);
+    // One decode step for every listed slot (distinct): feeds tokens[b] at slot_pos(slots[b]), samples the next
+    // token on the GPU with samplers[b] and advances each slot by 1. Each row is computed with the per-token
+    // arithmetic of decode_step (bitwise equal for up to 16 rows; larger batches may take batched GEMM routes).
+    // want_logits[b] (optional): also copy row b's softcapped logits (n_vocab_unpadded) into (*out_logits)[b], so
+    // the caller can sample that row on the host (constrained decoding / penalties); other rows cost nothing extra.
+    void decode_batch(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
+                      const std::vector<SamplerParams>& samplers, std::vector<int32_t>& out_tokens,
+                      const std::vector<bool>* want_logits = nullptr,
+                      std::vector<std::vector<float>>* out_logits = nullptr);
+    void capture_checkpoint_slot(int slot, const std::vector<int32_t>& tokens, PrefixCheckpoint& out,
+                                 bool from_snapshot = false);
+    void restore_checkpoint_slot(int slot, const PrefixCheckpoint& cp);
+    void snapshot_conv_slot(int slot);
+    bool kept_kv_intact_slot(int slot, int L, int max_written_pos) const;
+    size_t kv_cache_bytes() const { return kv_cache_bytes_; }
+    KVCacheType kv_type() const { return opts_.kv_type; }
+    size_t kv_row_bytes() const { return kv_row_bytes_; }
+    int swa_cache_len() const { return swa_cache_len_; }
+
+    // Benchmarking helpers (mirrors llama-bench semantics cleanly)
+    double bench_decode_loop(int n_gen, const SamplerParams& sampler = {});
+    double bench_prefill(int n_prompt);
+
+    int current_pos() const { return cur_pos_; }
+    int max_context() const { return full_cache_len_; }
+    int prefill_chunk() const { return B_max_; }
+    const InklingConfig& config() const { return weights_.cfg; }
+    const InklingWeights& weights() const { return weights_; }
+    cudaStream_t stream() const { return stream_; }
+
+    // Called after every forward chunk with (first position, n_tokens) while that chunk's per-step outputs
+    // are still resident (DSpark feature injection during prefill).
+    void set_chunk_callback(std::function<void(int, int)> cb) { chunk_cb_ = std::move(cb); }
+
+    // Direct pointers for DSpark target hidden feature extraction after forward/decode
+    const float* layer_output_ptr(int logical_step) const { return d_layer_out_[logical_step]; }
+    const float* logits_device_ptr() const { return d_logits_; }
+    size_t vram_workspace_bytes() const { return workspace_vram_bytes_; }
+
+private:
+    const InklingWeights& weights_;
+    EngineOptions opts_;
+    cudaStream_t stream_ = nullptr;
+    cublasHandle_t cublas_ = nullptr;
+
+    struct KVState {
+        uint8_t* k_cache = nullptr; // [max_batch][cache_len] rows of kv_row_bytes_
+        uint8_t* v_cache = nullptr;
+        int cache_len = 0;
+        bool is_swa = true;
+    };
+    struct ConvPtrs {
+        float* k_conv = nullptr;
+        float* v_conv = nullptr;
+        float* attn_post = nullptr;
+        float* ffn_post = nullptr;
+    };
+
+    std::vector<KVState> kv_states_;
+    std::vector<ConvPtrs> conv_ptrs_;
+    float* d_conv_slab_ = nullptr;
+    float* d_conv_backup_ = nullptr;
+    float* d_conv_snapshot_ = nullptr;  // prefix checkpoints (d_conv_backup_ belongs to speculative verify)
+    size_t conv_slab_bytes_ = 0;
+    int full_cache_len_ = 0;
+    int swa_cache_len_ = 0;
+    int B_max_ = 32;
+    static constexpr int kMaxLogitsRows = 64;
+    int logits_rows_ = 0;
+
+    // Logical layer execution schedule
+    struct ExecStep {
+        int step_idx = 0;
+        int phys_il = 0;
+        int ip = 0;
+        int pass = 0;
+        bool has_loop_ctrl = false;
+    };
+    std::vector<ExecStep> exec_plan_;
+
+    // Static device allocations (all non-aliasing per logical step!)
+    float* d_embd_out_ = nullptr;
+    std::vector<float*> d_layer_out_; // [n_layer_logical], each [B_max, n_embd]
+
+    // Workspaces
+    float* d_attn_inp_f32_ = nullptr;      // [3, B_max, n_embd]
+    block_q8_1* d_attn_inp_q8_ = nullptr;  // [3, B_max, nb_embd]
+    float* d_mixed_tmp_ = nullptr;         // [3, B_max, n_embd]
+    float* d_ctrl_msg_ = nullptr;          // [4, B_max, n_embd]
+    float* d_pass_ctrl_msg_ = nullptr;     // [n_core * 4, kMaxVerify, n_embd] per-pass batched messages
+    float* d_ctrl_down_ = nullptr;         // [3, B_max, gate_rank]
+    float* d_ctrl_partial_ss_ = nullptr;   // [3, B_max, ceil(n_embd/64)] fused gf+norm partials
+    unsigned int* d_ctrl_counter_ = nullptr; // [3, B_max] tickets, self-re-arming
+    unsigned int* d_router_counter_ = nullptr; // [B_max] tickets, self-re-arming
+    unsigned int* d_moe_counter_ = nullptr;    // [moe_decode_counter_count(.., max(kMaxVerify, max_batch))] tickets, self-re-arming
+    int32_t* d_moe_route_ = nullptr;           // [moe_route_table_ints(max_batch > 1)] expert-dedup route table
+
+    float* d_qrgkv_buf_ = nullptr;         // [B_max, 2*q_dim + r_dim + 2*kv_dim]
+    float* d_q_ = nullptr;                 // [B_max, q_dim]
+    float* d_r_ = nullptr;                 // [B_max, r_dim]
+    float* d_k_ = nullptr;                 // [B_max, kv_dim]
+    float* d_v_ = nullptr;                 // [B_max, kv_dim]
+    float* d_sinks_ = nullptr;             // [B_max, n_head]
+    float* d_k_taps_ = nullptr;            // [B_max, n_conv * n_head_kv]
+    float* d_v_taps_ = nullptr;            // [B_max, n_conv * n_head_kv]
+    float* d_attn_out_ = nullptr;          // [B_max, q_dim]
+    float* d_wo_in_f32_ = nullptr;         // [B_max, q_dim]
+    block_q8_1* d_wo_in_q8_ = nullptr;     // [B_max, nb_q]
+    float* d_wo_out_ = nullptr;            // [B_max, n_embd]
+    float* d_ffn_inp_ = nullptr;           // [B_max, n_embd]
+
+    float* d_ffn_norm_f32_ = nullptr;      // [B_max, n_embd]
+    block_q8_1* d_ffn_norm_q8_ = nullptr;  // [B_max, nb_embd]
+    int32_t* d_topk_ids_ = nullptr;        // [B_max, n_expert] (or top_k)
+    float* d_topk_weights_ = nullptr;      // [B_max, n_expert]
+    block_q8_1* d_moe_q8_ = nullptr;       // [B_max * top_k, nb_ff]
+    float* d_moe_f32_ = nullptr;           // decode fallback scratch
+    void* d_moe_grouped_scratch_ = nullptr; // prefill grouped MoE workspace
+    float* d_moe_batch_scratch_ = nullptr; // max(B_max * top_k * (3*n_ff + n_embd) + B_max * n_embd, 2 * B_max * n_expert)
+
+    float* d_fa_split_partial_ = nullptr;
+    float2* d_fa_split_meta_ = nullptr;
+    unsigned int* d_fa_split_counter_ = nullptr; // [B_max, n_head_kv] tickets, self-re-arming
+    static constexpr int kFaMaxSplits = 32;
+    static constexpr int kFaMaxTokSplits = 128;  // n_tokens * n_splits budget for split partials
+
+    void* d_scratch_dequant_ = nullptr;
+    size_t scratch_dequant_bytes_ = 0;
+    int64_t max_dequant_elems_ = 0;
+    int64_t max_gemm16_m_ = 0;
+
+    float* d_logits_ = nullptr;            // [B_max, n_vocab]
+    int32_t* d_tokens_ = nullptr;          // [B_max]
+    int32_t* d_pos_ = nullptr;             // [B_max]
+    int32_t* d_sampled_token_ = nullptr;   // [1]
+    uint64_t* d_rng_seed_ = nullptr;       // [1] device scalar for CUDA-Graph-safe per-step seed
+    void* d_samp_scratch_ = nullptr;       // multi-CTA stochastic sampler workspace
+    int32_t* h_pinned_token_ = nullptr;    // pinned host scalar for async D2H token copy
+
+    float* d_steering_vec_ = nullptr;
+
+    std::function<void(int, int)> chunk_cb_;
+    float* d_conv_hist_ = nullptr;   // [n_steps][kMaxVerify rows][2*kv_dim + 2*n_embd] recorded conv inputs
+    bool recording_ = false;
+    bool verify_argmax_ = false;
+    int32_t* d_verify_tok_ = nullptr;
+    int32_t* h_verify_tok_ = nullptr;
+    float* h_verify_logits_ = nullptr; // pinned [kMaxVerify][n_vocab_unpadded], allocated on first use
+    void verify_launch(const std::vector<int32_t>& tokens);
+    int verify_base_ = 0;
+    int verify_B_ = 0;
+    // One graph per verify batch size: the verify forward reads positions from d_pos_ and uses the
+    // position-derived attention split policy, so nothing in it depends on the host-side position.
+    cudaGraphExec_t verify_graphs_[kMaxVerify + 1] = {};
+    cudaGraph_t verify_graph_defs_[kMaxVerify + 1] = {};
+    bool can_use_cuda_graph_ = true;
+    int cur_pos_ = 0;
+
+    // Decode CUDA Graph per KV length bucket; buckets only differ in the attention split count
+    struct DecodeGraph {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        float captured_temp = -1.0f;
+        int captured_top_k = -1;
+        float captured_top_p = -1.0f;
+        float captured_min_p = -1.0f;
+        bool valid = false;
+    };
+    static constexpr int kNumKvBuckets = 5;
+    DecodeGraph decode_graphs_[kNumKvBuckets];
+
+    // Multi-sequence state. Slot s owns K/V rows [s * cache_len, (s+1) * cache_len) of every layer cache and the conv
+    // slab segment at s * slot_conv_floats_; cur_slot_ redirects single-sequence forwards (prefill_slot_chunk).
+    int max_batch_ = 1;
+    std::vector<int> slot_pos_;            // positions of slots 1..max_batch-1 (slot 0 is cur_pos_)
+    int cur_slot_ = 0;
+    size_t slot_conv_floats_ = 0;
+    size_t kv_cache_bytes_ = 0;
+    size_t kv_row_bytes_ = 0;               // one token of one layer's K (or V) cache
+    int fa_max_tok_splits_ = kFaMaxTokSplits;
+    int pass_msg_rows_ = kMaxVerify;       // token rows d_pass_ctrl_msg_ holds per message
+    bool slot_mode_ = false;               // decode_batch forward: d_slot_ids_ maps rows to slots
+    const std::vector<SamplerParams>* batch_samplers_ = nullptr;
+    int32_t* d_slot_ids_ = nullptr;        // [max_batch]
+    int32_t* d_batch_tokens_out_ = nullptr; // [max_batch]
+    int32_t* h_batch_io_ = nullptr;        // pinned [4 * max_batch]: tokens, positions, slots, sampled
+    // decode_batch routes: row counts at which the batched GEMM paths take over (kMaxBatch + 1 = never).
+    // Measured on the 2080 Ti: cuBLAS FP16 and the SGEMM controllers lose to the per-row kernels at every B <= 32.
+    // The grouped tensor-core MoE wins bench-batch at B >= 24 only because its synthetic decode routes very few
+    // experts; with real chat traffic (16 / 32 concurrent requests) the expert-deduplicated kernels are faster.
+    int slot_cublas_min_b_ = kMaxBatch + 1;
+    int slot_moe_grouped_min_b_ = kMaxBatch + 1;
+    int slot_pgemm_min_b_ = kMaxBatch + 1;
+    int slot_moe_group_ = 4;               // tokens per deduplicated expert entry
+    struct SlotScope;
+    int& slot_pos_ref(int slot) { return slot == 0 ? cur_pos_ : slot_pos_[slot]; }
+    void check_slot(int slot) const;
+    size_t slot_kv_bytes(const KVState& kv) const;
+
+    std::vector<void*> allocs_;
+    size_t workspace_vram_bytes_ = 0;
+    void* alloc_gpu(size_t bytes);
+
+    void build_exec_plan();
+    void load_steering_vec(const std::string& path);
+    int kv_bucket_for_pos(int pos) const;
+    int max_ctx_hint_for_bucket(int bucket) const;
+    int max_policy_splits() const; // grid splits of the per-position policy launches
+
+    void run_forward_internal(int64_t B, int max_ctx_hint, const SamplerParams* decode_sampler,
+                              bool compute_logits, bool only_last_logits);
+    void run_layer(const ExecStep& st, const float* cur_in, float* cur_out,
+                   std::vector<const float*>& blocks,
+                   const std::vector<const float*>& bank_states_rev,
+                   int64_t B, int max_ctx_hint, const float* pass_msg = nullptr);
+    void free_graphs();
+    // Calls fn(kv_state, first_pos, n_pos, slot0) for each contiguous slot run of the positions a checkpoint at
+    // position L keeps.
+    template <typename Fn> void for_each_kept_run(int L, Fn&& fn) const;
+    int decode_hint_ = 0; // decode_batch: largest position + 1 (attention plan of the fallback kernel)
+};
+
+} // namespace inkling
