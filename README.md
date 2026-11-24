@@ -21,12 +21,12 @@ Mainline 形式（`inkling2_loop`）・Unsloth 形式（`inkling2` + `num_loops`
   - greedy は非投機と **100% トークン一致**（KV / short-conv 状態の正確なロールバック付き）。
   - `temp > 0` は厳密な投機的棄却サンプリング（Leviathan et al.）。ターゲット分布 `p` は `sample_host` と同じ `temperature → top_k → min_p → top_p`、ドラフト分布 `q` は候補 64 個上の同条件の分布、棄却時は全語彙の `max(0, p - q)` から再サンプル（[sampling.hpp](include/inkling/sampling.hpp)）。
   - **適応ドラフト長**: スロット毎の確信度（候補上の softmax 最大値）の累積積が `--draft-conf` 未満になった所で打ち切り、確信できる接頭辞だけを検証。さらに実測 t/s の EWMA で「投機 < 0.9 × 通常デコード」が続く区間は通常デコードへ退避し、8 ステップ毎に 4 ステップ試行して自動復帰。
-  - **ドラフト高速化**（4.11 → 2.5 ms/step, D=3）: QKV / Gate+Up / K_ctx+V_ctx の重み縦積み（追加 VRAM なし）、Q/K 正規化＋RoPE＋KV 書込の融合、残差加算＋RMSNorm＋Q8_1 の融合、注意出力の Q8_1 融合、最終層は予測行（D 行）だけ計算、draft / 小 inject の CUDA Graph 化（位置・アンカーはデバイス側 `DraftCtl` から読む）。
+  - **ドラフト高速化**（4.11 → 2.5 ms/step, D=3）: QKV / Gate+Up / K_ctx+V_ctx の重み縦積み（追加 VRAM なし）、Q/K 正規化＋RoPE＋KV 書込の融合、残差加算＋RMSNorm＋Q8_1 の融合、注意出力の Q8_1 融合、最終層は予測行（D 行）だけ計算、draft / 小 inject の CUDA Graph 化（位置・アンカーはデバイス側 `DraftCtl` から読む）。`k_draft_attn_dev` は 16 バイトベクトルロード・3 ヘッド GQA 共有・CUDA Graph 安全な固定 4 分割 Split-K に対応し、長文脈（10.6k）の draft を `3.54 → 2.80 ms/step`（−21%）へ短縮。
   - **低ランク Markov ヘッド**: `P = LM · W_ho`（201k × 256, Q8_0 51 MB）をロード時に事前計算し、スロット毎の 463 MB LM ヘッド再計算を 51 MB の GEMV に置換。全語彙・厳密なまま（受理率は従来の厳密版と同等）。
 - **OpenAI 互換 HTTP/1.1 + SSE サーバ**: POSIX ソケットのみで `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`（`<|content_thinking|>` → `reasoning_content` 分離、SSE ストリーミング）を提供。`--draft-model` 指定時は全リクエストを投機デコード（`/health` に `"speculative": true`）。
   - **厳密プレフィックスキャッシュ**（`--prefix-cache-slots`, 既定 4）: プロンプトのチャンク境界（512 の倍数）位置の状態（Full 層 KV 全位置・SWA 層 KV 直近 `n_swa`・short-conv、DSpark 文脈 KV）を pinned ホストメモリに保存し、次のリクエストがその接頭辞を共有すれば復元して残りだけ prefill。境界に揃えることで prefill のチャンク分割がキャッシュ無しと同一になり、出力はビット一致。保存は生成後（SWA リングが上書きされない範囲なら TTFT に乗らない）。`usage.prompt_tokens_details.cached_tokens` で報告。
-- **連続バッチ処理（Stage 4B, `--max-batch N`, N ≤ 32）**: スロット毎に独立した KV（`[max_batch, cache_len, kv_dim]`）と short-conv 状態（`[max_batch, n_steps, …]`）を持ち、`decode_batch` で最大 32 系列を 1 フォワードでデコード。各行は自分の位置・スロットで QKV ポスト処理（`k_qkv_post_proj_slots`）、GQA attention（slot 対応 `k_attn_gqa`）、`Wo + attn_post_conv` / `MoE + ffn_post_conv`（slot 対応エピローグ）を行い、16 行までは `decode_step` とビット一致（4 系列同時 vs 単独で 96/96 トークン一致、temp 0.7 行を含む）。MoE は系列間でエキスパートを重複排除（1 エキスパート最大 4 トークンのエントリ、[moe.cu](src/kernels/moe.cu) `k_moe_route_groups`）。`--mode serve` では 1 GPU ワーカースレッドのスケジューラがスロット割当・チャンク単位 prefill のインターリーブ・バッチデコード・SSE 切断キャンセル・スロット対応プレフィックスキャッシュを行う。`max_batch = 1` は従来経路のまま（追加 VRAM なし、CUDA Graph、DSpark）。
-- **KV キャッシュ量子化（Stage 5, `--kv-dtype f16|int8|int4`）**: 本体 48 論理層の K/V を 32 要素グループ単位で量子化。`int8` は対称 `[-127, 127]` + グループ毎 `half` スケール（1 行 1088 B = f16 の 53.1%）、`int4` は非対称 `[0, 15]` + グループ毎 `half2(scale, min)`（640 B = 31.25%）。1 トークン行は `[データ | スケール]` の自己完結バイト列で、スロット・SWA リング・プレフィックスチェックポイントは行バイト数だけで扱う。書込は `k_qkv_post_proj*` の 1 ワープ反復 = 1 グループ（`warp_reduce_max` / `min`、共有メモリ不要）、読出は `k_attn_gqa` の 1 レーン（16 要素）が 1 グループ内に収まり 1 回のロード + 1 スケールで済む。タイル化プリフィルは共有メモリへの読込時だけ FP16 に戻す。量子化ロジックは [kv_quant.cuh](src/kernels/kv_quant.cuh) の 1 箇所。全カーネルが `KVCacheType` のテンプレート引数で分岐するので、既定 `f16` は従来とビット一致・追加分岐なし。DSpark のドラフト KV は f16 のまま。
+- **連続バッチ処理（Stage 4B, `--max-batch N`, N ≤ 32）**: スロット毎に独立した KV（`[max_batch, cache_len, kv_dim]`）と short-conv 状態（`[max_batch, n_steps, …]`）を持ち、`decode_batch` で最大 32 系列を 1 フォワードでデコード。各行は自分の位置・スロットで QKV ポスト処理（`k_qkv_post_proj_slots`）、GQA attention（slot 対応 `k_attn_gqa`）、`Wo + attn_post_conv` / `MoE + ffn_post_conv`（slot 対応エピローグ）を行い、16 行までは `decode_step` とビット一致（4 系列同時 vs 単独で 96/96 トークン一致、temp 0.7 行を含む）。MoE は系列間でエキスパートを重複排除（1 エキスパート最大 4 トークンのエントリ、[moe.cu](src/kernels/moe.cu) `k_moe_route_groups`）。さらに `k_gemv_soa_q8_0` の K-タイリング、`k_moe_down_dedup` の動的 shared memory 化＋並列 `SLOTS` エピローグ、全行 greedy 時のバッチ化サンプラにより `B=32` で 500+ t/s を達成。`--mode serve` では 1 GPU ワーカースレッドのスケジューラがスロット割当・チャンク単位 prefill のインターリーブ・バッチデコード・SSE 切断キャンセル・スロット対応プレフィックスキャッシュを行う。`max_batch = 1` は従来経路のまま（追加 VRAM なし、CUDA Graph、DSpark）。
+- **KV キャッシュ量子化（Stage 5, `--kv-dtype f16|int8|int4`）**: 本体 48 論理層の K/V を 32 要素グループ単位で量子化。`int8` は対称 `[-127, 127]` + グループ毎 `half` スケール（1 行 1088 B = f16 の 53.1%）、`int4` は非対称 `[0, 15]` + グループ毎 `half2(scale, min)`（640 B = 31.25%）。1 トークン行は `[データ | スケール]` の自己完結バイト列で、スロット・SWA リング・プレフィックスチェックポイントは行バイト数だけで扱う。書込は `k_qkv_post_proj*` の 1 ワープ反復 = 1 グループ（`warp_reduce_max` / `min`、共有メモリ不要）、読出は `k_attn_gqa` の 1 レーン（16 要素）が 1 グループ内に収まりスケール・`min` 括り出し（`q_sum` / `v_bias`）＋ log2 `exp2f` で高速化し、長文脈（8192 以上）では GQA 共有 + 16 split により `int8/int4` 32k で +4.1〜4.6% 向上。タイル化プリフィルは `kv_load8_h` の `i8x4_to_half2x2` / FP16 ビット差し込みで共有メモリ読込時だけ FP16 に戻す。量子化ロジックは [kv_quant.cuh](src/kernels/kv_quant.cuh) の 1 箇所。全カーネルが `KVCacheType` のテンプレート引数で分岐するので、既定 `f16` は従来とビット一致・追加分岐なし。DSpark のドラフト KV は f16 のまま。
 - **HF → GGUF v3 変換（標準ライブラリのみ）**: `numpy` / `torch` なしで `.safetensors`（BF16/F16/F32）から `q8_0`/`f16`/`bf16`/`f32` GGUF を生成可能。
 
 ---
@@ -40,9 +40,9 @@ cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"
 cmake --build build -j8
 
 # 単体カーネル精度・帯域テスト
-CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 191 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元 / 連続バッチ / KV 量子化 / DSpark Graph の統合テストも実行）
+CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 213 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元 / 連続バッチ / KV 量子化 / 長文脈ビット一致 / DSpark Graph / 安全性ガードの統合テストも実行）
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
-./build/test_server_api                         # 125 項目: chat template / tool_calls 解析 / JSON 文法とトークンマスク / stop / chunked
+./build/test_server_api                         # 126 項目: chat template / tool_calls 解析 / JSON 文法とトークンマスク / stop / chunked
 ```
 
 ---
@@ -388,6 +388,23 @@ prefill は逆量子化の分 1〜5% 遅く、decode は長文脈ほど読む KV
 | DSpark（`--draft-model`） | 18 / 18 PASS。tool calling は投機デコードのまま 143〜149 t/s、`response_format` は DSpark を迂回 |
 | デコード速度（単一系列） | 通常 94〜96 t/s、`json_schema` / `json_object` 89〜91 t/s（JSON 本文のマスク 0.56〜1.7 ms/トークン）、ペナルティ指定 81 t/s |
 | 回帰 `bench -p 512 -n 128 -r 3 --ctrl-dtype fp16` | pp512 = 2400.29 t/s、tg128 = 87.60 t/s |
+
+### CUDA レビュー修正・最適化（Pack 1〜3, 2026-11-24, GPU 1 = RTX 2080 Ti）
+
+- **Pack 1（安全性・境界検証・整理）**: `d_moe_counter_` を `std::max(kMaxVerify, max_batch_)` で確保、`launch_embedding_lookup` 未対応量子化型の明示例外、`launch_f16_to_f32` アライメント判定＋スカラーフォールバック、`n_conv` / `head_dim` / `R` 境界検証、`c_ue4m3_half_lut`・`p_to_expert` 削除と `norm_q8_1_row_f4` 統合。
+- **Pack 2（連続バッチ `B=16/32` 高速化）**（`bench-batch -p 128 -n 128 -r 2 --ctrl-dtype fp16 --chunk 256`、旧新交互 2 往復実測）:
+  - `B=8` `decode_step`: `24.34 / 24.42 ms` → **`23.84 / 23.84 ms`**（−2.2%）
+  - `B=16` `decode_step`: `38.88 / 38.97 ms` → **`37.12 / 37.15 ms`**（−4.6%）
+  - `B=32` `decode_step`: `68.07 / 68.67 ms` → **`63.79 / 64.00 ms`**（−6.5%）、aggregate **`470.1 / 466.0` → `501.6 / 500.0 t/s`**（+7%）
+  - `B=1` `tg128`: `87.30 / 87.29` → `87.33 / 87.29 t/s`（回帰なし）、`B ≤ 16` ビット一致維持。
+- **Pack 3（KV 量子化・長文脈 Attention・DSpark）**（新旧交互実測）:
+  - `int8 p16k ctx64k`: `1998 / 79.60` → **`2059 / 80.84 t/s`**（+3.1% / +1.6%）
+  - `int8 p32k ctx64k`: `1767 / 73.22` → **`1848 / 76.27 t/s`**（+4.6% / +4.2%）
+  - `int4 p16k ctx64k`: `1981 / 79.82` → **`2034 / 81.32 t/s`**（+2.7% / +1.9%）
+  - `int4 p32k ctx64k`: `1756 / 73.69` → **`1833 / 76.69 t/s`**（+4.4% / +4.1%）
+  - DSpark 長文（10.6k, `-n 64`）: `105.1 → 107.6 t/s`、draft **`3.54 → 2.80 ms/step`（−21%）**、greedy 完全一致。
+  - `f16` 経路はビット同一（5.1k 教師強制 NLL `0.568410` 完全一致）。
+  - テスト合計: `test_kernels` **213 / 213 PASS**、`test_server_api` **126 / 126 PASS**（ビルド警告 0）。
 
 ### 改変モデル・動的変更（Mainline, `-p 64 -n 64 -r 1`, `ctrl=fp16`）
 | 設定 | `pp64` | `tg64` |
