@@ -2,7 +2,12 @@
 
 #include "inkling/image_decode.hpp"
 #include "inkling/json.hpp"
+#include "inkling/logprobs.hpp"
 #include "inkling/openai_api.hpp"
+#include "inkling/server_auth.hpp"
+#include "inkling/server_metrics.hpp"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -137,6 +142,7 @@ const char* status_text(int code) {
         case 200: return "OK";
         case 204: return "No Content";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 408: return "Request Timeout";
@@ -156,13 +162,19 @@ const char* kCorsHeaders =
     "Access-Control-Allow-Headers: Content-Type, Authorization, OpenAI-Organization, OpenAI-Project\r\n"
     "Access-Control-Max-Age: 86400\r\n";
 
-bool send_response(int fd, int code, const std::string& content_type, const std::string& body, bool keep_alive) {
+bool send_response(int fd,
+                   int code,
+                   const std::string& content_type,
+                   const std::string& body,
+                   bool keep_alive,
+                   const std::string& extra_headers = "") {
     std::ostringstream os;
     os << "HTTP/1.1 " << code << " " << status_text(code) << "\r\n"
        << kCorsHeaders
        << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n"
        << "Content-Length: " << body.size() << "\r\n";
     if (!content_type.empty()) os << "Content-Type: " << content_type << "\r\n";
+    if (!extra_headers.empty()) os << extra_headers;
     os << "\r\n";
     std::string head = os.str();
     return send_all(fd, head) && send_all(fd, body);
@@ -277,12 +289,15 @@ public:
     static constexpr size_t kMaxEntries = 8;
     static constexpr size_t kMaxBytes = 64ULL * 1024 * 1024;
 
+    explicit VisionEmbedCache(ServerMetrics* metrics = nullptr) : metrics_(metrics) {}
+
     EncodedImage get_or_encode(InklingVision& vision, const DecodedImage& img) {
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (auto it = entries_.begin(); it != entries_.end(); ++it) {
                 if (it->hash0 == img.hash0 && it->hash1 == img.hash1 && !it->embeds.empty()) {
                     entries_.splice(entries_.begin(), entries_, it);
+                    if (metrics_) metrics_->record_vision_cache(true);
                     return entries_.front();
                 }
             }
@@ -293,9 +308,11 @@ public:
             for (auto it = entries_.begin(); it != entries_.end(); ++it) {
                 if (it->hash0 == enc.hash0 && it->hash1 == enc.hash1) {
                     entries_.splice(entries_.begin(), entries_, it);
+                    if (metrics_) metrics_->record_vision_cache(true);
                     return enc;
                 }
             }
+            if (metrics_) metrics_->record_vision_cache(false);
             entries_.push_front(enc);
             size_t total = 0;
             for (const auto& e : entries_) total += e.embeds.size() * sizeof(float);
@@ -303,11 +320,13 @@ public:
                 total -= entries_.back().embeds.size() * sizeof(float);
                 entries_.pop_back();
             }
+            if (metrics_) metrics_->set_vision_cache_usage(entries_.size(), total);
         }
         return enc;
     }
 
 private:
+    ServerMetrics* metrics_ = nullptr;
     std::mutex mu_;
     std::list<EncodedImage> entries_;
 };
@@ -315,9 +334,9 @@ private:
 class Generator {
 public:
     Generator(InklingEngine& engine, const InklingTokenizer& tok, DSparkDraft* draft, int prefix_slots,
-              InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr)
+              InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr, ServerMetrics* metrics = nullptr)
         : engine_(engine), tok_(tok), draft_(draft), prefix_slots_(std::max(0, prefix_slots)),
-          vision_(vision), vcache_(vcache) {}
+          vision_(vision), vcache_(vcache), metrics_(metrics) {}
 
     int prefix_slots() const { return prefix_slots_; }
     int max_context() const { return engine_.max_context(); }
@@ -330,7 +349,7 @@ public:
     // between requests even when generation throws or the client disconnects; prompt prefixes are reused only
     // through host checkpoints, which hold the exact state of a prefill at a chunk boundary.
     GenResult run(const PromptInput& pi, const GenParams& gp,
-                  const std::function<EmitAction(int32_t)>& emit) {
+                  const std::function<EmitAction(int32_t, const TokenLogprob*)>& emit) {
         struct BusyGuard {
             Generator& g;
             // snap_pos >= 0: snapshot the conv state (and the draft's extra feature) when a chunk ends there
@@ -386,11 +405,15 @@ public:
         sp.min_p = gp.min_p;
 
         auto t0 = std::chrono::steady_clock::now();
-        if (const PrefixCheckpoint* cp = find_prefix(pi)) {
-            engine_.restore_checkpoint(*cp);
-            if (draft_) draft_->restore_context(static_cast<int>(cp->tokens.size()), cp->draft);
-            res.cached_tokens = static_cast<int>(cp->tokens.size());
-            res.restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (prefix_slots_ > 0) {
+            const PrefixCheckpoint* cp = find_prefix(pi);
+            if (metrics_) metrics_->record_prefix_cache(cp != nullptr);
+            if (cp) {
+                engine_.restore_checkpoint(*cp);
+                if (draft_) draft_->restore_context(static_cast<int>(cp->tokens.size()), cp->draft);
+                res.cached_tokens = static_cast<int>(cp->tokens.size());
+                res.restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
         }
         std::vector<EncodedImage> encs(pi.images.size());
         std::vector<EmbedOverride> ovs;
@@ -411,6 +434,8 @@ public:
             engine_.prefill_multimodal(suffix, ovs, &logits);
         }
         int32_t tok = gp.policy ? gp.policy->sample(logits, gp, gp.seed) : sample_host(logits, gp, gp.seed);
+        std::optional<TokenLogprob> cur_lp;
+        if (gp.logprobs) cur_lp = compute_token_logprob(logits, tok, gp.top_logprobs);
         auto t1 = std::chrono::steady_clock::now();
         res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -437,9 +462,8 @@ public:
         } deferred{*this, cp_tokens, cp_tags, draft_extra, defer, std::uncaught_exceptions()};
 
         res.finish_reason = "length";
-        // A TokenPolicy needs every step's logits on the host, which speculative decoding never materializes for
-        // the token it commits: such requests decode one token per step instead.
-        if (draft_ && !gp.policy) {
+        // A TokenPolicy or logprobs request needs every step's host logits, which speculative decoding skips.
+        if (draft_ && !gp.policy && !gp.logprobs) {
             res.speculative = true;
             sp.seed = gp.seed;
             // speculative_generate stops when this returns false; finish_reason records why
@@ -453,7 +477,7 @@ public:
                     return false;
                 }
                 ++res.completion_tokens;
-                EmitAction act = emit(t);
+                EmitAction act = emit(t, nullptr);
                 if (act == EmitAction::Stop) {
                     res.finish_reason = "stop";
                     return false;
@@ -477,7 +501,7 @@ public:
                 break;
             }
             ++res.completion_tokens;
-            EmitAction act = emit(tok);
+            EmitAction act = emit(tok, cur_lp ? &*cur_lp : nullptr);
             if (act == EmitAction::Stop) {
                 res.finish_reason = "stop";
                 break;
@@ -489,12 +513,18 @@ public:
             if (step + 1 == max_new) break;
             // Same per-step seed schedule as the CLI so a given seed reproduces across front-ends.
             sp.seed = gp.seed + static_cast<uint64_t>(step) * 1315423911ULL;
-            if (gp.policy) {
-                // Same sampler (and CUDA Graph) as an unconstrained request; the host row is the fallback.
+            const bool need_logits = (gp.policy != nullptr) || gp.logprobs;
+            if (need_logits) {
+                // Same sampler (and CUDA Graph) as an unconstrained request; the host row feeds policy/logprobs.
                 const int32_t g = engine_.decode_step(tok, sp, &step_logits_);
-                tok = gp.policy->try_accept(g) ? g : gp.policy->sample(step_logits_, gp, sp.seed);
+                tok = gp.policy
+                          ? (gp.policy->try_accept(g) ? g : gp.policy->sample(step_logits_, gp, sp.seed))
+                          : g;
+                if (gp.logprobs) cur_lp = compute_token_logprob(step_logits_, tok, gp.top_logprobs);
+                else cur_lp.reset();
             } else {
                 tok = engine_.decode_step(tok, sp, nullptr);
+                cur_lp.reset();
             }
         }
         res.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
@@ -567,6 +597,7 @@ private:
             total -= prefix_cache_.back().bytes();
             prefix_cache_.pop_back();
         }
+        if (metrics_) metrics_->set_prefix_cache_usage(prefix_cache_.size(), total);
     }
 
     InklingEngine& engine_;
@@ -575,6 +606,7 @@ private:
     int prefix_slots_ = 0;
     InklingVision* vision_ = nullptr;
     VisionEmbedCache* vcache_ = nullptr;
+    ServerMetrics* metrics_ = nullptr;
     std::list<PrefixCheckpoint> prefix_cache_;  // most recently used first
     std::vector<float> step_logits_;           // host logits row of TokenPolicy requests
     std::mutex mu_;
@@ -589,11 +621,13 @@ private:
 // longest strict prefix wins, LRU order, slot count and byte bound). Only the GPU worker thread touches it.
 class SlotPrefixCache {
 public:
-    explicit SlotPrefixCache(int slots) : slots_(std::max(0, slots)) {}
+    explicit SlotPrefixCache(int slots, ServerMetrics* metrics = nullptr)
+        : slots_(std::max(0, slots)), metrics_(metrics) {}
     int slots() const { return slots_; }
     size_t size() const { return entries_.size(); }
 
     const PrefixCheckpoint* find(const PromptInput& pi) {
+        if (slots_ <= 0) return nullptr;
         const auto& prompt = pi.tokens;
         auto best = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
@@ -604,6 +638,7 @@ public:
                 best = it;
             }
         }
+        if (metrics_) metrics_->record_prefix_cache(best != entries_.end());
         if (best == entries_.end()) return nullptr;
         entries_.splice(entries_.begin(), entries_, best);
         return &entries_.front();
@@ -629,11 +664,13 @@ public:
             total -= entries_.back().bytes();
             entries_.pop_back();
         }
+        if (metrics_) metrics_->set_prefix_cache_usage(entries_.size(), total);
     }
 
 private:
     static constexpr size_t kMaxBytes = size_t(3) << 30;
     int slots_;
+    ServerMetrics* metrics_ = nullptr;
     std::list<PrefixCheckpoint> entries_;
 };
 
@@ -646,8 +683,9 @@ private:
 class BatchScheduler {
 public:
     BatchScheduler(InklingEngine& engine, const InklingTokenizer& tok, int prefix_slots,
-                   InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr)
-        : engine_(engine), tok_(tok), cache_(prefix_slots), vision_(vision), vcache_(vcache),
+                   InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr,
+                   ServerMetrics* metrics = nullptr)
+        : engine_(engine), tok_(tok), cache_(prefix_slots, metrics), vision_(vision), vcache_(vcache),
           slot_free_(engine.max_batch(), true) {
         worker_ = std::thread([this] { loop(); });
     }
@@ -665,7 +703,8 @@ public:
     int queued() const { return queued_count_.load(); }
     int prefix_slots() const { return cache_.slots(); }
 
-    GenResult run(const PromptInput& pi, const GenParams& gp, const std::function<EmitAction(int32_t)>& emit) {
+    GenResult run(const PromptInput& pi, const GenParams& gp,
+                  const std::function<EmitAction(int32_t, const TokenLogprob*)>& emit) {
         const auto& prompt = pi.tokens;
         GenResult res;
         res.prompt_tokens = static_cast<int>(prompt.size());
@@ -693,7 +732,7 @@ public:
         std::string finish;
         std::chrono::steady_clock::time_point t_first_seen{};
         while (true) {
-            std::deque<int32_t> got;
+            std::deque<Job::Emitted> got;
             bool done = false;
             {
                 std::unique_lock<std::mutex> lk(job->mu);
@@ -702,9 +741,9 @@ public:
                 done = job->done;
             }
             if (!got.empty() && res.completion_tokens == 0) t_first_seen = std::chrono::steady_clock::now();
-            for (int32_t t : got) {
+            for (const auto& item : got) {
                 ++res.completion_tokens;
-                const EmitAction act = emit(t);
+                const EmitAction act = emit(item.id, item.lp ? &*item.lp : nullptr);
                 if (act != EmitAction::Continue) {
                     finish = act == EmitAction::Stop ? "stop" : "abort";
                     break;
@@ -731,6 +770,10 @@ public:
 
 private:
     struct Job {
+        struct Emitted {
+            int32_t id = 0;
+            std::optional<TokenLogprob> lp;
+        };
         PromptInput pi;
         std::vector<EncodedImage> encoded_images; // populated on GPU worker at admit() if needed
         GenParams gp;
@@ -746,7 +789,7 @@ private:
         // shared with the connection thread (mu)
         std::mutex mu;
         std::condition_variable cv;
-        std::deque<int32_t> q;
+        std::deque<Emitted> q;
         bool done = false;
         std::string finish = "length";
         std::string error;
@@ -758,10 +801,10 @@ private:
     static constexpr int kMinCheckpointTokens = 16;
     static constexpr uint64_t kSeedStride = 1315423911ULL; // same per-step seed schedule as Generator / CLI
 
-    void push_token(Job& j, int32_t t) {
+    void push_token(Job& j, int32_t t, std::optional<TokenLogprob> lp) {
         {
             std::lock_guard<std::mutex> lk(j.mu);
-            j.q.push_back(t);
+            j.q.push_back({t, std::move(lp)});
         }
         j.cv.notify_one();
     }
@@ -783,12 +826,12 @@ private:
 
     // Generator's emission rule: EOS/EOT ends the request, otherwise the token is delivered and the request either
     // reaches max_new or feeds the token back into the next decode step.
-    void on_token(const JobPtr& j, int32_t t) {
+    void on_token(const JobPtr& j, int32_t t, std::optional<TokenLogprob> lp) {
         if (t == tok_.eos_id() || t == tok_.eot_id()) {
             finish(j, "stop");
             return;
         }
-        push_token(*j, t);
+        push_token(*j, t, std::move(lp));
         ++j->emitted;
         if (j->emitted >= j->max_new) {
             finish(j, "length");
@@ -860,12 +903,14 @@ private:
             }
             if (j->prefilled == L) {
                 const int32_t t = j->gp.policy ? j->gp.policy->sample(logits, j->gp, j->gp.seed) : sample_host(logits, j->gp, j->gp.seed);
+                std::optional<TokenLogprob> lp;
+                if (j->gp.logprobs) lp = compute_token_logprob(logits, t, j->gp.top_logprobs);
                 j->t_first = std::chrono::steady_clock::now();
                 {
                     std::lock_guard<std::mutex> lk(j->mu);
                     j->prefill_ms = std::chrono::duration<double, std::milli>(j->t_first - j->t_admit).count();
                 }
-                on_token(j, t);
+                on_token(j, t, std::move(lp));
             }
             return n;
         }
@@ -878,7 +923,7 @@ private:
         std::vector<SamplerParams> sps;
         std::vector<JobPtr> rows;
         std::vector<bool> want;
-        bool any_policy = false;
+        bool any_logits = false;
         for (const JobPtr& j : active_) {
             if (!j->decoding || j->slot < 0) continue;
             SamplerParams sp;
@@ -891,15 +936,18 @@ private:
             toks.push_back(j->next);
             sps.push_back(sp);
             rows.push_back(j);
-            want.push_back(j->gp.policy != nullptr);
-            any_policy = any_policy || j->gp.policy;
+            const bool need_logits = (j->gp.policy != nullptr) || j->gp.logprobs;
+            want.push_back(need_logits);
+            any_logits = any_logits || need_logits;
         }
         if (rows.empty()) return false;
-        engine_.decode_batch(slots, toks, sps, out, any_policy ? &want : nullptr, any_policy ? &row_logits_ : nullptr);
+        engine_.decode_batch(slots, toks, sps, out, any_logits ? &want : nullptr, any_logits ? &row_logits_ : nullptr);
         for (size_t i = 0; i < rows.size(); ++i) {
             const JobPtr& j = rows[i];
             if (j->gp.policy && !j->gp.policy->try_accept(out[i])) out[i] = j->gp.policy->sample(row_logits_[i], j->gp, sps[i].seed);
-            on_token(j, out[i]);
+            std::optional<TokenLogprob> lp;
+            if (j->gp.logprobs) lp = compute_token_logprob(row_logits_[i], out[i], j->gp.top_logprobs);
+            on_token(j, out[i], std::move(lp));
         }
         return true;
     }
@@ -1024,6 +1072,7 @@ void log_policy(const GenParams& gp) {
 
 struct ServerCtx {
     InklingVision* vision = nullptr;
+    ServerMetrics metrics;
     VisionEmbedCache vision_cache;
     Generator gen;
     std::unique_ptr<BatchScheduler> sched; // max_batch > 1: continuous batching instead of gen
@@ -1031,11 +1080,24 @@ struct ServerCtx {
     std::string model;
     long created;
     KVCacheType kv_type = KVCacheType::F16;
+    std::string api_key;
+    std::atomic<int>* active_conns = nullptr;
 };
+
+void record_gen_metrics(ServerCtx& ctx, const GenResult& r) {
+    ctx.metrics.record_generation(
+        r.prompt_tokens,
+        r.completion_tokens,
+        r.cached_tokens,
+        r.prefill_ms,
+        r.decode_ms,
+        r.speculative ? r.spec.accepted : 0,
+        r.speculative ? r.spec.steps : 0);
+}
 
 // The single-sequence path runs under the caller's Generator lock exactly as before; the batch scheduler queues.
 GenResult run_gen(ServerCtx& ctx, const PromptInput& pi, const GenParams& gp,
-                  const std::function<EmitAction(int32_t)>& emit) {
+                  const std::function<EmitAction(int32_t, const TokenLogprob*)>& emit) {
     return ctx.sched ? ctx.sched->run(pi, gp, emit) : ctx.gen.run(pi, gp, emit);
 }
 
@@ -1044,6 +1106,22 @@ struct Reply {
     std::string body;
     bool streamed = false;   // response already written by an SSE handler
     bool close_conn = false; // the SSE stream was cut short (no terminating chunk): the socket cannot be reused
+    std::string content_type = "application/json";
+    std::string extra_headers;
+
+    Reply() = default;
+    Reply(int s,
+          std::string b,
+          bool st = false,
+          bool cc = false,
+          std::string ct = "application/json",
+          std::string eh = "")
+        : status(s),
+          body(std::move(b)),
+          streamed(st),
+          close_conn(cc),
+          content_type(std::move(ct)),
+          extra_headers(std::move(eh)) {}
 };
 
 std::string tool_calls_json(const std::vector<ToolCallOut>& calls) {
@@ -1056,7 +1134,8 @@ std::string tool_calls_json(const std::vector<ToolCallOut>& calls) {
     return out + "]";
 }
 
-Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
+Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive, bool& sse_started) {
+    ServerMetrics::InFlightGuard inflight(ctx.metrics);
     ChatRequest cr = parse_chat_request(req, ctx.vision != nullptr);
     cr.gp.policy = make_token_policy(ctx.tok, cr);
     const GenParams& gp = cr.gp;
@@ -1100,11 +1179,41 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
         std::string reasoning, content;
         std::vector<ToolCallOut> calls;
     };
-    auto visible = [&](const ChannelSplitter::Delta& d, bool final, Visible& v) {
+    std::vector<TokenLogprob> pending_lps;
+    std::vector<TokenLogprob> fallback_lps;
+    bool saw_explicit_channel = false;
+
+    auto on_fed_delta = [&](const ChannelSplitter::Delta& d, const TokenLogprob* lp) {
+        if (!gp.logprobs) return;
+        if (d.in_content) {
+            saw_explicit_channel = true;
+            fallback_lps.clear();
+            if (lp) pending_lps.push_back(*lp);
+        } else if (d.is_fallback_candidate) {
+            if (lp) fallback_lps.push_back(*lp);
+        } else if (!d.reasoning.empty() || !d.tool_calls.empty()) {
+            saw_explicit_channel = true;
+            fallback_lps.clear();
+        }
+    };
+    auto visible = [&](const ChannelSplitter::Delta& d, bool final, Visible& v, std::vector<TokenLogprob>* out_lps) {
         v.reasoning = d.reasoning;
         auto f = stop.push(d.content);
         v.content = std::move(f.text);
         if (final && !f.matched) v.content += stop.flush();
+        if (gp.logprobs && out_lps) {
+            out_lps->clear();
+            if (final && !saw_explicit_channel && !v.content.empty() && !fallback_lps.empty()) {
+                pending_lps.insert(pending_lps.end(), fallback_lps.begin(), fallback_lps.end());
+                fallback_lps.clear();
+            }
+            if (!v.content.empty()) {
+                out_lps->swap(pending_lps);
+            } else if (f.matched || final) {
+                pending_lps.clear();
+                fallback_lps.clear();
+            }
+        }
         v.calls = d.tool_calls;
         if (f.matched || d.stop) return EmitAction::Stop;
         if (!v.calls.empty() && !cr.parallel_tool_calls) return EmitAction::Stop;
@@ -1120,27 +1229,36 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
     if (!cr.stream) {
         std::string reasoning, content;
         std::vector<ToolCallOut> calls;
+        std::vector<TokenLogprob> all_lps;
         auto absorb = [&](const ChannelSplitter::Delta& d, bool final) {
             Visible v;
-            const EmitAction a = visible(d, final, v);
+            std::vector<TokenLogprob> chunk_lps;
+            const EmitAction a = visible(d, final, v, gp.logprobs ? &chunk_lps : nullptr);
             reasoning += v.reasoning;
             content += v.content;
+            if (!chunk_lps.empty()) all_lps.insert(all_lps.end(), chunk_lps.begin(), chunk_lps.end());
             calls.insert(calls.end(), v.calls.begin(), v.calls.end());
             return a;
         };
-        GenResult r = run_gen(ctx, pi, gp, [&](int32_t id_) { return absorb(splitter.feed(id_), false); });
+        GenResult r = run_gen(ctx, pi, gp, [&](int32_t id_, const TokenLogprob* lp) {
+            ChannelSplitter::Delta d = splitter.feed(id_);
+            on_fed_delta(d, lp);
+            return absorb(d, false);
+        });
         absorb(splitter.finish(), true);
         log_gen("chat", r);
         log_policy(gp);
+        record_gen_metrics(ctx, r);
         std::string msg = "{\"role\":\"assistant\",\"content\":" +
                           (content.empty() && !calls.empty() ? std::string("null") : jstr(content));
         if (!reasoning.empty()) msg += ",\"reasoning_content\":" + jstr(reasoning);
         if (!calls.empty()) msg += ",\"tool_calls\":" + tool_calls_json(calls);
         msg += "}";
+        const std::string lp_json = gp.logprobs ? format_chat_logprobs_object(ctx.tok, all_lps) : std::string("null");
         Reply rep;
         rep.body = "{\"id\":" + jstr(id) + ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
                    ",\"model\":" + jstr(ctx.model) + ",\"choices\":[{\"index\":0,\"message\":" + msg +
-                   ",\"logprobs\":null,\"finish_reason\":" + jstr(finish_reason(r)) +
+                   ",\"logprobs\":" + lp_json + ",\"finish_reason\":" + jstr(finish_reason(r)) +
                    "}],\"usage\":" + usage_json(r) + "}";
         return rep;
     }
@@ -1153,14 +1271,21 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
         rep.close_conn = !sse.ok();
         return rep;
     };
+    sse_started = true;
     if (!sse.begin(keep_alive)) return finish_stream();
-    auto send_delta = [&](const std::string& delta_body) {
-        return sse.event(head + "{\"index\":0,\"delta\":" + delta_body + ",\"logprobs\":null,\"finish_reason\":null}]}");
+    auto send_delta = [&](const std::string& delta_body, const std::string& lp_json = "null") {
+        return sse.event(head + "{\"index\":0,\"delta\":" + delta_body + ",\"logprobs\":" + lp_json +
+                         ",\"finish_reason\":null}]}");
     };
-    auto send_visible = [&](const Visible& v) {
+    auto send_visible = [&](const Visible& v, const std::vector<TokenLogprob>* lps) {
         bool ok = true;
         if (!v.reasoning.empty()) ok = send_delta("{\"reasoning_content\":" + jstr(v.reasoning) + "}") && ok;
-        if (!v.content.empty()) ok = send_delta("{\"content\":" + jstr(v.content) + "}") && ok;
+        if (!v.content.empty()) {
+            const std::string lp_json = (gp.logprobs && lps && !lps->empty())
+                                            ? format_chat_logprobs_object(ctx.tok, *lps)
+                                            : std::string("null");
+            ok = send_delta("{\"content\":" + jstr(v.content) + "}", lp_json) && ok;
+        }
         for (const ToolCallOut& tc : v.calls) {
             const std::string idx = std::to_string(tc.index);
             ok = send_delta("{\"tool_calls\":[{\"index\":" + idx + ",\"id\":" + jstr(tc.id) +
@@ -1170,37 +1295,52 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
         }
         return ok;
     };
-    send_delta("{\"role\":\"assistant\",\"content\":\"\"}");
 
-    GenResult r;
-    try {
-        r = run_gen(ctx, pi, gp, [&](int32_t id_) {
-            Visible v;
-            const EmitAction a = visible(splitter.feed(id_), false, v);
-            if (!send_visible(v)) return EmitAction::Abort;
-            return a;
+    int err_status = 500;
+    const SseGuardResult guard = run_after_sse_begin(
+        sse_started,
+        [&] {
+            send_delta("{\"role\":\"assistant\",\"content\":\"\"}");
+            GenResult r = run_gen(ctx, pi, gp, [&](int32_t id_, const TokenLogprob* lp) {
+                ChannelSplitter::Delta d = splitter.feed(id_);
+                on_fed_delta(d, lp);
+                Visible v;
+                std::vector<TokenLogprob> chunk_lps;
+                const EmitAction a = visible(d, false, v, gp.logprobs ? &chunk_lps : nullptr);
+                if (!send_visible(v, &chunk_lps)) return EmitAction::Abort;
+                return a;
+            });
+            {
+                Visible v;
+                std::vector<TokenLogprob> tail_lps;
+                visible(splitter.finish(), true, v, gp.logprobs ? &tail_lps : nullptr);
+                send_visible(v, &tail_lps);
+            }
+            log_gen("chat(stream)", r);
+            log_policy(gp);
+            record_gen_metrics(ctx, r);
+            if (r.finish_reason == "abort" && !sse.ok()) {
+                rep.close_conn = true;
+                return;
+            }
+            sse.event(head + "{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":" +
+                      jstr(finish_reason(r)) + "}]}");
+            if (cr.include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
+            sse.end();
+            rep.close_conn = !sse.ok();
+        },
+        [&](const std::string& msg, bool is_request_err, const std::string& param) {
+            err_status = is_request_err ? 400 : 500;
+            if (sse.ok()) {
+                sse.event(error_json(msg, is_request_err ? "invalid_request_error" : "server_error", param));
+                sse.end();
+            }
         });
-    } catch (const RequestError& e) {
-        sse.event(error_json(e.what(), "invalid_request_error", e.param));
-        sse.end();
-        return finish_stream();
-    } catch (const std::exception& e) {
-        sse.event(error_json(e.what(), "server_error"));
-        sse.end();
-        return finish_stream();
+    if (guard.close_conn) {
+        rep.status = err_status;
+        rep.close_conn = true;
     }
-    {
-        Visible v;
-        visible(splitter.finish(), true, v);
-        send_visible(v);
-    }
-    log_gen("chat(stream)", r);
-    log_policy(gp);
-    if (r.finish_reason == "abort" && !sse.ok()) return finish_stream();
-    sse.event(head + "{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":" + jstr(finish_reason(r)) + "}]}");
-    if (cr.include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
-    sse.end();
-    return finish_stream();
+    return rep;
 }
 
 std::vector<int32_t> parse_completion_prompt(const ServerCtx& ctx, const Json& req) {
@@ -1222,10 +1362,12 @@ std::vector<int32_t> parse_completion_prompt(const ServerCtx& ctx, const Json& r
     throw RequestError(400, "'prompt' must be a string, [string] or an array of token ids", "prompt");
 }
 
-Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
+Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_alive, bool& sse_started) {
+    ServerMetrics::InFlightGuard inflight(ctx.metrics);
     std::vector<int32_t> prompt = parse_completion_prompt(ctx, req);
     validate_prompt(prompt, ctx.gen.max_context());
     GenParams gp = parse_gen_params(req);
+    parse_completion_logprobs(req, gp.logprobs, gp.top_logprobs);
     if (gp.max_tokens < 0) gp.max_tokens = 16; // OpenAI /v1/completions default
     if (gp.presence_penalty != 0.0f || gp.frequency_penalty != 0.0f) {
         gp.policy = std::make_shared<TokenPolicy>(ctx.tok, gp.presence_penalty, gp.frequency_penalty, nullptr, false);
@@ -1243,23 +1385,70 @@ Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_aliv
                              std::to_string(created) + ",\"model\":" + jstr(ctx.model) + ",\"choices\":[";
     // Raw completions keep special tokens verbatim; only EOS/EOT (handled by Generator) ends the text.
     Utf8Stream utf8;
+    struct HeldToken {
+        TokenLogprob lp;
+        size_t byte_len = 0;
+    };
+    std::vector<HeldToken> held_tokens;
+    size_t emitted_bytes = 0;
+
+    auto release_logprobs = [&](const std::string& emitted_text,
+                                bool stop_matched,
+                                std::vector<TokenLogprob>& out_lps,
+                                std::vector<size_t>& out_offsets) {
+        out_lps.clear();
+        out_offsets.clear();
+        if (!gp.logprobs) return;
+        if (!emitted_text.empty()) {
+            const size_t base = emitted_bytes;
+            size_t cur = base;
+            for (auto& ht : held_tokens) {
+                out_lps.push_back(std::move(ht.lp));
+                out_offsets.push_back(cur);
+                cur += ht.byte_len;
+            }
+            held_tokens.clear();
+            emitted_bytes = base + emitted_text.size();
+        } else if (stop_matched) {
+            held_tokens.clear();
+        }
+    };
 
     std::unique_lock<std::mutex> lk;
     if (!ctx.sched) lk = std::unique_lock<std::mutex>(ctx.gen.mutex());
     if (!stream) {
         std::string text;
+        std::vector<TokenLogprob> all_lps;
+        std::vector<size_t> all_offsets;
         PromptInput pi;
         pi.tokens = prompt;
-        GenResult r = run_gen(ctx, pi, gp, [&](int32_t t) {
-            auto f = stop.push(ctx.tok.decode_token(t));
+        GenResult r = run_gen(ctx, pi, gp, [&](int32_t t, const TokenLogprob* lp) {
+            const std::string piece = ctx.tok.decode_token(t);
+            if (gp.logprobs && lp) held_tokens.push_back({*lp, piece.size()});
+            auto f = stop.push(piece);
             text += f.text;
+            std::vector<TokenLogprob> step_lps;
+            std::vector<size_t> step_offs;
+            release_logprobs(f.text, f.matched, step_lps, step_offs);
+            all_lps.insert(all_lps.end(), step_lps.begin(), step_lps.end());
+            all_offsets.insert(all_offsets.end(), step_offs.begin(), step_offs.end());
             return f.matched ? EmitAction::Stop : EmitAction::Continue;
         });
-        text += stop.flush();
+        const std::string tail = stop.flush();
+        text += tail;
+        std::vector<TokenLogprob> tail_lps;
+        std::vector<size_t> tail_offs;
+        release_logprobs(tail, stop.matched(), tail_lps, tail_offs);
+        all_lps.insert(all_lps.end(), tail_lps.begin(), tail_lps.end());
+        all_offsets.insert(all_offsets.end(), tail_offs.begin(), tail_offs.end());
         log_gen("completion", r);
+        record_gen_metrics(ctx, r);
+        const std::string lp_json = gp.logprobs
+                                        ? format_completion_logprobs(ctx.tok, all_lps, all_offsets, gp.top_logprobs)
+                                        : std::string("null");
         Reply rep;
-        rep.body = head + "{\"text\":" + jstr(text) + ",\"index\":0,\"logprobs\":null,\"finish_reason\":" +
-                   jstr(public_finish(r.finish_reason)) + "}],\"usage\":" + usage_json(r) + "}";
+        rep.body = head + "{\"text\":" + jstr(text) + ",\"index\":0,\"logprobs\":" + lp_json +
+                   ",\"finish_reason\":" + jstr(public_finish(r.finish_reason)) + "}],\"usage\":" + usage_json(r) + "}";
         return rep;
     }
 
@@ -1271,37 +1460,67 @@ Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_aliv
         rep.close_conn = !sse.ok();
         return rep;
     };
+    sse_started = true;
     if (!sse.begin(keep_alive)) return finish_stream();
-    auto send_text = [&](const std::string& t) {
+    auto send_text = [&](const std::string& t,
+                         const std::vector<TokenLogprob>& lps,
+                         const std::vector<size_t>& offs) {
         if (t.empty()) return true;
-        return sse.event(head + "{\"text\":" + jstr(t) + ",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}");
+        const std::string lp_json = (gp.logprobs && !lps.empty())
+                                        ? format_completion_logprobs(ctx.tok, lps, offs, gp.top_logprobs)
+                                        : std::string("null");
+        return sse.event(head + "{\"text\":" + jstr(t) + ",\"index\":0,\"logprobs\":" + lp_json +
+                         ",\"finish_reason\":null}]}");
     };
     PromptInput pi;
     pi.tokens = std::move(prompt);
-    GenResult r;
-    try {
-        r = run_gen(ctx, pi, gp, [&](int32_t t) {
-            auto f = stop.push(utf8.push(ctx.tok.decode_token(t)));
-            if (!send_text(f.text)) return EmitAction::Abort;
-            return f.matched ? EmitAction::Stop : EmitAction::Continue;
+
+    int err_status = 500;
+    const SseGuardResult guard = run_after_sse_begin(
+        sse_started,
+        [&] {
+            GenResult r = run_gen(ctx, pi, gp, [&](int32_t t, const TokenLogprob* lp) {
+                const std::string raw_piece = ctx.tok.decode_token(t);
+                const std::string u8 = utf8.push(raw_piece);
+                if (gp.logprobs && lp) held_tokens.push_back({*lp, raw_piece.size()});
+                auto f = stop.push(u8);
+                std::vector<TokenLogprob> chunk_lps;
+                std::vector<size_t> chunk_offs;
+                release_logprobs(f.text, f.matched, chunk_lps, chunk_offs);
+                if (!send_text(f.text, chunk_lps, chunk_offs)) return EmitAction::Abort;
+                return f.matched ? EmitAction::Stop : EmitAction::Continue;
+            });
+            if (!stop.matched()) {
+                const std::string tail = stop.push(utf8.flush()).text + stop.flush();
+                std::vector<TokenLogprob> tail_lps;
+                std::vector<size_t> tail_offs;
+                release_logprobs(tail, false, tail_lps, tail_offs);
+                send_text(tail, tail_lps, tail_offs);
+            }
+            log_gen("completion(stream)", r);
+            record_gen_metrics(ctx, r);
+            if (r.finish_reason == "abort" && !sse.ok()) {
+                rep.close_conn = true;
+                return;
+            }
+            sse.event(head + "{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":" +
+                      jstr(public_finish(r.finish_reason)) + "}]}");
+            if (include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
+            sse.end();
+            rep.close_conn = !sse.ok();
+        },
+        [&](const std::string& msg, bool is_request_err, const std::string& param) {
+            err_status = is_request_err ? 400 : 500;
+            if (sse.ok()) {
+                sse.event(error_json(msg, is_request_err ? "invalid_request_error" : "server_error", param));
+                sse.end();
+            }
         });
-    } catch (const RequestError& e) {
-        sse.event(error_json(e.what(), "invalid_request_error", e.param));
-        sse.end();
-        return finish_stream();
-    } catch (const std::exception& e) {
-        sse.event(error_json(e.what(), "server_error"));
-        sse.end();
-        return finish_stream();
+    if (guard.close_conn) {
+        rep.status = err_status;
+        rep.close_conn = true;
     }
-    if (!stop.matched()) send_text(stop.push(utf8.flush()).text + stop.flush());
-    log_gen("completion(stream)", r);
-    if (r.finish_reason == "abort" && !sse.ok()) return finish_stream();
-    sse.event(head + "{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":" +
-              jstr(public_finish(r.finish_reason)) + "}]}");
-    if (include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
-    sse.end();
-    return finish_stream();
+    return rep;
 }
 
 std::string model_obj(const ServerCtx& ctx) {
@@ -1309,9 +1528,13 @@ std::string model_obj(const ServerCtx& ctx) {
            ",\"owned_by\":\"inkling\"}";
 }
 
-Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive) {
+Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive, bool& sse_started) {
     const std::string& m = req.method;
     const std::string& p = req.path;
+    if (!ctx.api_key.empty() && !is_auth_exempt_request(m, p) && !check_bearer_auth(req.headers, ctx.api_key)) {
+        return {401, error_json("invalid or missing API key", "authentication_error"), false, false,
+                "application/json", "WWW-Authenticate: Bearer\r\n"};
+    }
     if (p == "/health" || p == "/v1/health") {
         if (m != "GET" && m != "HEAD") return {405, error_json("method not allowed")};
         const char* vis_s = ctx.vision ? "true" : "false";
@@ -1333,6 +1556,19 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive) 
                          ",\"kv_dtype\":" + jstr(kv_cache_type_name(ctx.kv_type)) +
                          ",\"tools\":true,\"structured_outputs\":true,\"vision\":" + vis_s + "}"};
     }
+    if (p == "/metrics") {
+        if (m != "GET" && m != "HEAD") return {405, error_json("method not allowed")};
+        size_t free_b = 0, total_b = 0;
+        const bool has_vram = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+        const int64_t active_slots = ctx.sched ? ctx.sched->active_slots() : (ctx.gen.busy() ? 1 : 0);
+        const int64_t max_slots = ctx.sched ? ctx.sched->max_batch() : 1;
+        const int64_t queued = ctx.sched ? ctx.sched->queued() : 0;
+        const int64_t active_conns = ctx.active_conns ? ctx.active_conns->load(std::memory_order_relaxed) : 0;
+        const MetricsSnapshot snap = ctx.metrics.snapshot(
+            active_conns, kMaxConnections, active_slots, max_slots, queued,
+            has_vram, has_vram ? (total_b - free_b) : 0, has_vram ? total_b : 0);
+        return {200, render_prometheus(snap), false, false, "text/plain; version=0.0.4; charset=utf-8", ""};
+    }
     if (p == "/v1/models" || p == "/models") {
         if (m != "GET") return {405, error_json("method not allowed")};
         return {200, "{\"object\":\"list\",\"data\":[" + model_obj(ctx) + "]}"};
@@ -1353,7 +1589,8 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive) 
             return {400, error_json(e.what())};
         }
         if (!body.is_obj()) return {400, error_json("request body must be a JSON object")};
-        return is_chat ? handle_chat(ctx, body, fd, keep_alive) : handle_completions(ctx, body, fd, keep_alive);
+        return is_chat ? handle_chat(ctx, body, fd, keep_alive, sse_started)
+                       : handle_completions(ctx, body, fd, keep_alive, sse_started);
     }
     return {404, error_json("unknown endpoint: " + m + " " + p)};
 }
@@ -1458,17 +1695,35 @@ void serve_connection(ServerCtx& ctx, int fd) {
             continue;
         }
         Reply rep;
+        bool sse_started = false;
         try {
-            rep = dispatch(ctx, req, fd, keep_alive);
+            rep = dispatch(ctx, req, fd, keep_alive, sse_started);
         } catch (const RequestError& e) {
-            rep = {e.status, error_json(e.what(), "invalid_request_error", e.param), false};
+            if (sse_started) {
+                rep.streamed = true;
+                rep.close_conn = true;
+                rep.status = e.status;
+            } else {
+                rep = {e.status, error_json(e.what(), "invalid_request_error", e.param), false};
+            }
         } catch (const std::exception& e) {
-            rep = {500, error_json(e.what(), "server_error"), false};
+            if (sse_started) {
+                rep.streamed = true;
+                rep.close_conn = true;
+                rep.status = 500;
+            } else {
+                rep = {500, error_json(e.what(), "server_error"), false};
+            }
+        }
+        if (req.path == "/v1/chat/completions" || req.path == "/chat/completions") {
+            ctx.metrics.record_http_result(true, rep.status);
+        } else if (req.path == "/v1/completions" || req.path == "/completions") {
+            ctx.metrics.record_http_result(false, rep.status);
         }
         bool ok = true;
         if (!rep.streamed) {
             std::string body = req.method == "HEAD" ? std::string() : rep.body;
-            ok = send_response(fd, rep.status, "application/json", body, keep_alive);
+            ok = send_response(fd, rep.status, rep.content_type, body, keep_alive, rep.extra_headers);
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "[server] %s %s -> %d%s (%.1f ms)\n", req.method.c_str(), req.path.c_str(),
@@ -1513,7 +1768,8 @@ int run_http_server(InklingEngine& engine,
                     const std::string& host,
                     DSparkDraft* draft,
                     int prefix_cache_slots,
-                    InklingVision* vision) {
+                    InklingVision* vision,
+                    const std::string& api_key) {
     int lfd = bind_listen(host, port);
     if (lfd < 0) {
         std::fprintf(stderr, "[server] could not listen on %s:%d\n", host.c_str(), port);
@@ -1533,15 +1789,19 @@ int run_http_server(InklingEngine& engine,
     sigemptyset(&ign.sa_mask);
     ::sigaction(SIGPIPE, &ign, &old_pipe);
 
+    std::atomic<int> active_conns{0};
     ServerCtx ctx{
         vision,
-        VisionEmbedCache{},
-        Generator(engine, tokenizer, draft, prefix_cache_slots, vision, &ctx.vision_cache),
+        ServerMetrics{},
+        VisionEmbedCache(&ctx.metrics),
+        Generator(engine, tokenizer, draft, prefix_cache_slots, vision, &ctx.vision_cache, &ctx.metrics),
         nullptr,
         tokenizer,
         model_name,
         static_cast<long>(std::time(nullptr)),
-        engine.kv_type()
+        engine.kv_type(),
+        api_key,
+        &active_conns
     };
     if (engine.max_batch() > 1) {
         if (draft) {
@@ -1549,16 +1809,17 @@ int run_http_server(InklingEngine& engine,
             ::close(lfd);
             return 1;
         }
-        ctx.sched = std::make_unique<BatchScheduler>(engine, tokenizer, prefix_cache_slots, vision, &ctx.vision_cache);
+        ctx.sched = std::make_unique<BatchScheduler>(
+            engine, tokenizer, prefix_cache_slots, vision, &ctx.vision_cache, &ctx.metrics);
     }
 
     std::mutex conn_mu;
     std::condition_variable conn_cv;
     int active = 0;
 
-    std::fprintf(stderr, "[server] %s listening on http://%s:%d (ctx=%d, max_batch=%d, kv_dtype=%s, vision=%s)\n",
+    std::fprintf(stderr, "[server] %s listening on http://%s:%d (ctx=%d, max_batch=%d, kv_dtype=%s, vision=%s, auth=%s)\n",
                  model_name.c_str(), host.c_str(), port, engine.max_context(), engine.max_batch(),
-                 kv_cache_type_name(engine.kv_type()), vision ? "on" : "off");
+                 kv_cache_type_name(engine.kv_type()), vision ? "on" : "off", api_key.empty() ? "off" : "on");
 
     while (!g_stop.load()) {
         pollfd pfd{lfd, POLLIN, 0};
@@ -1581,7 +1842,10 @@ int run_http_server(InklingEngine& engine,
         {
             std::lock_guard<std::mutex> lk(conn_mu);
             full = active >= kMaxConnections;
-            if (!full) ++active;
+            if (!full) {
+                ++active;
+                active_conns.store(active, std::memory_order_relaxed);
+            }
         }
         if (full) {
             // Outside conn_mu (exiting workers decrement under it) and with a short send timeout: a client that
@@ -1594,7 +1858,7 @@ int run_http_server(InklingEngine& engine,
         }
         timeval snd_to{30, 0};
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof(snd_to));
-        std::thread([&ctx, &conn_mu, &conn_cv, &active, cfd] {
+        std::thread([&ctx, &conn_mu, &conn_cv, &active, &active_conns, cfd] {
             try {
                 serve_connection(ctx, cfd);
             } catch (const std::exception& e) {
@@ -1604,6 +1868,7 @@ int run_http_server(InklingEngine& engine,
             ::close(cfd);
             std::lock_guard<std::mutex> lk(conn_mu);
             --active;
+            active_conns.store(active, std::memory_order_relaxed);
             conn_cv.notify_all();
         }).detach();
     }

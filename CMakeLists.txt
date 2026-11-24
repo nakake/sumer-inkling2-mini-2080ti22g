@@ -34,6 +34,7 @@ set(INKLING_BASE_SOURCES
     src/json.cpp
     src/json_grammar.cpp
     src/openai_api.cpp
+    src/logprobs.cpp
     src/stb_image_impl.cpp
     src/image_decode.cpp
     src/vision.cpp

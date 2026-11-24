@@ -39,6 +39,8 @@ struct GenParams {
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
     std::vector<std::string> stop;
+    bool logprobs = false;
+    int top_logprobs = 0;
     // Set when this request needs host logits every step (response_format and/or penalties). Requests without one
     // decode exactly as before (GPU sampling, CUDA Graph, DSpark).
     std::shared_ptr<TokenPolicy> policy;
@@ -115,6 +117,8 @@ public:
         std::string content;
         std::vector<ToolCallOut> tool_calls;
         bool stop = false;
+        bool in_content = false;
+        bool is_fallback_candidate = false;
     };
 
     Delta feed(int32_t id);

@@ -7,8 +7,14 @@
 #include "inkling/image_decode.hpp"
 #include "inkling/json.hpp"
 #include "inkling/json_grammar.hpp"
+#include "inkling/logprobs.hpp"
 #include "inkling/openai_api.hpp"
+#include "inkling/server_auth.hpp"
+#include "inkling/server_metrics.hpp"
 #include "inkling/tokenizer.hpp"
+#include "test_logprobs.hpp"
+#include "test_server_auth.hpp"
+#include "test_server_metrics.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1021,6 +1027,36 @@ int main(int argc, char** argv) {
     test_http_framing();
     test_chunked_trailers();
     test_vision_api_and_image_decode(tok);
+    test_server_auth(check);
+    test_server_metrics(check);
+    test_logprobs(tok, check);
+
+    {
+        std::printf("[chat logprobs & channel integration]\n");
+        const ChatRequest lp_cr = parse_chat_request(parse_json(
+            R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":5})"));
+        check(lp_cr.gp.logprobs && lp_cr.gp.top_logprobs == 5,
+              "parse_chat_request forwards logprobs & top_logprobs");
+        check(expect_status([&] {
+                  parse_chat_request(parse_json(
+                      R"({"messages":[{"role":"user","content":"hi"}],"top_logprobs":2})"));
+              }) == 400, "parse_chat_request rejects top_logprobs without logprobs");
+
+        ChannelSplitter cs(tok, true);
+        const ChatTokenIds ids = ChatTokenIds::from(tok);
+        const auto h_ids = tok.encode("hello");
+        check(!h_ids.empty(), "tokenizer encodes hello");
+        if (!h_ids.empty()) {
+            const auto d0 = cs.feed(ids.thinking);
+            check(!d0.in_content && !d0.is_fallback_candidate, "thinking switch is not content");
+            const auto d1 = cs.feed(h_ids[0]);
+            check(!d1.in_content && !d1.is_fallback_candidate, "token in thinking channel is not content");
+            const auto d2 = cs.feed(ids.text);
+            check(!d2.in_content, "text channel token itself is control");
+            const auto d3 = cs.feed(h_ids[0]);
+            check(d3.in_content && !d3.is_fallback_candidate, "token in content channel sets in_content");
+        }
+    }
 
     std::printf("\ntest_server_api: %d / %d PASS\n", g_pass, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;

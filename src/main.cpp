@@ -96,7 +96,8 @@ void print_usage(const char* prog) {
         "  --dspark-embnorm          Apply target tok_norm to the anchor embedding\n"
         "  --mmproj <path>           Vision projector GGUF path (mmproj-F16.gguf)\n"
         "  --image <path>            Input image file for multimodal run / verify-logits (repeatable)\n"
-        "  --vision-fp16-accum       Enable FP16 accumulation for ViT block GEMMs (default: FP32)\n",
+        "  --vision-fp16-accum       Enable FP16 accumulation for ViT block GEMMs (default: FP32)\n"
+        "  --api-key <key>           serve: require Authorization: Bearer <key> on HTTP endpoints\n",
         prog);
 }
 
@@ -139,6 +140,7 @@ struct CliArgs {
     std::string mmproj;
     std::vector<std::string> images;
     bool vision_fp16_accum = false;
+    std::string api_key;
 };
 
 CliArgs parse_args(int argc, char** argv) {
@@ -218,6 +220,7 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--mmproj") a.mmproj = next();
         else if (k == "--image") a.images.push_back(next());
         else if (k == "--vision-fp16-accum") a.vision_fp16_accum = true;
+        else if (k == "--api-key") a.api_key = next();
         else throw std::runtime_error("Unknown option: " + k);
     }
     if (a.model.empty()) throw std::runtime_error("--model is required");
@@ -602,7 +605,7 @@ int main(int argc, char** argv) {
                 if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
             }
             return inkling::run_http_server(engine, m.tok, mname, args.port, args.host, draft.get(),
-                                            args.prefix_cache_slots, vision.get());
+                                            args.prefix_cache_slots, vision.get(), args.api_key);
         }
 
         auto prepare_prompt = [&](std::vector<int32_t>& prompt_toks,

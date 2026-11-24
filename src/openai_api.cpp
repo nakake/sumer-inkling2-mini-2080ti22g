@@ -1,5 +1,6 @@
 #include "inkling/openai_api.hpp"
 #include "inkling/image_decode.hpp"
+#include "inkling/logprobs.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -412,6 +413,7 @@ ChatRequest parse_chat_request(const Json& req, bool vision_enabled) {
     ChatRequest cr;
     cr.messages = parse_messages(req, cr.images, vision_enabled);
     cr.gp = parse_gen_params(req);
+    parse_chat_logprobs(req, cr.gp.logprobs, cr.gp.top_logprobs);
     cr.fmt.reasoning_effort = parse_reasoning_effort(req, 0.9);
     cr.stream = bool_field(req, "stream", false);
     if (const Json* so = req.get("stream_options"); so && so->is_obj()) {
@@ -608,12 +610,18 @@ ChannelSplitter::Delta ChannelSplitter::feed(int32_t id) {
     const std::string piece = tok_.decode_token(id);
     switch (mode_) {
         case Mode::Thinking: d.reasoning = reasoning_utf8_.push(piece); break;
-        case Mode::Content: d.content = content_utf8_.push(piece); break;
+        case Mode::Content:
+            d.content = content_utf8_.push(piece);
+            d.in_content = true;
+            break;
         case Mode::ToolJson:
         case Mode::ToolText: tool_buf_ += piece; break;
         case Mode::Header:
             header_buf_ += piece;
-            if (!saw_channel_) fallback_ += piece;
+            if (!saw_channel_) {
+                fallback_ += piece;
+                d.is_fallback_candidate = true;
+            }
             break;
     }
     return d;

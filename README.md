@@ -42,7 +42,7 @@ cmake --build build -j8
 # 単体カーネル精度・帯域テスト
 CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 219 項目（218 [Test] + Tokenizer 検証; 実モデルがあれば prefill 競合 / verify logits / プレフィックス復元 / 連続バッチ / KV 量子化 / 長文脈ビット一致 / DSpark Graph / Tensor Core ViT Attention・mmproj 統合テストも実行）
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
-./build/test_server_api                         # 243 項目: chat template / tool_calls / JSON 文法 / stop / chunked / Vision API・画像デコード
+./build/test_server_api                         # 519 項目: chat template / tool_calls / JSON 文法 / stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード
 ```
 
 ---
@@ -171,6 +171,9 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 - `presence_penalty` / `frequency_penalty`（`[-2, 2]`）: 生成済みトークン（特殊トークン以外）に OpenAI と同じ加算ペナルティ。0 のときは追加コストなし
 - 受信側の `Transfer-Encoding: chunked`（上限 64 MiB、不正なフレーミングは 400）
 - `content: null`・テキスト / 画像 part 配列・`developer` ロール・`user` / `store` / `metadata` / `service_tier` を受け付ける。
+- **Bearer 認証（`--api-key <key>`）＋ SSE 例外ガード**: `OPTIONS` と `GET`/`HEAD /health`（`/v1/health`）以外で `Authorization: Bearer <key>` を定数時間比較で検証（不正・欠落時は `401 Unauthorized` + `WWW-Authenticate: Bearer`）。また SSE 開始後の例外で 2 重の HTTP 応答を流さないようガードし、ストリーム途中の異常時はソケットを安全に切断する。
+- **Prometheus メトリクス（`GET /metrics`）**: `text/plain; version=0.0.4; charset=utf-8` で稼働時間・エンドポイント／ステータス別リクエスト数・in-flight 数・アクティブ接続数・バッチスロット状況・トークン数・prefill/decode 累積秒数・Prefix/Vision キャッシュのヒット/ミス/使用量・DSpark 受理統計・GPU VRAM 使用量（CUDA 取得時）を出力。
+- **`logprobs` / `top_logprobs` 返却**: `/v1/chat/completions`（`logprobs` bool + `top_logprobs` 0〜20、`content` チャネル対象、`bytes` 付き）および `/v1/completions`（`logprobs` 0〜20、`tokens` / `token_logprobs` / `top_logprobs` / `text_offset`）の非ストリーム・SSE 両対応（単発・連続バッチとも対応、`logprobs` 指定時は DSpark を迂回して全語彙ロジットから安定計算）。
 - **Vision 画像入力**（`--mmproj /path/to/mmproj-F16.gguf`、`inkling2v` projector、VRAM ~610 MiB）:
   - Inkling 2 仕様準拠: アルファ透過の 8×8 チェッカーボード（`204`/`153`）合成、40px 単位（`patch=20 × merge=2`）のネイティブ解像度右・下パディング（`-1.0` fill）、CHW パッチ抽出、2D axial RoPE、Turing+ Tensor Core（`mma.sync m16n8k8`）タイル化双方向オンラインソフトマックス FlashAttention、2×2 空間マージ、LM `tok_norm` 後の直接埋め込み注入（既定 FP32 GEMM 累積、`--vision-fp16-accum` で ViT ブロック GEMM の FP16 累積を有効化）。
   - CLI (`--mode run --mmproj ... --image a.png`)・DSpark 併用・HTTP `/v1/chat/completions`（`image_url` / `input_image` / `image` の `data:image/...;base64,...` URI、PNG/JPEG/BMP/GIF/WebP）・連続バッチ処理（`--max-batch`）・プレフィックスキャッシュ（画像ハッシュタグ付きで同解像度別画像の誤一致を防止）に対応。`--mmproj` 未指定時や `system`/`assistant` ロール・非 data URI 画像は HTTP 400 を返す。
@@ -444,9 +447,9 @@ prefill は逆量子化の分 1〜5% 遅く、decode は長文脈ほど読む KV
 ---
 
 ## ディレクトリ構成
-- `include/inkling/`: `gguf.hpp`, `config.hpp`, `tokenizer.hpp`, `weights.hpp`, `engine.hpp`, `dspark.hpp`, `sampling.hpp`, `server.hpp`, `types.hpp`, `json.hpp`, `json_grammar.hpp`, `openai_api.hpp`, `image_decode.hpp`, `vision.hpp`
-- `src/`: `gguf.cpp`, `config.cpp`, `tokenizer.cpp`, `weights.cpp`, `engine.cpp`, `dspark.cpp`, `sampling.cpp`, `server.cpp`, `json.cpp`（JSON DOM / Python 互換 dump）, `json_grammar.cpp`（JSON Schema 文法・トークンマスク）, `openai_api.cpp`（リクエスト解析・チャネル分割・stop・chunked・ホストサンプリング）, `image_decode.cpp`, `stb_image_impl.cpp`, `vision.cpp`, `main.cpp`
+- `include/inkling/`: `gguf.hpp`, `config.hpp`, `tokenizer.hpp`, `weights.hpp`, `engine.hpp`, `dspark.hpp`, `sampling.hpp`, `server.hpp`, `server_auth.hpp`, `server_metrics.hpp`, `types.hpp`, `json.hpp`, `json_grammar.hpp`, `openai_api.hpp`, `logprobs.hpp`, `image_decode.hpp`, `vision.hpp`
+- `src/`: `gguf.cpp`, `config.cpp`, `tokenizer.cpp`, `weights.cpp`, `engine.cpp`, `dspark.cpp`, `sampling.cpp`, `server.cpp`, `json.cpp`（JSON DOM / Python 互換 dump）, `json_grammar.cpp`（JSON Schema 文法・トークンマスク）, `openai_api.cpp`（リクエスト解析・チャネル分割・stop・chunked・ホストサンプリング）, `logprobs.cpp`, `image_decode.cpp`, `stb_image_impl.cpp`, `vision.cpp`, `main.cpp`
 - `src/kernels/`: `common.cuh`, `kernels.cuh`, `kv_quant.cuh`, `repack.cu`, `gemv_quant.cu`, `gemm_prefill.cu`, `inkling_ops.cu`, `flash_attn.cu`, `moe.cu`, `moe_prefill.cu`, `sampler.cu`, `dspark_kernels.cu`, `dspark_kernels.cuh`, `vision_kernels.cu`, `vision_kernels.cuh`
-- `tests/`: `test_kernels.cu`, `test_server_api.cpp`
+- `tests/`: `test_kernels.cu`, `test_server_api.cpp`, `test_server_auth.hpp`, `test_server_metrics.hpp`, `test_logprobs.hpp`
 - `third_party/`: `stb_image.h`
 - `tools/`: `hf_to_inkling_gguf.py`
