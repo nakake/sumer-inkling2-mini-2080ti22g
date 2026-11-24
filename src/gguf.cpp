@@ -174,6 +174,21 @@ std::vector<int64_t> GGUFValue::as_i64_arr() const {
     return {};
 }
 
+std::vector<double> GGUFValue::as_f64_arr() const {
+    if (auto p = std::get_if<std::vector<double>>(&val)) return *p;
+    if (auto p = std::get_if<std::vector<int64_t>>(&val)) {
+        std::vector<double> out(p->size());
+        for (size_t i = 0; i < p->size(); ++i) out[i] = static_cast<double>((*p)[i]);
+        return out;
+    }
+    if (auto p = std::get_if<std::vector<uint64_t>>(&val)) {
+        std::vector<double> out(p->size());
+        for (size_t i = 0; i < p->size(); ++i) out[i] = static_cast<double>((*p)[i]);
+        return out;
+    }
+    return {};
+}
+
 std::vector<bool> GGUFValue::as_bool_arr() const {
     if (auto p = std::get_if<std::vector<bool>>(&val)) return *p;
     if (auto p = std::get_if<std::vector<int64_t>>(&val)) {
@@ -323,6 +338,11 @@ bool GGUFFile::get_bool(const std::string& key, bool def) const {
 std::vector<int64_t> GGUFFile::get_i64_arr(const std::string& key) const {
     auto v = get_kv(key);
     return v ? v->as_i64_arr() : std::vector<int64_t>{};
+}
+
+std::vector<double> GGUFFile::get_f64_arr(const std::string& key) const {
+    auto v = get_kv(key);
+    return v ? v->as_f64_arr() : std::vector<double>{};
 }
 
 std::vector<bool> GGUFFile::get_bool_arr(const std::string& key) const {

@@ -34,6 +34,9 @@ set(INKLING_BASE_SOURCES
     src/json.cpp
     src/json_grammar.cpp
     src/openai_api.cpp
+    src/stb_image_impl.cpp
+    src/image_decode.cpp
+    src/vision.cpp
     src/kernels/repack.cu
     src/kernels/gemv_quant.cu
     src/kernels/gemm_prefill.cu
@@ -43,11 +46,15 @@ set(INKLING_BASE_SOURCES
     src/kernels/moe.cu
     src/kernels/moe_prefill.cu
     src/kernels/dspark_kernels.cu
+    src/kernels/vision_kernels.cu
 )
 
 add_library(inkling_base STATIC ${INKLING_BASE_SOURCES})
-target_include_directories(inkling_base PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels)
-target_link_libraries(inkling_base PUBLIC CUDA::cudart CUDA::cublas pthread)
+target_include_directories(inkling_base PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_libraries(inkling_base PUBLIC CUDA::cudart CUDA::cublas pthread ${CMAKE_DL_LIBS})
 
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels PRIVATE inkling_base)

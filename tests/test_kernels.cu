@@ -1,14 +1,17 @@
 #include "inkling/config.hpp"
 #include "inkling/dspark.hpp"
 #include "inkling/engine.hpp"
+#include "inkling/image_decode.hpp"
 #include "inkling/sampling.hpp"
 #include "inkling/gguf.hpp"
 #include "inkling/tokenizer.hpp"
 #include "inkling/types.hpp"
+#include "inkling/vision.hpp"
 #include "inkling/weights.hpp"
 #include "dspark_kernels.cuh"
 #include "kernels.cuh"
 #include "kv_quant.cuh"
+#include "vision_kernels.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -2461,6 +2464,49 @@ int main() {
             } else {
                 printf("[Test DSpark CUDA Graph ON vs OFF] SKIP (no draft at %s)\n", draft_path.c_str());
             }
+
+            // (d) Multimodal prefill_multimodal: overriding tokens with exact tok_norm(tok_embd) matches text prefill;
+            //     overriding with perturbed embeddings changes logits without affecting subsequent text prefill.
+            {
+                const std::vector<int32_t> mm_toks = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120};
+                EngineOptions meo;
+                meo.max_context = 4096;
+                meo.prefill_chunk = 8; // forces the override [3..10) to split across chunks [0..8) and [8..12)
+                InklingEngine meng(mw, meo);
+                std::vector<float> ref_lg;
+                meng.prefill(mm_toks, &ref_lg);
+
+                // Extract exact tok_norm(tok_embd(id)) on GPU for tokens [3..10)
+                const int ov_off = 3, ov_len = 7;
+                int32_t* d_ids = dev_upload(std::vector<int32_t>(mm_toks.begin() + ov_off, mm_toks.begin() + ov_off + ov_len));
+                float *d_raw = nullptr, *d_nrm = nullptr;
+                CUDA_CHECK(cudaMalloc(&d_raw, static_cast<size_t>(ov_len) * mc.n_embd * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&d_nrm, static_cast<size_t>(ov_len) * mc.n_embd * sizeof(float)));
+                cuda::launch_embedding_lookup(mw.tok_embd, d_ids, d_raw, ov_len, 0);
+                cuda::launch_rms_norm(d_raw, mw.tok_norm, d_nrm, mc.n_embd, ov_len, mc.f_norm_rms_eps, 0);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_exact = dev_download(d_nrm, static_cast<size_t>(ov_len) * mc.n_embd);
+                cudaFree(d_ids); cudaFree(d_raw); cudaFree(d_nrm);
+
+                std::vector<float> mm_lg;
+                meng.reset();
+                meng.prefill_multimodal(mm_toks, {{ov_off, ov_len, h_exact.data()}}, &mm_lg);
+                const float exact_err = max_abs_diff(ref_lg, mm_lg);
+
+                std::vector<float> h_pert = h_exact;
+                for (float& x : h_pert) x = -x + 0.5f;
+                std::vector<float> pert_lg, after_lg;
+                meng.reset();
+                meng.prefill_multimodal(mm_toks, {{ov_off, ov_len, h_pert.data()}}, &pert_lg);
+                const float pert_diff = max_abs_diff(ref_lg, pert_lg);
+                meng.reset();
+                meng.prefill(mm_toks, &after_lg);
+                const float after_err = max_abs_diff(ref_lg, after_lg);
+
+                const bool mm_ok = exact_err == 0.0f && pert_diff > 1e-2f && after_err == 0.0f;
+                printf("[Test prefill_multimodal chunk-split override] exact_err=%.3e pert_diff=%.3f post_text_err=%.3e %s\n",
+                       exact_err, pert_diff, after_err, pass_fail(mm_ok));
+            }
         }
     }
     // Host-side guards: shapes the kernels' fixed register arrays / launch shapes cannot take must throw before launch.
@@ -2569,6 +2615,237 @@ int main() {
         CUDA_CHECK(cudaGetLastError());
         printf("[Test quantize_rows_soa_q8_0 R guard] throws=%d %s\n", (int)r_ok, pass_fail(r_ok));
     }
+    // 8. Vision CUDA kernels + mmproj encode smoke test
+    {
+        std::mt19937 rv(2026);
+        std::uniform_real_distribution<float> dv(-1.5f, 1.5f);
+        auto rand_f32 = [&](size_t n) { std::vector<float> x(n); for (auto& v : x) v = dv(rv); return x; };
+
+        // 8a. launch_vision_add_pos_and_cls (non-square grid 6x10 from 32x32, D=64)
+        {
+            const int G = 32, hp = 6, wp = 10, D = 64, n_seq = hp * wp + 1;
+            const auto cls = rand_f32(D), pos = rand_f32(static_cast<size_t>(G) * G * D);
+            const auto patch_in = rand_f32(static_cast<size_t>(hp) * wp * D);
+            std::vector<float> hid(static_cast<size_t>(n_seq) * D, 0.0f);
+            std::copy(patch_in.begin(), patch_in.end(), hid.begin() + D);
+
+            std::vector<float> ref = hid;
+            for (int d = 0; d < D; ++d) ref[d] = cls[d];
+            for (int py = 0; py < hp; ++py) {
+                for (int px = 0; px < wp; ++px) {
+                    const float sy = (py + 0.5f) * G / hp - 0.5f;
+                    const float sx = (px + 0.5f) * G / wp - 0.5f;
+                    const float fy = std::floor(sy), fx = std::floor(sx);
+                    const float wy0 = std::max(0.0f, 1.0f - (sy - fy)), wy1 = std::max(0.0f, sy - fy);
+                    const float wx0 = std::max(0.0f, 1.0f - (sx - fx)), wx1 = std::max(0.0f, sx - fx);
+                    const int iy0 = std::max(0, std::min(G - 1, static_cast<int>(fy)));
+                    const int iy1 = std::max(0, std::min(G - 1, static_cast<int>(fy) + 1));
+                    const int ix0 = std::max(0, std::min(G - 1, static_cast<int>(fx)));
+                    const int ix1 = std::max(0, std::min(G - 1, static_cast<int>(fx) + 1));
+                    const int row = 1 + py * wp + px;
+                    for (int d = 0; d < D; ++d) {
+                        const float pe = wy0 * wx0 * pos[(iy0 * G + ix0) * D + d] +
+                                         wy0 * wx1 * pos[(iy0 * G + ix1) * D + d] +
+                                         wy1 * wx0 * pos[(iy1 * G + ix0) * D + d] +
+                                         wy1 * wx1 * pos[(iy1 * G + ix1) * D + d];
+                        ref[static_cast<size_t>(row) * D + d] += pe;
+                    }
+                }
+            }
+            float *dh = dev_upload(hid), *dc = dev_upload(cls), *dp = dev_upload(pos);
+            cuda::launch_vision_add_pos_and_cls(dh, dc, dp, G, hp, wp, D, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got = dev_download(dh, ref.size());
+            const float err = max_abs_diff(ref, got);
+            printf("[Test vision add_pos_and_cls 6x10<-32x32] max_abs=%.2e %s\n", err, pass_fail(err < 1e-5f));
+            cudaFree(dh); cudaFree(dc); cudaFree(dp);
+        }
+
+        // 8b. launch_vision_layernorm_f32 (in-place) & f16
+        {
+            const int N = 17, D = 1024;
+            const float eps = 1e-5f;
+            const auto x = rand_f32(N * D), w = rand_f32(D), b = rand_f32(D);
+            std::vector<float> ref(N * D);
+            for (int r = 0; r < N; ++r) {
+                double s = 0.0, s2 = 0.0;
+                for (int d = 0; d < D; ++d) { s += x[r * D + d]; s2 += double(x[r * D + d]) * x[r * D + d]; }
+                const double mean = s / D;
+                const double inv = 1.0 / std::sqrt(std::max(0.0, s2 / D - mean * mean) + eps);
+                for (int d = 0; d < D; ++d) ref[r * D + d] = static_cast<float>((x[r * D + d] - mean) * inv * w[d] + b[d]);
+            }
+            float *dx = dev_upload(x), *dw = dev_upload(w), *db = dev_upload(b);
+            half* dh = nullptr;
+            CUDA_CHECK(cudaMalloc(&dh, N * D * sizeof(half)));
+            cuda::launch_vision_layernorm_f16(dx, dw, db, dh, N, D, eps, 0);
+            cuda::launch_vision_layernorm_f32(dx, dw, db, dx, N, D, eps, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got32 = dev_download(dx, N * D);
+            const auto h16 = dev_download(reinterpret_cast<uint16_t*>(dh), N * D);
+            std::vector<float> got16(N * D);
+            for (size_t i = 0; i < got16.size(); ++i) got16[i] = __half2float(__ushort_as_half(h16[i]));
+            const float e32 = max_abs_diff(ref, got32), e16 = max_abs_diff(ref, got16);
+            printf("[Test vision layernorm] f32_inplace=%.2e f16=%.2e %s\n", e32, e16, pass_fail(e32 < 1e-5f && e16 < 3e-3f));
+            cudaFree(dx); cudaFree(dw); cudaFree(db); cudaFree(dh);
+        }
+
+        // 8c. launch_vision_qkv_bias_rope2d_split + launch_vision_flash_attn_f16 (N=65, H=16, hd=64)
+        {
+            const int hp = 8, wp = 8, n_seq = hp * wp + 1, H = 16, hd = 64, D = H * hd;
+            const float rope_theta = 10000.0f;
+            const auto qkv = rand_f32(static_cast<size_t>(n_seq) * 3 * D);
+            const auto bqkv = rand_f32(3 * D);
+            std::vector<float> q_ref(n_seq * D), k_ref(n_seq * D), v_ref(n_seq * D);
+            for (int t = 0; t < n_seq; ++t) {
+                const float pos_w = (t == 0) ? 0.0f : static_cast<float>(((t - 1) % wp) + 1);
+                const float pos_h = (t == 0) ? 0.0f : static_cast<float>(((t - 1) / wp) + 1);
+                const int quarter = hd / 4, sp = hd / 2;
+                for (int h = 0; h < H; ++h) {
+                    for (int p = 0; p < sp; ++p) {
+                        const int fidx = (p < quarter) ? p : (p - quarter);
+                        const float pos = (p < quarter) ? pos_w : pos_h;
+                        const float theta = pos * std::pow(rope_theta, -static_cast<float>(2 * fidx) / sp);
+                        const float c = std::cos(theta), s = std::sin(theta);
+                        const int off = h * hd + 2 * p;
+                        const size_t base = static_cast<size_t>(t) * 3 * D;
+                        const float q0 = qkv[base + off] + bqkv[off];
+                        const float q1 = qkv[base + off + 1] + bqkv[off + 1];
+                        const float k0 = qkv[base + D + off] + bqkv[D + off];
+                        const float k1 = qkv[base + D + off + 1] + bqkv[D + off + 1];
+                        q_ref[t * D + off] = __half2float(__float2half(q0 * c - q1 * s));
+                        q_ref[t * D + off + 1] = __half2float(__float2half(q1 * c + q0 * s));
+                        k_ref[t * D + off] = __half2float(__float2half(k0 * c - k1 * s));
+                        k_ref[t * D + off + 1] = __half2float(__float2half(k1 * c + k0 * s));
+                        v_ref[t * D + off] = __half2float(__float2half(qkv[base + 2 * D + off] + bqkv[2 * D + off]));
+                        v_ref[t * D + off + 1] = __half2float(__float2half(qkv[base + 2 * D + off + 1] + bqkv[2 * D + off + 1]));
+                    }
+                }
+            }
+            float *dqkv = dev_upload(qkv), *dbqkv = dev_upload(bqkv);
+            half *dq = nullptr, *dk = nullptr, *dv = nullptr, *do_h = nullptr;
+            CUDA_CHECK(cudaMalloc(&dq, n_seq * D * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&dk, n_seq * D * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&dv, n_seq * D * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&do_h, n_seq * D * sizeof(half)));
+            cuda::launch_vision_qkv_bias_rope2d_split(dqkv, dbqkv, dq, dk, dv, n_seq, wp, H, hd, rope_theta, 0);
+            cuda::launch_vision_flash_attn_f16(dq, dk, dv, do_h, n_seq, H, hd, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            auto dl16 = [&](const half* ptr, size_t n) {
+                auto u = dev_download(reinterpret_cast<const uint16_t*>(ptr), n);
+                std::vector<float> f(n);
+                for (size_t i = 0; i < n; ++i) f[i] = __half2float(__ushort_as_half(u[i]));
+                return f;
+            };
+            const auto q_got = dl16(dq, n_seq * D);
+            const auto k_got = dl16(dk, n_seq * D);
+            const auto v_got = dl16(dv, n_seq * D);
+            const auto a_got = dl16(do_h, n_seq * D);
+
+            std::vector<float> a_ref(n_seq * D, 0.0f);
+            const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+            for (int h = 0; h < H; ++h) {
+                for (int qi = 0; qi < n_seq; ++qi) {
+                    std::vector<float> sc(n_seq);
+                    float mx = -1e30f;
+                    for (int kj = 0; kj < n_seq; ++kj) {
+                        double dot = 0.0;
+                        for (int d = 0; d < hd; ++d) dot += q_ref[qi * D + h * hd + d] * k_ref[kj * D + h * hd + d];
+                        sc[kj] = static_cast<float>(dot * scale);
+                        mx = std::max(mx, sc[kj]);
+                    }
+                    double sumw = 0.0;
+                    for (int kj = 0; kj < n_seq; ++kj) { sc[kj] = std::exp(sc[kj] - mx); sumw += sc[kj]; }
+                    for (int d = 0; d < hd; ++d) {
+                        double acc = 0.0;
+                        for (int kj = 0; kj < n_seq; ++kj) acc += sc[kj] * v_ref[kj * D + h * hd + d];
+                        a_ref[qi * D + h * hd + d] = static_cast<float>(acc / sumw);
+                    }
+                }
+            }
+            const float eq = max_abs_diff(q_ref, q_got), ek = max_abs_diff(k_ref, k_got), ea = max_abs_diff(a_ref, a_got);
+            (void)v_got;
+            printf("[Test vision 2D-RoPE + bidirectional flash_attn N=%d] rope_err=%.2e attn_err=%.2e %s\n",
+                   n_seq, std::max(eq, ek), ea, pass_fail(eq < 2e-3f && ek < 2e-3f && ea < 2e-3f));
+            cudaFree(dqkv); cudaFree(dbqkv); cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(do_h);
+        }
+
+        // 8d. launch_vision_bias_gelu_f16 & launch_vision_spatial_merge_f16
+        {
+            const int rows = 2, cols = 3, merge = 2, D = 16;
+            const int hp = rows * merge, wp = cols * merge, n_seq = hp * wp + 1, n_tok = rows * cols;
+            const auto hid = rand_f32(n_seq * D), bias = rand_f32(D);
+            float* dhid = dev_upload(hid);
+            float* dbias = dev_upload(bias);
+            half *dmrg = nullptr, *dgelu = nullptr;
+            CUDA_CHECK(cudaMalloc(&dmrg, n_tok * merge * merge * D * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&dgelu, n_seq * D * sizeof(half)));
+            cuda::launch_vision_spatial_merge_f16(dhid, dmrg, rows, cols, merge, D, 0);
+            cuda::launch_vision_bias_gelu_f16(dhid, dbias, dgelu, n_seq, D, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            auto m_raw = dev_download(reinterpret_cast<uint16_t*>(dmrg), n_tok * merge * merge * D);
+            auto g_raw = dev_download(reinterpret_cast<uint16_t*>(dgelu), n_seq * D);
+            bool ok = true;
+            for (int by = 0; by < rows; ++by) {
+                for (int bx = 0; bx < cols; ++bx) {
+                    const int tok = by * cols + bx;
+                    for (int ir = 0; ir < merge; ++ir) {
+                        for (int ic = 0; ic < merge; ++ic) {
+                            const int src_row = 1 + (by * merge + ir) * wp + (bx * merge + ic);
+                            for (int d = 0; d < D; ++d) {
+                                const float want = __half2float(__float2half(hid[src_row * D + d]));
+                                const float got = __half2float(__ushort_as_half(m_raw[(tok * merge * merge + ir * merge + ic) * D + d]));
+                                ok &= (want == got);
+                            }
+                        }
+                    }
+                }
+            }
+            for (int r = 0; r < n_seq; ++r) {
+                for (int d = 0; d < D; ++d) {
+                    const float v = hid[r * D + d] + bias[d];
+                    const float want = 0.5f * v * (1.0f + std::erff(v * 0.70710678118654752440f));
+                    const float got = __half2float(__ushort_as_half(g_raw[r * D + d]));
+                    ok &= (std::fabs(want - got) < 2e-3f);
+                }
+            }
+            printf("[Test vision spatial_merge + bias_gelu_f16] ok=%d %s\n", (int)ok, pass_fail(ok));
+            cudaFree(dhid); cudaFree(dbias); cudaFree(dmrg); cudaFree(dgelu);
+        }
+
+        // 8e. Real mmproj-F16.gguf smoke encode
+        {
+            const char* vp = std::getenv("INKLING_TEST_MMPROJ");
+            const std::string mmproj_path = vp ? vp : "/home/ryota/models/Inkling-2-Mini/mmproj-F16.gguf";
+            if (!std::ifstream(mmproj_path).good()) {
+                printf("[Test mmproj smoke encode] SKIP (no file at %s)\n", mmproj_path.c_str());
+            } else {
+                InklingVision vis(mmproj_path, 2304);
+                DecodedImage di;
+                di.width = 320;
+                di.height = 240;
+                di.rgb.assign(static_cast<size_t>(di.width) * di.height * 3, 255);
+                for (int y = 40; y < 200; ++y) {
+                    for (int x = 80; x < 240; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * di.width + x) * 3;
+                        di.rgb[idx] = 220; di.rgb[idx + 1] = 20; di.rgb[idx + 2] = 20;
+                    }
+                }
+                const EncodedImage enc = vis.encode(di);
+                bool finite = enc.rows == 6 && enc.cols == 8 && enc.n_tokens == 48 && enc.hidden_dim == 2304 &&
+                              enc.embeds.size() == 48ULL * 2304;
+                double sq = 0.0;
+                for (float v : enc.embeds) {
+                    finite &= std::isfinite(v);
+                    sq += double(v) * v;
+                }
+                printf("[Test mmproj smoke encode 320x240 -> %dx%d] finite=%d l2=%.2f %s\n",
+                       enc.n_tokens, enc.hidden_dim, (int)finite, std::sqrt(sq), pass_fail(finite && sq > 1.0));
+            }
+        }
+    }
+
     printf("[Stage 3B tests] %s (%d failed)\n", g_new_fail == 0 ? "ALL PASS" : "FAILURES", g_new_fail);
     return g_new_fail == 0 ? 0 : 1;
 }

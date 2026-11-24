@@ -175,6 +175,11 @@ InklingTokenizer InklingTokenizer::from_gguf(const GGUFFile& gguf) {
 
     tok.eos_id_ = static_cast<int32_t>(gguf.get_i64("tokenizer.ggml.eos_token_id", 200006));
     tok.eot_id_ = static_cast<int32_t>(gguf.get_i64("tokenizer.ggml.eot_token_id", tok.eos_id_));
+    if (auto it = tok.special_to_id_.find("<|unused_200054|>"); it != tok.special_to_id_.end()) {
+        tok.image_token_id_ = it->second;
+    } else if (auto it2 = tok.token_to_id_.find("<|unused_200054|>"); it2 != tok.token_to_id_.end()) {
+        tok.image_token_id_ = it2->second;
+    }
     return tok;
 }
 
@@ -465,8 +470,13 @@ std::string InklingTokenizer::format_chat(const std::vector<ChatMessage>& messag
     return format_chat(messages, opt);
 }
 
-std::string InklingTokenizer::format_chat(const std::vector<ChatMessage>& messages, const ChatFormatOptions& opt) const {
-    std::ostringstream os;
+namespace {
+
+template <typename ImageCb>
+void render_chat_impl(const std::vector<ChatMessage>& messages,
+                      const ChatFormatOptions& opt,
+                      std::ostringstream& os,
+                      ImageCb&& on_image) {
     bool effort_emitted = false;
 
     auto emit_effort = [&]() {
@@ -521,8 +531,23 @@ std::string InklingTokenizer::format_chat(const std::vector<ChatMessage>& messag
         if (assistant && !msg.reasoning_content.empty()) {
             os << rtok << "<|content_thinking|>" << msg.reasoning_content << "<|end_message|>";
         }
-        if (msg.content_is_parts) {
-            for (const auto& part : msg.content_parts) os << rtok << "<|content_text|>" << part << "<|end_message|>";
+        if (msg.content_is_parts || !msg.parts.empty()) {
+            if (!msg.parts.empty()) {
+                for (const auto& part : msg.parts) {
+                    if (part.type == ChatContentPart::Type::Image) {
+                        if (msg.role != "user" && msg.role != "tool") {
+                            throw std::runtime_error("Image content is only supported for user and tool messages");
+                        }
+                        on_image(part.image_index, rtok);
+                    } else {
+                        os << rtok << "<|content_text|>" << part.text << "<|end_message|>";
+                    }
+                }
+            } else {
+                for (const auto& part : msg.content_parts) {
+                    os << rtok << "<|content_text|>" << part << "<|end_message|>";
+                }
+            }
         } else if (!msg.content_null &&
                    (!msg.content.empty() || !(assistant && (!msg.tool_calls.empty() || !msg.reasoning_content.empty())))) {
             os << rtok << "<|content_text|>" << msg.content << "<|end_message|>";
@@ -544,7 +569,50 @@ std::string InklingTokenizer::format_chat(const std::vector<ChatMessage>& messag
     if (opt.add_generation_prompt) {
         os << "<|message_model|>";
     }
+}
+
+} // namespace
+
+std::string InklingTokenizer::format_chat(const std::vector<ChatMessage>& messages, const ChatFormatOptions& opt) const {
+    std::ostringstream os;
+    render_chat_impl(messages, opt, os, [&](int, const std::string& rtok) {
+        os << rtok << "<|content_image|><|unused_200054|><|end_message|>";
+    });
     return os.str();
+}
+
+void InklingTokenizer::encode_chat_multimodal(const std::vector<ChatMessage>& messages,
+                                              const ChatFormatOptions& opt,
+                                              const std::vector<int>& image_token_counts,
+                                              std::vector<int32_t>& out_tokens,
+                                              std::vector<int>& out_image_offsets) const {
+    out_tokens.clear();
+    out_image_offsets.assign(image_token_counts.size(), -1);
+    std::ostringstream os;
+    auto flush = [&]() {
+        const std::string s = os.str();
+        if (!s.empty()) {
+            auto ids = encode(s);
+            out_tokens.insert(out_tokens.end(), ids.begin(), ids.end());
+            os.str("");
+            os.clear();
+        }
+    };
+    render_chat_impl(messages, opt, os, [&](int image_idx, const std::string& rtok) {
+        if (image_idx < 0 || static_cast<size_t>(image_idx) >= image_token_counts.size()) {
+            throw std::runtime_error("encode_chat_multimodal: image index out of range");
+        }
+        os << rtok << "<|content_image|>";
+        flush();
+        out_image_offsets[image_idx] = static_cast<int>(out_tokens.size());
+        const int count = image_token_counts[image_idx];
+        if (count < 0) {
+            throw std::runtime_error("encode_chat_multimodal: negative image token count");
+        }
+        out_tokens.insert(out_tokens.end(), static_cast<size_t>(count), image_token_id_);
+        os << "<|end_message|>";
+    });
+    flush();
 }
 
 } // namespace inkling

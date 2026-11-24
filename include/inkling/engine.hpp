@@ -64,13 +64,33 @@ private:
     size_t n_ = 0;
 };
 
+struct EmbedOverride {
+    int offset = 0;               // starting token index in the tokens passed to prefill
+    int n_tokens = 0;             // number of tokens to overwrite
+    const float* embeds = nullptr; // host [n_tokens, n_embd] float32
+};
+
+struct ImageSpanTag {
+    int offset = 0;
+    int n_tokens = 0;
+    uint64_t hash0 = 0;
+    uint64_t hash1 = 0;
+    bool operator==(const ImageSpanTag& o) const {
+        return offset == o.offset && n_tokens == o.n_tokens && hash0 == o.hash0 && hash1 == o.hash1;
+    }
+};
+
 struct PrefixCheckpoint {
     std::vector<int32_t> tokens;
+    std::vector<ImageSpanTag> image_tags; // vision spans overlapping [0, tokens.size())
     KVCacheType kv_type = KVCacheType::F16; // row format of kv (restore refuses a mismatch)
     PinnedBytes kv;    // per layer: K rows then V rows of the stored positions, in position order
     PinnedBytes conv;  // the whole short-conv slab
     PinnedBytes draft; // DSpark context K/V + extra feature (empty without a draft model)
-    size_t bytes() const { return tokens.size() * sizeof(int32_t) + kv.size() + conv.size() + draft.size(); }
+    size_t bytes() const {
+        return tokens.size() * sizeof(int32_t) + image_tags.size() * sizeof(ImageSpanTag) +
+               kv.size() + conv.size() + draft.size();
+    }
 };
 
 struct StepTiming {
@@ -107,6 +127,13 @@ public:
                  std::vector<float>* last_logits_host = nullptr,
                  std::vector<float>* all_logits_host = nullptr);
 
+    // Multimodal prefill: runs tok_embd + tok_norm on all tokens, then overwrites each EmbedOverride span in
+    // d_embd_out_ directly (skipping tok_norm, matching Inkling2Model's masked_scatter after embed_norm).
+    void prefill_multimodal(const std::vector<int32_t>& tokens,
+                            const std::vector<EmbedOverride>& overrides,
+                            std::vector<float>* last_logits_host = nullptr,
+                            std::vector<float>* all_logits_host = nullptr);
+
     // Run B=1 decode for `token`, advance position by 1, and sample next token on GPU.
     // Reads GPU-side sampled token back to host (uses single CUDA Graph per KV bucket when enabled).
     int32_t decode_step(int32_t token, const SamplerParams& sampler = {},
@@ -141,7 +168,8 @@ public:
     void reset_slot(int slot);
     void prefill_slot(int slot, const std::vector<int32_t>& tokens, std::vector<float>* last_logits_host = nullptr);
     // Prefill n_tokens more tokens of one slot (chunks of different slots may be interleaved with decode_batch).
-    void prefill_slot_chunk(int slot, const int32_t* tokens, int n_tokens, std::vector<float>* last_logits_host = nullptr);
+    void prefill_slot_chunk(int slot, const int32_t* tokens, int n_tokens, std::vector<float>* last_logits_host = nullptr,
+                            const std::vector<EmbedOverride>* overrides = nullptr);
     // One decode step for every listed slot (distinct): feeds tokens[b] at slot_pos(slots[b]), samples the next
     // token on the GPU with samplers[b] and advances each slot by 1. Each row is computed with the per-token
     // arithmetic of decode_step (bitwise equal for up to 16 rows; larger batches may take batched GEMM routes).
@@ -350,6 +378,17 @@ private:
     int kv_bucket_for_pos(int pos) const;
     int max_ctx_hint_for_bucket(int bucket) const;
     int max_policy_splits() const; // grid splits of the per-position policy launches
+
+    struct ChunkEmbedOverride {
+        int dst_row = 0;
+        int n_tokens = 0;
+        const float* embeds = nullptr;
+    };
+    std::vector<ChunkEmbedOverride> chunk_overrides_;
+    void forward_batch_impl(const int32_t* tokens, size_t n_tok,
+                            const std::vector<EmbedOverride>* overrides,
+                            std::vector<float>* all_logits_host,
+                            bool only_last_logits);
 
     void run_forward_internal(int64_t B, int max_ctx_hint, const SamplerParams* decode_sampler,
                               bool compute_logits, bool only_last_logits);

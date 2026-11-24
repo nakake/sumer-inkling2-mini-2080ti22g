@@ -4,6 +4,7 @@
 // Needs the model GGUF for the real tokenizer: argv[1] or $INKLING_MODEL (no GPU use).
 
 #include "inkling/gguf.hpp"
+#include "inkling/image_decode.hpp"
 #include "inkling/json.hpp"
 #include "inkling/json_grammar.hpp"
 #include "inkling/openai_api.hpp"
@@ -752,6 +753,254 @@ void test_chunked_trailers() {
         check(st == ChunkedDecoder::Status::TooLarge, "endless trailer lines -> too large");
     }
 }
+
+std::string encode_base64_test(const std::vector<uint8_t>& in) {
+    static const char* kTab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < in.size(); i += 3) {
+        uint32_t v = static_cast<uint32_t>(in[i]) << 16;
+        if (i + 1 < in.size()) v |= static_cast<uint32_t>(in[i + 1]) << 8;
+        if (i + 2 < in.size()) v |= static_cast<uint32_t>(in[i + 2]);
+        out.push_back(kTab[(v >> 18) & 0x3F]);
+        out.push_back(kTab[(v >> 12) & 0x3F]);
+        out.push_back(i + 1 < in.size() ? kTab[(v >> 6) & 0x3F] : '=');
+        out.push_back(i + 2 < in.size() ? kTab[v & 0x3F] : '=');
+    }
+    return out;
+}
+
+std::vector<uint8_t> make_rgba_png(int w, int h, const std::vector<uint8_t>& rgba) {
+    auto push_be32 = [](std::vector<uint8_t>& dst, uint32_t v) {
+        dst.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        dst.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+        dst.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        dst.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+    auto crc32_fn = [](const uint8_t* p, size_t n) -> uint32_t {
+        uint32_t crc = 0xFFFFFFFFu;
+        for (size_t i = 0; i < n; ++i) {
+            crc ^= p[i];
+            for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (-(crc & 1u)));
+        }
+        return ~crc;
+    };
+    auto add_chunk = [&](std::vector<uint8_t>& dst, const char type[4], const std::vector<uint8_t>& data) {
+        push_be32(dst, static_cast<uint32_t>(data.size()));
+        const size_t tpos = dst.size();
+        dst.insert(dst.end(), type, type + 4);
+        dst.insert(dst.end(), data.begin(), data.end());
+        const uint32_t crc = crc32_fn(dst.data() + tpos, 4 + data.size());
+        push_be32(dst, crc);
+    };
+
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    std::vector<uint8_t> ihdr;
+    push_be32(ihdr, static_cast<uint32_t>(w));
+    push_be32(ihdr, static_cast<uint32_t>(h));
+    ihdr.push_back(8); ihdr.push_back(6); ihdr.push_back(0); ihdr.push_back(0); ihdr.push_back(0);
+    add_chunk(png, "IHDR", ihdr);
+
+    std::vector<uint8_t> raw;
+    raw.reserve(static_cast<size_t>(h) * (1 + w * 4));
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0);
+        raw.insert(raw.end(), rgba.begin() + static_cast<ptrdiff_t>(y * w * 4),
+                   rgba.begin() + static_cast<ptrdiff_t>((y + 1) * w * 4));
+    }
+    uint32_t s1 = 1, s2 = 0;
+    for (uint8_t v : raw) { s1 = (s1 + v) % 65521u; s2 = (s2 + s1) % 65521u; }
+    const uint32_t adler = (s2 << 16) | s1;
+    std::vector<uint8_t> zlib = {0x78, 0x01, 0x01};
+    const uint16_t len = static_cast<uint16_t>(raw.size());
+    const uint16_t nlen = static_cast<uint16_t>(~len);
+    zlib.push_back(static_cast<uint8_t>(len & 0xFF));
+    zlib.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+    zlib.push_back(static_cast<uint8_t>(nlen & 0xFF));
+    zlib.push_back(static_cast<uint8_t>((nlen >> 8) & 0xFF));
+    zlib.insert(zlib.end(), raw.begin(), raw.end());
+    push_be32(zlib, adler);
+    add_chunk(png, "IDAT", zlib);
+    add_chunk(png, "IEND", {});
+    return png;
+}
+
+float f16_bits_to_f32_test(uint16_t h) {
+    uint32_t sign = (h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) bits = sign;
+        else {
+            exp = 1;
+            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
+            bits = sign | ((exp + 112u) << 23) | ((mant & 0x3FFu) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+void test_vision_api_and_image_decode(const InklingTokenizer& tok) {
+    std::printf("[vision_api & image_decode]\n");
+
+    // 1. Base64 & data URI validation
+    {
+        const std::vector<uint8_t> sample = {0x00, 0x12, 0x34, 0xAB, 0xFF};
+        const std::string b64 = encode_base64_test(sample);
+        check(decode_base64(b64) == sample, "base64 roundtrip");
+        check(decode_base64(" " + b64.substr(0, 4) + "\n" + b64.substr(4) + "\r\n") == sample, "base64 skips ASCII ws");
+        auto throws_rt = [](auto&& fn) {
+            try { fn(); return false; } catch (const std::exception&) { return true; }
+        };
+        check(throws_rt([&] { decode_base64("abc"); }), "bad base64 length rejected");
+        check(throws_rt([&] { decode_base64("ab$d"); }), "bad base64 char rejected");
+        check(throws_rt([&] { decode_base64("Zg==AAAA"); }), "data after padding rejected");
+        check(throws_rt([&] { decode_base64(b64, 3); }), "base64 max_bytes limit enforced");
+        check(throws_rt([&] { parse_image_data_uri("https://example.com/a.png"); }), "http URL rejected");
+        check(throws_rt([&] { parse_image_data_uri("file:///etc/passwd"); }), "file URL rejected");
+        check(throws_rt([&] { parse_image_data_uri("data:text/plain;base64,SGVsbG8="); }), "non-image data URI rejected");
+        check(throws_rt([&] { parse_image_data_uri("data:image/png,raw"); }), "non-base64 data URI rejected");
+        check(parse_image_data_uri("data:image/png;base64," + b64) == sample, "valid data:image/png;base64 accepted");
+    }
+
+    // 2. PNG RGBA decode + Inkling 2 exact 8x8 checkerboard compositing (204 / 153)
+    const int w = 10, h = 10;
+    std::vector<uint8_t> rgba(w * h * 4, 0);
+    // (0, 0): alpha = 0, cell (0/8 + 0/8) % 2 == 0 -> bg 204
+    rgba[0] = 50; rgba[1] = 100; rgba[2] = 200; rgba[3] = 0;
+    // (8, 0): alpha = 0, cell (0/8 + 8/8) % 2 == 1 -> bg 153
+    rgba[(0 * w + 8) * 4 + 3] = 0;
+    // (9, 9): alpha = 128, col=(100,20,255), cell (1 + 1) % 2 == 0 -> bg 204
+    const size_t p99 = (9 * w + 9) * 4;
+    rgba[p99 + 0] = 100; rgba[p99 + 1] = 20; rgba[p99 + 2] = 255; rgba[p99 + 3] = 128;
+    // (1, 1): opaque (200, 10, 0, 255)
+    const size_t p11 = (1 * w + 1) * 4;
+    rgba[p11 + 0] = 200; rgba[p11 + 1] = 10; rgba[p11 + 2] = 0; rgba[p11 + 3] = 255;
+
+    const std::vector<uint8_t> png = make_rgba_png(w, h, rgba);
+    const DecodedImage img = decode_image_bytes(png.data(), png.size());
+    check(img.width == w && img.height == h && img.rgb.size() == size_t(w * h * 3), "PNG decode dimensions");
+    check(img.rgb[0] == 204 && img.rgb[1] == 204 && img.rgb[2] == 204, "checkerboard cell (0,0) transparent -> 204");
+    check(img.rgb[(0 * w + 8) * 3] == 153 && img.rgb[(0 * w + 8) * 3 + 1] == 153, "checkerboard cell (8,0) transparent -> 153");
+    const uint8_t r99 = static_cast<uint8_t>((100 * 128 + 204 * 127 + 127) / 255);
+    const uint8_t g99 = static_cast<uint8_t>((20 * 128 + 204 * 127 + 127) / 255);
+    const uint8_t b99 = static_cast<uint8_t>((255 * 128 + 204 * 127 + 127) / 255);
+    check(img.rgb[(9 * w + 9) * 3 + 0] == r99 && img.rgb[(9 * w + 9) * 3 + 1] == g99 && img.rgb[(9 * w + 9) * 3 + 2] == b99,
+          "semi-transparent alpha compositing matches formula");
+    check(img.rgb[(1 * w + 1) * 3 + 0] == 200 && img.rgb[(1 * w + 1) * 3 + 1] == 10 && img.rgb[(1 * w + 1) * 3 + 2] == 0,
+          "opaque pixel exact identity");
+
+    // Pre-decode image bomb check (fake PNG IHDR with 50000 x 50000 must fail before OOM)
+    {
+        std::vector<uint8_t> bomb = png;
+        // Patch width/height in IHDR (bytes 16..23) and recompute IHDR CRC
+        auto wr_be32 = [&](size_t off, uint32_t v) {
+            bomb[off] = static_cast<uint8_t>(v >> 24);
+            bomb[off + 1] = static_cast<uint8_t>(v >> 16);
+            bomb[off + 2] = static_cast<uint8_t>(v >> 8);
+            bomb[off + 3] = static_cast<uint8_t>(v);
+        };
+        wr_be32(16, 50000);
+        wr_be32(20, 50000);
+        uint32_t crc = 0xFFFFFFFFu;
+        for (size_t i = 12; i < 29; ++i) {
+            crc ^= bomb[i];
+            for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (-(crc & 1u)));
+        }
+        wr_be32(29, ~crc);
+        bool threw = false;
+        try { decode_image_bytes(bomb.data(), bomb.size()); } catch (const std::exception&) { threw = true; }
+        check(threw, "oversized image header rejected before allocation");
+    }
+
+    // Hash distinguishes different images of identical size
+    {
+        std::vector<uint8_t> rgba2 = rgba;
+        rgba2[p11 + 0] = 201;
+        const std::vector<uint8_t> png2 = make_rgba_png(w, h, rgba2);
+        const DecodedImage img2 = decode_image_bytes(png2.data(), png2.size());
+        check(img.hash0 != img2.hash0 || img.hash1 != img2.hash1, "image hashes differ for distinct pixel content");
+    }
+
+    // 3. Patch extraction: padding -1.0f, normalization (x/255 - 0.5)/0.5, CHW order
+    {
+        const float mean[3] = {0.5f, 0.5f, 0.5f}, stdf[3] = {0.5f, 0.5f, 0.5f};
+        const VisionGrid vg = compute_vision_grid(w, h, 20, 2);
+        check(vg.rows == 1 && vg.cols == 1 && vg.n_tokens == 1 && vg.hp == 2 && vg.wp == 2 && vg.n_patches == 4,
+              "10x10 image -> 1x1 token = 2x2 patches");
+        const auto patches = extract_vision_patches_f16(img, 20, 2, mean, stdf);
+        check(patches.size() == 4ULL * 3 * 20 * 20, "patch buffer size");
+        // Patch 0 pixel (ky=1, kx=1), channel 0 -> R=200
+        const float r11 = f16_bits_to_f32_test(patches[0 * 20 * 20 + 1 * 20 + 1]);
+        const float want_r11 = (200.0f / 255.0f - 0.5f) / 0.5f;
+        check(std::fabs(r11 - want_r11) < 2e-3f, "interior CHW patch R pixel normalized");
+        // Patch 0 pixel (ky=15, kx=5) is padded right/bottom (-1.0 on [0, 255] scale -> (-1/255 - 0.5)/0.5)
+        const float pad_v = f16_bits_to_f32_test(patches[1 * 20 * 20 + 15 * 20 + 5]);
+        const float want_pad = (-1.0f / 255.0f - 0.5f) / 0.5f;
+        check(std::fabs(pad_v - want_pad) < 2e-3f, "padded pixel uses -1.0 fill value on [0,255] scale");
+    }
+
+    // 4. OpenAI API chat request parsing + encode_chat_multimodal
+    {
+        const std::string data_uri = "data:image/png;base64," + encode_base64_test(png);
+        const std::string req_json =
+            R"({"messages":[{"role":"user","content":[)"
+            R"({"type":"image_url","image_url":{"url":)" + jstr(data_uri) + R"(}},)"
+            R"({"type":"text","text":"say <|unused_200054|> please"})"
+            R"(]}]})";
+        const Json parsed = parse_json(req_json);
+        check(expect_status([&] { parse_chat_request(parsed, false); }) == 400,
+              "vision request rejected when vision disabled");
+        ChatRequest cr = parse_chat_request(parsed, true);
+        check(cr.images.size() == 1 && cr.images[0] == png, "image_url data URI decoded in ChatRequest");
+        check_eq(tok.format_chat(cr.messages, cr.fmt),
+                 "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+                 "<|message_user|><|content_image|><|unused_200054|><|end_message|>"
+                 "<|message_user|><|content_text|>say <|unused_200054|> please<|end_message|><|message_model|>",
+                 "format_chat renders image part identically to GGUF template");
+
+        std::vector<int32_t> toks;
+        std::vector<int> offsets;
+        tok.encode_chat_multimodal(cr.messages, cr.fmt, {7}, toks, offsets);
+        check(offsets.size() == 1 && offsets[0] > 0 && offsets[0] + 7 <= static_cast<int>(toks.size()),
+              "encode_chat_multimodal records valid image offset");
+        int img_tok_run = 0;
+        for (int k = 0; k < 7; ++k) {
+            if (toks[offsets[0] + k] == tok.image_token_id()) ++img_tok_run;
+        }
+        check(img_tok_run == 7 && toks[offsets[0] - 1] != tok.image_token_id() &&
+                  toks[offsets[0] + 7] != tok.image_token_id(),
+              "encode_chat_multimodal emits exact 7 image_token_id placeholders");
+
+        // Role enforcement: system & assistant rejected, tool allowed
+        check(expect_status([&] {
+                  parse_chat_request(parse_json(
+                      R"({"messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":)" +
+                      jstr(data_uri) + R"(}}]}]})"), true);
+              }) == 400, "system image rejected");
+        check(expect_status([&] {
+                  parse_chat_request(parse_json(
+                      R"({"messages":[{"role":"assistant","content":[{"type":"image","image":)" +
+                      jstr(data_uri) + R"(}]}]})"), true);
+              }) == 400, "assistant image rejected");
+        ChatRequest tool_cr = parse_chat_request(parse_json(
+            R"({"messages":[{"role":"tool","name":"view","content":[{"type":"input_image","image_url":)" +
+            jstr(data_uri) + R"(}]}]})"), true);
+        check(tool_cr.images.size() == 1, "tool input_image accepted");
+        check(expect_status([&] {
+                  parse_chat_request(parse_json(
+                      R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://x.test/a.png"}}]}]})"),
+                      true);
+              }) == 400, "non-data URL rejected");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -771,6 +1020,7 @@ int main(int argc, char** argv) {
     test_grammar_schema_edges(tok);
     test_http_framing();
     test_chunked_trailers();
+    test_vision_api_and_image_decode(tok);
 
     std::printf("\ntest_server_api: %d / %d PASS\n", g_pass, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -76,6 +76,7 @@ std::string render_tool_declare(const std::vector<const Json*>& tools);
 
 struct ChatRequest {
     std::vector<ChatMessage> messages;
+    std::vector<std::vector<uint8_t>> images; // decoded raw image bytes referenced by ChatContentPart::image_index
     ChatFormatOptions fmt;
     GenParams gp;
     bool stream = false;
@@ -86,7 +87,7 @@ struct ChatRequest {
 };
 
 // Throws RequestError (400) for invalid fields. Does not create the TokenPolicy (see make_token_policy).
-ChatRequest parse_chat_request(const Json& req);
+ChatRequest parse_chat_request(const Json& req, bool vision_enabled = false);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Output processing

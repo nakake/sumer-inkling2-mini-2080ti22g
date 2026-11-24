@@ -1059,6 +1059,15 @@ void InklingEngine::run_forward_internal(
 
     cuda::launch_embedding_lookup(weights_.tok_embd, d_tokens_, d_mixed_tmp_, B, stream_);
     cuda::launch_rms_norm(d_mixed_tmp_, weights_.tok_norm, d_embd_out_, cfg.n_embd, B, cfg.f_norm_rms_eps, stream_);
+    if (!chunk_overrides_.empty()) {
+        for (const auto& ov : chunk_overrides_) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                d_embd_out_ + static_cast<size_t>(ov.dst_row) * cfg.n_embd,
+                ov.embeds,
+                static_cast<size_t>(ov.n_tokens) * cfg.n_embd * sizeof(float),
+                cudaMemcpyHostToDevice, stream_));
+        }
+    }
 
     const float* cur = d_embd_out_;
     std::vector<const float*> blocks;
@@ -1211,9 +1220,28 @@ void InklingEngine::forward_batch(
         const std::vector<int32_t>& tokens,
         std::vector<float>* all_logits_host,
         bool only_last_logits) {
-    if (tokens.empty()) return;
+    forward_batch_impl(tokens.data(), tokens.size(), nullptr, all_logits_host, only_last_logits);
+}
+
+void InklingEngine::forward_batch_impl(
+        const int32_t* tokens,
+        size_t n_tok,
+        const std::vector<EmbedOverride>* overrides,
+        std::vector<float>* all_logits_host,
+        bool only_last_logits) {
     const auto& cfg = weights_.cfg;
-    const size_t n_tok = tokens.size();
+    if (overrides) {
+        for (const auto& ov : *overrides) {
+            if (ov.offset < 0 || ov.n_tokens < 0 ||
+                static_cast<size_t>(ov.offset) + static_cast<size_t>(ov.n_tokens) > n_tok) {
+                throw std::runtime_error("prefill_multimodal: override span out of range");
+            }
+            if (ov.n_tokens > 0 && !ov.embeds) {
+                throw std::runtime_error("prefill_multimodal: null embedding pointer");
+            }
+        }
+    }
+    if (n_tok == 0) return;
 
     if (cur_pos_ + static_cast<int>(n_tok) > full_cache_len_) {
         throw std::runtime_error("Context limit exceeded (" + std::to_string(cur_pos_ + n_tok) +
@@ -1225,17 +1253,39 @@ void InklingEngine::forward_batch(
         if (!only_last_logits) all_logits_host->resize(n_tok * cfg.n_vocab_unpadded);
     }
 
+    struct OverrideGuard {
+        std::vector<ChunkEmbedOverride>& vec;
+        ~OverrideGuard() { vec.clear(); }
+    } ov_guard{chunk_overrides_};
+
     // All-token logits need one d_logits_ row per token, so those runs use logits-buffer-sized chunks.
     const int64_t chunk = (all_logits_host && !only_last_logits) ? logits_rows_ : B_max_;
     for (size_t off = 0; off < n_tok; off += chunk) {
         int64_t B = std::min<int64_t>(chunk, n_tok - off);
         bool is_last_chunk = (off + static_cast<size_t>(B) == n_tok);
-        CUDA_CHECK(cudaMemcpyAsync(d_tokens_, tokens.data() + off, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        chunk_overrides_.clear();
+        if (overrides) {
+            for (const auto& ov : *overrides) {
+                if (ov.n_tokens == 0) continue;
+                const int64_t a = std::max<int64_t>(ov.offset, static_cast<int64_t>(off));
+                const int64_t b = std::min<int64_t>(static_cast<int64_t>(ov.offset) + ov.n_tokens,
+                                                    static_cast<int64_t>(off) + B);
+                if (b > a) {
+                    chunk_overrides_.push_back({
+                        static_cast<int>(a - static_cast<int64_t>(off)),
+                        static_cast<int>(b - a),
+                        ov.embeds + static_cast<size_t>(a - ov.offset) * cfg.n_embd,
+                    });
+                }
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_tokens_, tokens + off, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         cuda::launch_fill_iota(d_pos_, cur_pos_, B, stream_);
 
         bool need_logits = (all_logits_host != nullptr) && (!only_last_logits || is_last_chunk);
         int hint = cur_pos_ + static_cast<int>(B);
         run_forward_internal(B, hint, nullptr, need_logits, only_last_logits);
+        chunk_overrides_.clear();
 
         if (need_logits) {
             if (only_last_logits) {
@@ -1263,16 +1313,25 @@ void InklingEngine::prefill(
         const std::vector<int32_t>& tokens,
         std::vector<float>* last_logits_host,
         std::vector<float>* all_logits_host) {
+    prefill_multimodal(tokens, {}, last_logits_host, all_logits_host);
+}
+
+void InklingEngine::prefill_multimodal(
+        const std::vector<int32_t>& tokens,
+        const std::vector<EmbedOverride>& overrides,
+        std::vector<float>* last_logits_host,
+        std::vector<float>* all_logits_host) {
+    const std::vector<EmbedOverride>* ov_ptr = overrides.empty() ? nullptr : &overrides;
     if (all_logits_host) {
-        forward_batch(tokens, all_logits_host, false);
+        forward_batch_impl(tokens.data(), tokens.size(), ov_ptr, all_logits_host, false);
         if (last_logits_host && !all_logits_host->empty()) {
             const int nv = weights_.cfg.n_vocab_unpadded;
             last_logits_host->assign(all_logits_host->end() - nv, all_logits_host->end());
         }
     } else if (last_logits_host) {
-        forward_batch(tokens, last_logits_host, true);
+        forward_batch_impl(tokens.data(), tokens.size(), ov_ptr, last_logits_host, true);
     } else {
-        forward_batch(tokens, nullptr, true);
+        forward_batch_impl(tokens.data(), tokens.size(), ov_ptr, nullptr, true);
     }
 }
 
@@ -1367,11 +1426,13 @@ void InklingEngine::prefill_slot(int slot, const std::vector<int32_t>& tokens, s
     prefill(tokens, last_logits_host);
 }
 
-void InklingEngine::prefill_slot_chunk(int slot, const int32_t* tokens, int n_tokens, std::vector<float>* last_logits_host) {
+void InklingEngine::prefill_slot_chunk(int slot, const int32_t* tokens, int n_tokens,
+                                       std::vector<float>* last_logits_host,
+                                       const std::vector<EmbedOverride>* overrides) {
     check_slot(slot);
     if (n_tokens <= 0) return;
     SlotScope scope(*this, slot);
-    prefill(std::vector<int32_t>(tokens, tokens + n_tokens), last_logits_host);
+    forward_batch_impl(tokens, static_cast<size_t>(n_tokens), overrides, last_logits_host, true);
 }
 
 void InklingEngine::decode_batch(const std::vector<int>& slots, const std::vector<int32_t>& tokens,

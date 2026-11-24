@@ -2,9 +2,11 @@
 #include "inkling/dspark.hpp"
 #include "inkling/engine.hpp"
 #include "inkling/gguf.hpp"
+#include "inkling/image_decode.hpp"
 #include "inkling/sampling.hpp"
 #include "inkling/server.hpp"
 #include "inkling/tokenizer.hpp"
+#include "inkling/vision.hpp"
 #include "inkling/weights.hpp"
 #include <algorithm>
 #include <chrono>
@@ -91,7 +93,9 @@ void print_usage(const char* prog) {
         "  --dspark-markov <0|1>     Markov head (0 off, 1 on)\n"
         "  --dspark-extra <0|1>      Markov joint 4th input (0 dspark feature, 1 anchor embedding)\n"
         "  --dspark-prenorm          RMS-normalize target features before fusing\n"
-        "  --dspark-embnorm          Apply target tok_norm to the anchor embedding\n",
+        "  --dspark-embnorm          Apply target tok_norm to the anchor embedding\n"
+        "  --mmproj <path>           Vision projector GGUF path (mmproj-F16.gguf)\n"
+        "  --image <path>            Input image file for multimodal run / verify-logits (repeatable)\n",
         prog);
 }
 
@@ -131,6 +135,8 @@ struct CliArgs {
     DSparkOptions dspark;
     std::string host = "127.0.0.1";
     int port = 8089;
+    std::string mmproj;
+    std::vector<std::string> images;
 };
 
 CliArgs parse_args(int argc, char** argv) {
@@ -207,9 +213,17 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--draft-probe") a.dspark.probe_interval = std::stoi(next());
         else if (k == "--host") a.host = next();
         else if (k == "--port") a.port = std::stoi(next());
+        else if (k == "--mmproj") a.mmproj = next();
+        else if (k == "--image") a.images.push_back(next());
         else throw std::runtime_error("Unknown option: " + k);
     }
     if (a.model.empty()) throw std::runtime_error("--model is required");
+    if (!a.images.empty() && a.mmproj.empty()) {
+        throw std::runtime_error("--image requires --mmproj <path>");
+    }
+    if (!a.images.empty() && !a.raw_tokens.empty()) {
+        throw std::runtime_error("--image cannot be combined with --raw-tokens");
+    }
     if (a.max_batch < 1 || a.max_batch > InklingEngine::kMaxBatch) {
         throw std::runtime_error("--max-batch must be in [1, " + std::to_string(InklingEngine::kMaxBatch) + "]");
     }
@@ -538,6 +552,16 @@ int main(int argc, char** argv) {
         }
 
         LoadedModel m = load_model(args.model, args);
+        std::unique_ptr<InklingVision> vision;
+        if (!args.mmproj.empty()) {
+            auto tv0 = std::chrono::steady_clock::now();
+            vision = std::make_unique<InklingVision>(args.mmproj, m.cfg.n_embd);
+            double vms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            if (!args.quiet) {
+                std::printf("[Vision] %s (%.1f ms, VRAM=%.1f MiB)\n",
+                            vision->config().summary().c_str(), vms, vision->vram_bytes() / (1024.0 * 1024.0));
+            }
+        }
         size_t free0 = 0, total0 = 0;
         cudaMemGetInfo(&free0, &total0);
         InklingEngine engine(m.weights, make_engine_opts(args));
@@ -573,15 +597,69 @@ int main(int argc, char** argv) {
                 draft = std::make_unique<DSparkDraft>(args.draft_model, engine, args.dspark);
                 if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
             }
-            return inkling::run_http_server(engine, m.tok, mname, args.port, args.host, draft.get(), args.prefix_cache_slots);
+            return inkling::run_http_server(engine, m.tok, mname, args.port, args.host, draft.get(),
+                                            args.prefix_cache_slots, vision.get());
         }
 
+        auto prepare_prompt = [&](std::vector<int32_t>& prompt_toks,
+                                  std::vector<EncodedImage>& enc_imgs,
+                                  std::vector<EmbedOverride>& ovs) {
+            if (args.images.empty()) {
+                std::string full_prompt = args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt;
+                prompt_toks = args.raw_tokens.empty() ? m.tok.encode(full_prompt) : parse_csv_tokens(args.raw_tokens);
+                return;
+            }
+            std::vector<int> counts;
+            counts.reserve(args.images.size());
+            enc_imgs.reserve(args.images.size());
+            for (size_t i = 0; i < args.images.size(); ++i) {
+                DecodedImage di = load_image_file(args.images[i]);
+                auto te0 = std::chrono::steady_clock::now();
+                EncodedImage ei = vision->encode(di);
+                double ems = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+                if (!args.quiet) {
+                    std::printf("[Vision] image #%zu (%dx%d -> %dx%d = %d tokens, %.1f ms)\n",
+                                i, di.width, di.height, ei.rows, ei.cols, ei.n_tokens, ems);
+                }
+                counts.push_back(ei.n_tokens);
+                enc_imgs.push_back(std::move(ei));
+            }
+            ChatMessage cm;
+            cm.role = "user";
+            cm.content_is_parts = true;
+            // Support optional `<image>` placeholders in --prompt; remaining images precede remaining text.
+            size_t img_used = 0;
+            size_t pos = 0;
+            while (img_used < args.images.size()) {
+                size_t found = args.prompt.find("<image>", pos);
+                if (found == std::string::npos) break;
+                if (found > pos) {
+                    cm.parts.push_back({ChatContentPart::Type::Text, args.prompt.substr(pos, found - pos), -1});
+                }
+                cm.parts.push_back({ChatContentPart::Type::Image, "", static_cast<int>(img_used++)});
+                pos = found + 7;
+            }
+            while (img_used < args.images.size()) {
+                cm.parts.push_back({ChatContentPart::Type::Image, "", static_cast<int>(img_used++)});
+            }
+            if (pos < args.prompt.size()) {
+                cm.parts.push_back({ChatContentPart::Type::Text, args.prompt.substr(pos), -1});
+            }
+            std::vector<int> offsets;
+            m.tok.encode_chat_multimodal({cm}, ChatFormatOptions{}, counts, prompt_toks, offsets);
+            for (size_t i = 0; i < enc_imgs.size(); ++i) {
+                ovs.push_back({offsets[i], counts[i], enc_imgs[i].embeds.data()});
+            }
+        };
+
         if (args.mode == "verify-logits") {
-            std::vector<int32_t> prompt_toks = args.raw_tokens.empty()
-                ? m.tok.encode(args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt)
-                : parse_csv_tokens(args.raw_tokens);
+            std::vector<int32_t> prompt_toks;
+            std::vector<EncodedImage> enc_imgs;
+            std::vector<EmbedOverride> ovs;
+            prepare_prompt(prompt_toks, enc_imgs, ovs);
             std::vector<float> logits;
-            engine.prefill(prompt_toks, &logits);
+            if (ovs.empty()) engine.prefill(prompt_toks, &logits);
+            else engine.prefill_multimodal(prompt_toks, ovs, &logits);
             std::printf("[Prefill %zu tokens] top1=%d ('%s')\n",
                         prompt_toks.size(), argmax_vec(logits), m.tok.decode_token(argmax_vec(logits)).c_str());
             print_top5(logits, m.tok);
@@ -667,10 +745,10 @@ int main(int argc, char** argv) {
         }
 
         // Default: "run" interactive generation
-        std::string full_prompt = args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt;
-        std::vector<int32_t> prompt_toks = args.raw_tokens.empty()
-            ? m.tok.encode(full_prompt)
-            : parse_csv_tokens(args.raw_tokens);
+        std::vector<int32_t> prompt_toks;
+        std::vector<EncodedImage> enc_imgs;
+        std::vector<EmbedOverride> ovs;
+        prepare_prompt(prompt_toks, enc_imgs, ovs);
 
         std::unique_ptr<DSparkDraft> draft;
         if (!args.draft_model.empty()) {
@@ -683,7 +761,8 @@ int main(int argc, char** argv) {
 
         std::vector<float> logits;
         auto tp0 = std::chrono::steady_clock::now();
-        engine.prefill(prompt_toks, &logits);
+        if (ovs.empty()) engine.prefill(prompt_toks, &logits);
+        else engine.prefill_multimodal(prompt_toks, ovs, &logits);
         auto tp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 

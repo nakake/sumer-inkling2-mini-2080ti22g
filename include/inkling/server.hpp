@@ -3,6 +3,7 @@
 #include "dspark.hpp"
 #include "engine.hpp"
 #include "tokenizer.hpp"
+#include "vision.hpp"
 #include <string>
 
 namespace inkling {
@@ -14,6 +15,7 @@ namespace inkling {
 // max_batch > 1, a continuous-batching scheduler decodes up to max_batch requests together (one GPU worker
 // thread; requests beyond that queue) and /health reports max_batch, active_slots, queued, prefix_cache_slots.
 // With a DSpark `draft`, every request decodes speculatively (greedy and temperature > 0).
+// With a `vision` encoder (--mmproj), /v1/chat/completions accepts image_url / input_image / image data URIs.
 // prefix_cache_slots > 0 keeps that many host checkpoints of prompt prefixes (see PrefixCheckpoint) so requests
 // that share a prefix with an earlier one (multi-turn chat, shared system prompt) skip prefilling it.
 int run_http_server(InklingEngine& engine,
@@ -22,6 +24,7 @@ int run_http_server(InklingEngine& engine,
                     int port,
                     const std::string& host = "127.0.0.1",
                     DSparkDraft* draft = nullptr,
-                    int prefix_cache_slots = 4);
+                    int prefix_cache_slots = 4,
+                    InklingVision* vision = nullptr);
 
 } // namespace inkling

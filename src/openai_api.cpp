@@ -1,4 +1,5 @@
 #include "inkling/openai_api.hpp"
+#include "inkling/image_decode.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -235,7 +236,31 @@ std::string render_tool_declare(const std::vector<const Json*>& tools) {
 
 namespace {
 
-void parse_content(const Json* c, ChatMessage& cm) {
+std::string extract_image_uri(const Json& part) {
+    auto string_or_url = [](const Json* v) -> std::string {
+        if (!v || v->is_null()) return "";
+        if (v->is_str()) return v->str;
+        if (v->is_obj()) {
+            const Json* u = v->get("url");
+            if (u && u->is_str()) return u->str;
+        }
+        throw RequestError(400, "image_url must be a string or an object with a 'url' string", "messages");
+    };
+    if (const Json* iu = part.get("image_url"); iu && !iu->is_null()) {
+        std::string uri = string_or_url(iu);
+        if (!uri.empty()) return uri;
+    }
+    if (const Json* u = part.get("url"); u && u->is_str() && !u->str.empty()) {
+        return u->str;
+    }
+    if (const Json* im = part.get("image"); im && !im->is_null()) {
+        std::string uri = string_or_url(im);
+        if (!uri.empty()) return uri;
+    }
+    throw RequestError(400, "image content part must specify 'image_url' (data URI)", "messages");
+}
+
+void parse_content(const Json* c, ChatMessage& cm, std::vector<std::vector<uint8_t>>& images, bool vision_enabled) {
     if (!c || c->is_null()) {
         cm.content_null = true;
         return;
@@ -249,6 +274,10 @@ void parse_content(const Json* c, ChatMessage& cm) {
     for (const Json& part : c->arr) {
         if (part.is_str()) {
             cm.content_parts.push_back(part.str);
+            ChatContentPart cp;
+            cp.type = ChatContentPart::Type::Text;
+            cp.text = part.str;
+            cm.parts.push_back(std::move(cp));
             continue;
         }
         if (!part.is_obj()) throw RequestError(400, "content parts must be strings or objects", "messages");
@@ -256,9 +285,36 @@ void parse_content(const Json* c, ChatMessage& cm) {
         const std::string t = type && type->is_str() ? type->str : "";
         if (!type || t == "text" || t == "input_text") {
             const Json* text = part.get("text");
-            cm.content_parts.push_back(text && text->is_str() ? text->str : "");
+            const std::string s = text && text->is_str() ? text->str : "";
+            cm.content_parts.push_back(s);
+            ChatContentPart cp;
+            cp.type = ChatContentPart::Type::Text;
+            cp.text = s;
+            cm.parts.push_back(std::move(cp));
         } else if (t == "image" || t == "input_image" || t == "image_url") {
-            throw RequestError(400, "image content parts are not supported by this server", "messages");
+            if (!vision_enabled) {
+                throw RequestError(400, "image content parts are not supported (start server with --mmproj)", "messages");
+            }
+            if (cm.role != "user" && cm.role != "tool") {
+                throw RequestError(400, "Image content is only supported for user and tool messages", "messages");
+            }
+            if (images.size() >= kMaxImagesPerRequest) {
+                throw RequestError(400, "too many images in request (max " + std::to_string(kMaxImagesPerRequest) + ")",
+                                   "messages");
+            }
+            const std::string uri = extract_image_uri(part);
+            std::vector<uint8_t> decoded;
+            try {
+                decoded = parse_image_data_uri(uri, kMaxImageBytes);
+            } catch (const std::runtime_error& e) {
+                throw RequestError(400, e.what(), "messages");
+            }
+            const int img_idx = static_cast<int>(images.size());
+            images.push_back(std::move(decoded));
+            ChatContentPart cp;
+            cp.type = ChatContentPart::Type::Image;
+            cp.image_index = img_idx;
+            cm.parts.push_back(std::move(cp));
         } else if (t == "audio" || t == "input_audio" || t == "audio_url") {
             throw RequestError(400, "Inkling 2 does not accept audio input", "messages");
         } else {
@@ -313,7 +369,7 @@ ChatToolCall parse_tool_call(const Json& tc) {
     return out;
 }
 
-std::vector<ChatMessage> parse_messages(const Json& req) {
+std::vector<ChatMessage> parse_messages(const Json& req, std::vector<std::vector<uint8_t>>& images, bool vision_enabled) {
     const Json* msgs = req.get("messages");
     if (!msgs || !msgs->is_arr() || msgs->arr.empty()) {
         throw RequestError(400, "'messages' must be a non-empty array", "messages");
@@ -328,7 +384,7 @@ std::vector<ChatMessage> parse_messages(const Json& req) {
         if (cm.role != "system" && cm.role != "user" && cm.role != "assistant" && cm.role != "tool") {
             throw RequestError(400, "unknown message role: " + role->str, "messages");
         }
-        parse_content(m.get("content"), cm);
+        parse_content(m.get("content"), cm, images, vision_enabled);
         const Json* rc = m.get("reasoning_content");
         if (!rc) rc = m.get("reasoning");
         cm.reasoning_content = text_of(rc);
@@ -352,9 +408,9 @@ std::string tool_name_of(const Json& tool) {
 
 } // namespace
 
-ChatRequest parse_chat_request(const Json& req) {
+ChatRequest parse_chat_request(const Json& req, bool vision_enabled) {
     ChatRequest cr;
-    cr.messages = parse_messages(req);
+    cr.messages = parse_messages(req, cr.images, vision_enabled);
     cr.gp = parse_gen_params(req);
     cr.fmt.reasoning_effort = parse_reasoning_effort(req, 0.9);
     cr.stream = bool_field(req, "stream", false);

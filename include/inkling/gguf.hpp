@@ -57,6 +57,7 @@ struct GGUFValue {
     double as_f64(double def = 0.0) const;
     std::string as_str(const std::string& def = "") const;
     std::vector<int64_t> as_i64_arr() const;
+    std::vector<double> as_f64_arr() const;
     std::vector<bool> as_bool_arr() const;
     std::vector<std::string> as_str_arr() const;
 };
@@ -82,6 +83,7 @@ public:
     double get_f64(const std::string& key, double def = 0.0) const;
     bool get_bool(const std::string& key, bool def = false) const;
     std::vector<int64_t> get_i64_arr(const std::string& key) const;
+    std::vector<double> get_f64_arr(const std::string& key) const;
     std::vector<bool> get_bool_arr(const std::string& key) const;
     std::vector<std::string> get_str_arr(const std::string& key) const;
 

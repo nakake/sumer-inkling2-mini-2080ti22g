@@ -40,9 +40,9 @@ cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"
 cmake --build build -j8
 
 # 単体カーネル精度・帯域テスト
-CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 213 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元 / 連続バッチ / KV 量子化 / 長文脈ビット一致 / DSpark Graph / 安全性ガードの統合テストも実行）
+CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 219 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元 / 連続バッチ / KV 量子化 / 長文脈ビット一致 / DSpark Graph / Vision mmproj 統合テストも実行）
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
-./build/test_server_api                         # 126 項目: chat template / tool_calls 解析 / JSON 文法とトークンマスク / stop / chunked
+./build/test_server_api                         # 243 項目: chat template / tool_calls / JSON 文法 / stop / chunked / Vision API・画像デコード
 ```
 
 ---
@@ -134,7 +134,7 @@ curl http://127.0.0.1:8089/v1/chat/completions \
 
 #### OpenAI 互換機能（Tool Calling / Structured Outputs / stop ほか）
 
-Open WebUI・Cline・Roo Code・LangChain・OpenAI SDK からそのまま使える。`/health` は `"tools":true,"structured_outputs":true` を返す。
+Open WebUI・Cline・Roo Code・LangChain・OpenAI SDK からそのまま使える。`/health` は `"tools":true,"structured_outputs":true,"vision":true|false` を返す。
 
 **Tool Calling**（`tools` / `tool_choice` / `parallel_tool_calls`）。プロンプトは GGUF の `tokenizer.chat_template` と同一の形式で組み立てる（`tool_declare` はキーを再帰ソートした compact JSON、過去の `assistant.tool_calls` は `<|content_invoke_tool_json|>{"name":..,"args":{..}}`、`role:"tool"` は `name` か `tool_call_id` から関数名を引く）。モデル出力の `<|content_invoke_tool_json|>` ブロックを `tool_calls`（`id: call_…`、`arguments` は JSON 文字列）に変換し、`finish_reason:"tool_calls"`、非ストリーミングでは `content:null`。SSE は OpenAI と同じ `delta.tool_calls`（`id`/`type`/`name` と空 `arguments` のヘッダ chunk → `arguments` chunk）。
 ```bash
@@ -170,7 +170,10 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 - `stop`: 文字列または最大 4 個の配列（chat は content チャネル、`/v1/completions` は本文に適用）。ストリーミングでも停止文字列の途中までを送らない（停止文字列の接頭辞になりうる末尾だけ保留）。一致したら手前までを返し `finish_reason:"stop"`
 - `presence_penalty` / `frequency_penalty`（`[-2, 2]`）: 生成済みトークン（特殊トークン以外）に OpenAI と同じ加算ペナルティ。0 のときは追加コストなし
 - 受信側の `Transfer-Encoding: chunked`（上限 64 MiB、不正なフレーミングは 400）
-- `content: null`・テキスト part 配列・`developer` ロール・`user` / `store` / `metadata` / `service_tier` を受け付ける。画像 part は 400
+- `content: null`・テキスト / 画像 part 配列・`developer` ロール・`user` / `store` / `metadata` / `service_tier` を受け付ける。
+- **Vision 画像入力**（`--mmproj /path/to/mmproj-F16.gguf`、`inkling2v` projector、VRAM ~610 MiB）:
+  - Inkling 2 仕様準拠: アルファ透過の 8×8 チェッカーボード（`204`/`153`）合成、40px 単位（`patch=20 × merge=2`）のネイティブ解像度右・下パディング（`-1.0` fill）、CHW パッチ抽出、2D axial RoPE、双方向オンラインソフトマックス attention、2×2 空間マージ、LM `tok_norm` 後の直接埋め込み注入。
+  - CLI (`--mode run --mmproj ... --image a.png`)・DSpark 併用・HTTP `/v1/chat/completions`（`image_url` / `input_image` / `image` の `data:image/...;base64,...` URI、PNG/JPEG/BMP/GIF/WebP）・連続バッチ処理（`--max-batch`）・プレフィックスキャッシュ（画像ハッシュタグ付きで同解像度別画像の誤一致を防止）に対応。`--mmproj` 未指定時や `system`/`assistant` ロール・非 data URI 画像は HTTP 400 を返す。
 ```bash
 curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Count from 1 to 20"}],"stop":["11"],"stream":true}'

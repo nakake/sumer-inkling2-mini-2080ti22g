@@ -1,5 +1,6 @@
 #include "inkling/server.hpp"
 
+#include "inkling/image_decode.hpp"
 #include "inkling/json.hpp"
 #include "inkling/openai_api.hpp"
 
@@ -238,10 +239,85 @@ void validate_prompt(const std::vector<int32_t>& prompt, int ctx) {
     }
 }
 
+struct PromptInput {
+    std::vector<int32_t> tokens;
+    std::vector<DecodedImage> images;
+    std::vector<ImageSpanTag> image_tags; // sorted by offset, 1 per image
+};
+
+bool prefix_tags_match(const std::vector<ImageSpanTag>& cp_tags, int cp_len,
+                       const std::vector<ImageSpanTag>& req_tags) {
+    std::vector<ImageSpanTag> expected;
+    for (const auto& t : req_tags) {
+        if (t.offset < cp_len) expected.push_back(t);
+    }
+    return cp_tags == expected;
+}
+
+std::vector<EmbedOverride> build_range_overrides(int start_pos, int end_pos,
+                                                 const std::vector<ImageSpanTag>& tags,
+                                                 const std::vector<EncodedImage>& encs) {
+    std::vector<EmbedOverride> ovs;
+    for (size_t i = 0; i < tags.size(); ++i) {
+        const int a = std::max(tags[i].offset, start_pos);
+        const int b = std::min(tags[i].offset + tags[i].n_tokens, end_pos);
+        if (b > a) {
+            ovs.push_back({
+                a - start_pos,
+                b - a,
+                encs[i].embeds.data() + static_cast<size_t>(a - tags[i].offset) * encs[i].hidden_dim,
+            });
+        }
+    }
+    return ovs;
+}
+
+class VisionEmbedCache {
+public:
+    static constexpr size_t kMaxEntries = 8;
+    static constexpr size_t kMaxBytes = 64ULL * 1024 * 1024;
+
+    EncodedImage get_or_encode(InklingVision& vision, const DecodedImage& img) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (it->hash0 == img.hash0 && it->hash1 == img.hash1 && !it->embeds.empty()) {
+                    entries_.splice(entries_.begin(), entries_, it);
+                    return entries_.front();
+                }
+            }
+        }
+        EncodedImage enc = vision.encode(img);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (it->hash0 == enc.hash0 && it->hash1 == enc.hash1) {
+                    entries_.splice(entries_.begin(), entries_, it);
+                    return enc;
+                }
+            }
+            entries_.push_front(enc);
+            size_t total = 0;
+            for (const auto& e : entries_) total += e.embeds.size() * sizeof(float);
+            while (entries_.size() > 1 && (entries_.size() > kMaxEntries || total > kMaxBytes)) {
+                total -= entries_.back().embeds.size() * sizeof(float);
+                entries_.pop_back();
+            }
+        }
+        return enc;
+    }
+
+private:
+    std::mutex mu_;
+    std::list<EncodedImage> entries_;
+};
+
 class Generator {
 public:
-    Generator(InklingEngine& engine, const InklingTokenizer& tok, DSparkDraft* draft, int prefix_slots)
-        : engine_(engine), tok_(tok), draft_(draft), prefix_slots_(std::max(0, prefix_slots)) {}
+    Generator(InklingEngine& engine, const InklingTokenizer& tok, DSparkDraft* draft, int prefix_slots,
+              InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr)
+        : engine_(engine), tok_(tok), draft_(draft), prefix_slots_(std::max(0, prefix_slots)),
+          vision_(vision), vcache_(vcache) {}
 
     int prefix_slots() const { return prefix_slots_; }
     int max_context() const { return engine_.max_context(); }
@@ -253,7 +329,7 @@ public:
     // Caller must hold mutex(). The engine is reset before and after so no KV/conv state leaks
     // between requests even when generation throws or the client disconnects; prompt prefixes are reused only
     // through host checkpoints, which hold the exact state of a prefill at a chunk boundary.
-    GenResult run(const std::vector<int32_t>& prompt, const GenParams& gp,
+    GenResult run(const PromptInput& pi, const GenParams& gp,
                   const std::function<EmitAction(int32_t)>& emit) {
         struct BusyGuard {
             Generator& g;
@@ -282,6 +358,7 @@ public:
             }
         };
 
+        const auto& prompt = pi.tokens;
         GenResult res;
         res.prompt_tokens = static_cast<int>(prompt.size());
         res.host_sampled = gp.policy != nullptr;
@@ -299,7 +376,7 @@ public:
         // bit for bit what the cold one does (a mid-chunk checkpoint would change the suffix's batch shapes).
         const int L = static_cast<int>(prompt.size());
         const int Lc = L / engine_.prefill_chunk() * engine_.prefill_chunk();
-        const bool keep_prompt = prefix_slots_ > 0 && Lc >= kMinCheckpointTokens && !has_checkpoint(prompt, Lc);
+        const bool keep_prompt = prefix_slots_ > 0 && Lc >= kMinCheckpointTokens && !has_checkpoint(pi, Lc);
         std::vector<float> draft_extra;
         BusyGuard guard(*this, keep_prompt ? Lc : -1, &draft_extra);
         SamplerParams sp;
@@ -309,14 +386,30 @@ public:
         sp.min_p = gp.min_p;
 
         auto t0 = std::chrono::steady_clock::now();
-        if (const PrefixCheckpoint* cp = find_prefix(prompt)) {
+        if (const PrefixCheckpoint* cp = find_prefix(pi)) {
             engine_.restore_checkpoint(*cp);
             if (draft_) draft_->restore_context(static_cast<int>(cp->tokens.size()), cp->draft);
             res.cached_tokens = static_cast<int>(cp->tokens.size());
             res.restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
+        std::vector<EncodedImage> encs(pi.images.size());
+        std::vector<EmbedOverride> ovs;
+        if (!pi.images.empty()) {
+            if (!vision_) throw RequestError(400, "vision encoder is not loaded");
+            for (size_t i = 0; i < pi.images.size(); ++i) {
+                if (pi.image_tags[i].offset + pi.image_tags[i].n_tokens > res.cached_tokens) {
+                    encs[i] = vcache_ ? vcache_->get_or_encode(*vision_, pi.images[i]) : vision_->encode(pi.images[i]);
+                }
+            }
+            ovs = build_range_overrides(res.cached_tokens, L, pi.image_tags, encs);
+        }
         std::vector<float> logits;
-        engine_.prefill(std::vector<int32_t>(prompt.begin() + res.cached_tokens, prompt.end()), &logits);
+        const std::vector<int32_t> suffix(prompt.begin() + res.cached_tokens, prompt.end());
+        if (ovs.empty()) {
+            engine_.prefill(suffix, &logits);
+        } else {
+            engine_.prefill_multimodal(suffix, ovs, &logits);
+        }
         int32_t tok = gp.policy ? gp.policy->sample(logits, gp, gp.seed) : sample_host(logits, gp, gp.seed);
         auto t1 = std::chrono::steady_clock::now();
         res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -324,19 +417,24 @@ public:
         // Store the prompt checkpoint at the end of the request (off the time-to-first-token path) unless decoding
         // could overwrite the kept SWA K/V by then.
         const std::vector<int32_t> cp_tokens(prompt.begin(), prompt.begin() + Lc);
+        std::vector<ImageSpanTag> cp_tags;
+        for (const auto& t : pi.image_tags) {
+            if (t.offset < Lc) cp_tags.push_back(t);
+        }
         const bool defer = keep_prompt && engine_.kept_kv_intact(Lc, L + max_new + InklingEngine::kMaxVerify);
-        if (keep_prompt && !defer) try_store_checkpoint(cp_tokens, draft_extra);
+        if (keep_prompt && !defer) try_store_checkpoint(cp_tokens, cp_tags, draft_extra);
         struct DeferredCapture {
             Generator& g;
             const std::vector<int32_t>& tokens;
+            const std::vector<ImageSpanTag>& tags;
             const std::vector<float>& extra;
             bool armed;
             // Unwinding (a failed decode step) leaves the engine state suspect: never checkpoint it then.
             int uncaught;
             ~DeferredCapture() {
-                if (armed && std::uncaught_exceptions() <= uncaught) g.try_store_checkpoint(tokens, extra);
+                if (armed && std::uncaught_exceptions() <= uncaught) g.try_store_checkpoint(tokens, tags, extra);
             }
-        } deferred{*this, cp_tokens, draft_extra, defer, std::uncaught_exceptions()};
+        } deferred{*this, cp_tokens, cp_tags, draft_extra, defer, std::uncaught_exceptions()};
 
         res.finish_reason = "length";
         // A TokenPolicy needs every step's logits on the host, which speculative decoding never materializes for
@@ -410,12 +508,14 @@ private:
 
     // Longest checkpoint that is a strict prefix of the prompt (at least one token is always prefilled, which
     // yields the first-token logits). Moves it to the front (most recently used).
-    const PrefixCheckpoint* find_prefix(const std::vector<int32_t>& prompt) {
+    const PrefixCheckpoint* find_prefix(const PromptInput& pi) {
+        const auto& prompt = pi.tokens;
         auto best = prefix_cache_.end();
         for (auto it = prefix_cache_.begin(); it != prefix_cache_.end(); ++it) {
             const auto& t = it->tokens;
             if (t.size() < prompt.size() && (best == prefix_cache_.end() || t.size() > best->tokens.size()) &&
-                std::equal(t.begin(), t.end(), prompt.begin())) {
+                std::equal(t.begin(), t.end(), prompt.begin()) &&
+                prefix_tags_match(it->image_tags, static_cast<int>(t.size()), pi.image_tags)) {
                 best = it;
             }
         }
@@ -424,27 +524,37 @@ private:
         return &prefix_cache_.front();
     }
 
-    bool has_checkpoint(const std::vector<int32_t>& prompt, int n) const {
+    bool has_checkpoint(const PromptInput& pi, int n) const {
+        const auto& prompt = pi.tokens;
         for (const auto& c : prefix_cache_) {
-            if (static_cast<int>(c.tokens.size()) == n && std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin())) return true;
+            if (static_cast<int>(c.tokens.size()) == n &&
+                std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin()) &&
+                prefix_tags_match(c.image_tags, n, pi.image_tags)) {
+                return true;
+            }
         }
         return false;
     }
 
     // A failed checkpoint (e.g. no pinned host memory left) only costs the reuse, never the request.
-    void try_store_checkpoint(const std::vector<int32_t>& tokens, const std::vector<float>& draft_extra) noexcept {
+    void try_store_checkpoint(const std::vector<int32_t>& tokens,
+                              const std::vector<ImageSpanTag>& tags,
+                              const std::vector<float>& draft_extra) noexcept {
         try {
-            store_checkpoint(tokens, draft_ ? &draft_extra : nullptr);
+            store_checkpoint(tokens, tags, draft_ ? &draft_extra : nullptr);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[server] prefix checkpoint failed: %s\n", e.what());
         }
     }
 
     // tokens: a chunk-aligned prompt prefix whose conv state was snapshotted during this request's prefill
-    void store_checkpoint(const std::vector<int32_t>& tokens, const std::vector<float>* draft_extra) {
+    void store_checkpoint(const std::vector<int32_t>& tokens,
+                          const std::vector<ImageSpanTag>& tags,
+                          const std::vector<float>* draft_extra) {
         const auto t0 = std::chrono::steady_clock::now();
         PrefixCheckpoint cp;
         engine_.capture_checkpoint(tokens, cp, true);
+        cp.image_tags = tags;
         if (draft_) draft_->capture_context(static_cast<int>(tokens.size()), cp.draft, draft_extra);
         std::fprintf(stderr, "[server] prefix checkpoint: %zu tokens, %.1f MB in %.1f ms\n", tokens.size(),
                      static_cast<double>(cp.bytes()) / (1 << 20),
@@ -463,6 +573,8 @@ private:
     const InklingTokenizer& tok_;
     DSparkDraft* draft_ = nullptr;
     int prefix_slots_ = 0;
+    InklingVision* vision_ = nullptr;
+    VisionEmbedCache* vcache_ = nullptr;
     std::list<PrefixCheckpoint> prefix_cache_;  // most recently used first
     std::vector<float> step_logits_;           // host logits row of TokenPolicy requests
     std::mutex mu_;
@@ -481,12 +593,14 @@ public:
     int slots() const { return slots_; }
     size_t size() const { return entries_.size(); }
 
-    const PrefixCheckpoint* find(const std::vector<int32_t>& prompt) {
+    const PrefixCheckpoint* find(const PromptInput& pi) {
+        const auto& prompt = pi.tokens;
         auto best = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             const auto& t = it->tokens;
             if (t.size() < prompt.size() && (best == entries_.end() || t.size() > best->tokens.size()) &&
-                std::equal(t.begin(), t.end(), prompt.begin())) {
+                std::equal(t.begin(), t.end(), prompt.begin()) &&
+                prefix_tags_match(it->image_tags, static_cast<int>(t.size()), pi.image_tags)) {
                 best = it;
             }
         }
@@ -495,9 +609,14 @@ public:
         return &entries_.front();
     }
 
-    bool has(const std::vector<int32_t>& prompt, int n) const {
+    bool has(const PromptInput& pi, int n) const {
+        const auto& prompt = pi.tokens;
         for (const auto& c : entries_) {
-            if (static_cast<int>(c.tokens.size()) == n && std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin())) return true;
+            if (static_cast<int>(c.tokens.size()) == n &&
+                std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin()) &&
+                prefix_tags_match(c.image_tags, n, pi.image_tags)) {
+                return true;
+            }
         }
         return false;
     }
@@ -526,8 +645,10 @@ private:
 // decode row computes exactly what decode_step would, so a request's tokens do not depend on its neighbours.
 class BatchScheduler {
 public:
-    BatchScheduler(InklingEngine& engine, const InklingTokenizer& tok, int prefix_slots)
-        : engine_(engine), tok_(tok), cache_(prefix_slots), slot_free_(engine.max_batch(), true) {
+    BatchScheduler(InklingEngine& engine, const InklingTokenizer& tok, int prefix_slots,
+                   InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr)
+        : engine_(engine), tok_(tok), cache_(prefix_slots), vision_(vision), vcache_(vcache),
+          slot_free_(engine.max_batch(), true) {
         worker_ = std::thread([this] { loop(); });
     }
     ~BatchScheduler() {
@@ -544,7 +665,8 @@ public:
     int queued() const { return queued_count_.load(); }
     int prefix_slots() const { return cache_.slots(); }
 
-    GenResult run(const std::vector<int32_t>& prompt, const GenParams& gp, const std::function<EmitAction(int32_t)>& emit) {
+    GenResult run(const PromptInput& pi, const GenParams& gp, const std::function<EmitAction(int32_t)>& emit) {
+        const auto& prompt = pi.tokens;
         GenResult res;
         res.prompt_tokens = static_cast<int>(prompt.size());
         res.host_sampled = gp.policy != nullptr;
@@ -557,7 +679,7 @@ public:
             return res;
         }
         auto job = std::make_shared<Job>();
-        job->prompt = prompt;
+        job->pi = pi;
         job->gp = gp;
         job->max_new = max_new;
         job->t_submit = std::chrono::steady_clock::now();
@@ -609,7 +731,8 @@ public:
 
 private:
     struct Job {
-        std::vector<int32_t> prompt;
+        PromptInput pi;
+        std::vector<EncodedImage> encoded_images; // populated on GPU worker at admit() if needed
         GenParams gp;
         int max_new = 0;
         // worker thread only
@@ -678,11 +801,11 @@ private:
     void admit(const JobPtr& j) {
         j->t_admit = std::chrono::steady_clock::now();
         engine_.reset_slot(j->slot);
-        const int L = static_cast<int>(j->prompt.size());
+        const int L = static_cast<int>(j->pi.tokens.size());
         const int chunk = engine_.prefill_chunk();
         const int Lc = L / chunk * chunk;
-        if (cache_.slots() > 0 && Lc >= kMinCheckpointTokens && !cache_.has(j->prompt, Lc)) j->keep_len = Lc;
-        if (const PrefixCheckpoint* cp = cache_.find(j->prompt)) {
+        if (cache_.slots() > 0 && Lc >= kMinCheckpointTokens && !cache_.has(j->pi, Lc)) j->keep_len = Lc;
+        if (const PrefixCheckpoint* cp = cache_.find(j->pi)) {
             const auto t0 = std::chrono::steady_clock::now();
             engine_.restore_checkpoint_slot(j->slot, *cp);
             std::lock_guard<std::mutex> lk(j->mu);
@@ -690,23 +813,43 @@ private:
             j->restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
         j->prefilled = j->cached;
+        if (!j->pi.images.empty()) {
+            if (!vision_) throw std::runtime_error("vision encoder is not loaded");
+            j->encoded_images.resize(j->pi.images.size());
+            for (size_t i = 0; i < j->pi.images.size(); ++i) {
+                if (j->pi.image_tags[i].offset + j->pi.image_tags[i].n_tokens > j->cached) {
+                    j->encoded_images[i] = vcache_ ? vcache_->get_or_encode(*vision_, j->pi.images[i])
+                                                   : vision_->encode(j->pi.images[i]);
+                }
+            }
+        }
     }
 
     // One chunk of the oldest admitted request still prefilling; returns the tokens prefilled (0: none pending).
     int prefill_step() {
         for (const JobPtr& j : active_) {
             if (j->decoding || j->slot < 0) continue;
-            const int L = static_cast<int>(j->prompt.size());
+            const auto& prompt = j->pi.tokens;
+            const int L = static_cast<int>(prompt.size());
             const int n = std::min(engine_.prefill_chunk(), L - j->prefilled);
+            std::vector<EmbedOverride> ovs;
+            if (!j->pi.image_tags.empty()) {
+                ovs = build_range_overrides(j->prefilled, j->prefilled + n, j->pi.image_tags, j->encoded_images);
+            }
             std::vector<float> logits;
-            engine_.prefill_slot_chunk(j->slot, j->prompt.data() + j->prefilled, n, j->prefilled + n == L ? &logits : nullptr);
+            engine_.prefill_slot_chunk(j->slot, prompt.data() + j->prefilled, n,
+                                       j->prefilled + n == L ? &logits : nullptr,
+                                       ovs.empty() ? nullptr : &ovs);
             j->prefilled += n;
-            if (j->keep_len > 0 && j->prefilled == j->keep_len && !cache_.has(j->prompt, j->keep_len)) {
+            if (j->keep_len > 0 && j->prefilled == j->keep_len && !cache_.has(j->pi, j->keep_len)) {
                 // the slot is exactly at the chunk boundary now: K/V and conv state are those of the prefix
                 try {
                     const auto t0 = std::chrono::steady_clock::now();
                     PrefixCheckpoint cp;
-                    engine_.capture_checkpoint_slot(j->slot, std::vector<int32_t>(j->prompt.begin(), j->prompt.begin() + j->keep_len), cp);
+                    engine_.capture_checkpoint_slot(j->slot, std::vector<int32_t>(prompt.begin(), prompt.begin() + j->keep_len), cp);
+                    for (const auto& tag : j->pi.image_tags) {
+                        if (tag.offset < j->keep_len) cp.image_tags.push_back(tag);
+                    }
                     std::fprintf(stderr, "[server] prefix checkpoint: %d tokens, %.1f MB in %.1f ms (slot %d)\n", j->keep_len,
                                  static_cast<double>(cp.bytes()) / (1 << 20),
                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), j->slot);
@@ -828,6 +971,8 @@ private:
     InklingEngine& engine_;
     const InklingTokenizer& tok_;
     SlotPrefixCache cache_;           // worker thread only
+    InklingVision* vision_ = nullptr;
+    VisionEmbedCache* vcache_ = nullptr;
     std::vector<bool> slot_free_;     // worker thread only
     std::vector<JobPtr> active_;      // worker thread only, admission order
     std::vector<std::vector<float>> row_logits_; // worker thread only: host rows of TokenPolicy requests
@@ -878,6 +1023,8 @@ void log_policy(const GenParams& gp) {
 // ---------------------------------------------------------------------------------------------
 
 struct ServerCtx {
+    InklingVision* vision = nullptr;
+    VisionEmbedCache vision_cache;
     Generator gen;
     std::unique_ptr<BatchScheduler> sched; // max_batch > 1: continuous batching instead of gen
     const InklingTokenizer& tok;
@@ -887,9 +1034,9 @@ struct ServerCtx {
 };
 
 // The single-sequence path runs under the caller's Generator lock exactly as before; the batch scheduler queues.
-GenResult run_gen(ServerCtx& ctx, const std::vector<int32_t>& prompt, const GenParams& gp,
+GenResult run_gen(ServerCtx& ctx, const PromptInput& pi, const GenParams& gp,
                   const std::function<EmitAction(int32_t)>& emit) {
-    return ctx.sched ? ctx.sched->run(prompt, gp, emit) : ctx.gen.run(prompt, gp, emit);
+    return ctx.sched ? ctx.sched->run(pi, gp, emit) : ctx.gen.run(pi, gp, emit);
 }
 
 struct Reply {
@@ -910,13 +1057,36 @@ std::string tool_calls_json(const std::vector<ToolCallOut>& calls) {
 }
 
 Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
-    ChatRequest cr = parse_chat_request(req);
+    ChatRequest cr = parse_chat_request(req, ctx.vision != nullptr);
     cr.gp.policy = make_token_policy(ctx.tok, cr);
     const GenParams& gp = cr.gp;
 
-    std::string prompt_text = ctx.tok.format_chat(cr.messages, cr.fmt);
-    std::vector<int32_t> prompt = ctx.tok.encode(prompt_text);
-    validate_prompt(prompt, ctx.gen.max_context());
+    PromptInput pi;
+    if (cr.images.empty()) {
+        std::string prompt_text = ctx.tok.format_chat(cr.messages, cr.fmt);
+        pi.tokens = ctx.tok.encode(prompt_text);
+    } else {
+        std::vector<int> counts;
+        counts.reserve(cr.images.size());
+        pi.images.reserve(cr.images.size());
+        try {
+            for (const auto& bytes : cr.images) {
+                DecodedImage img = decode_image_bytes(bytes.data(), bytes.size());
+                ctx.vision->validate_image_size(img.width, img.height);
+                counts.push_back(ctx.vision->estimate_tokens(img.width, img.height));
+                pi.images.push_back(std::move(img));
+            }
+        } catch (const std::runtime_error& e) {
+            throw RequestError(400, e.what(), "messages");
+        }
+        std::vector<int> offsets;
+        ctx.tok.encode_chat_multimodal(cr.messages, cr.fmt, counts, pi.tokens, offsets);
+        pi.image_tags.resize(cr.images.size());
+        for (size_t i = 0; i < cr.images.size(); ++i) {
+            pi.image_tags[i] = {offsets[i], counts[i], pi.images[i].hash0, pi.images[i].hash1};
+        }
+    }
+    validate_prompt(pi.tokens, ctx.gen.max_context());
 
     const std::string id = random_id("chatcmpl-");
     const long created = static_cast<long>(std::time(nullptr));
@@ -958,7 +1128,7 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
             calls.insert(calls.end(), v.calls.begin(), v.calls.end());
             return a;
         };
-        GenResult r = run_gen(ctx, prompt, gp, [&](int32_t id_) { return absorb(splitter.feed(id_), false); });
+        GenResult r = run_gen(ctx, pi, gp, [&](int32_t id_) { return absorb(splitter.feed(id_), false); });
         absorb(splitter.finish(), true);
         log_gen("chat", r);
         log_policy(gp);
@@ -1004,7 +1174,7 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
 
     GenResult r;
     try {
-        r = run_gen(ctx, prompt, gp, [&](int32_t id_) {
+        r = run_gen(ctx, pi, gp, [&](int32_t id_) {
             Visible v;
             const EmitAction a = visible(splitter.feed(id_), false, v);
             if (!send_visible(v)) return EmitAction::Abort;
@@ -1078,7 +1248,9 @@ Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_aliv
     if (!ctx.sched) lk = std::unique_lock<std::mutex>(ctx.gen.mutex());
     if (!stream) {
         std::string text;
-        GenResult r = run_gen(ctx, prompt, gp, [&](int32_t t) {
+        PromptInput pi;
+        pi.tokens = prompt;
+        GenResult r = run_gen(ctx, pi, gp, [&](int32_t t) {
             auto f = stop.push(ctx.tok.decode_token(t));
             text += f.text;
             return f.matched ? EmitAction::Stop : EmitAction::Continue;
@@ -1104,9 +1276,11 @@ Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_aliv
         if (t.empty()) return true;
         return sse.event(head + "{\"text\":" + jstr(t) + ",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}");
     };
+    PromptInput pi;
+    pi.tokens = std::move(prompt);
     GenResult r;
     try {
-        r = run_gen(ctx, prompt, gp, [&](int32_t t) {
+        r = run_gen(ctx, pi, gp, [&](int32_t t) {
             auto f = stop.push(utf8.push(ctx.tok.decode_token(t)));
             if (!send_text(f.text)) return EmitAction::Abort;
             return f.matched ? EmitAction::Stop : EmitAction::Continue;
@@ -1140,6 +1314,7 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive) 
     const std::string& p = req.path;
     if (p == "/health" || p == "/v1/health") {
         if (m != "GET" && m != "HEAD") return {405, error_json("method not allowed")};
+        const char* vis_s = ctx.vision ? "true" : "false";
         if (ctx.sched) {
             const BatchScheduler& b = *ctx.sched;
             return {200, std::string("{\"status\":\"ok\",\"model\":") + jstr(ctx.model) +
@@ -1149,14 +1324,14 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive) 
                              ",\"queued\":" + std::to_string(b.queued()) +
                              ",\"prefix_cache_slots\":" + std::to_string(b.prefix_slots()) +
                              ",\"kv_dtype\":" + jstr(kv_cache_type_name(ctx.kv_type)) +
-                             ",\"tools\":true,\"structured_outputs\":true}"};
+                             ",\"tools\":true,\"structured_outputs\":true,\"vision\":" + vis_s + "}"};
         }
         return {200, std::string("{\"status\":\"ok\",\"model\":") + jstr(ctx.model) +
                          ",\"busy\":" + (ctx.gen.busy() ? "true" : "false") +
                          ",\"speculative\":" + (ctx.gen.speculative() ? "true" : "false") +
                          ",\"prefix_cache_slots\":" + std::to_string(ctx.gen.prefix_slots()) +
                          ",\"kv_dtype\":" + jstr(kv_cache_type_name(ctx.kv_type)) +
-                         ",\"tools\":true,\"structured_outputs\":true}"};
+                         ",\"tools\":true,\"structured_outputs\":true,\"vision\":" + vis_s + "}"};
     }
     if (p == "/v1/models" || p == "/models") {
         if (m != "GET") return {405, error_json("method not allowed")};
@@ -1337,7 +1512,8 @@ int run_http_server(InklingEngine& engine,
                     int port,
                     const std::string& host,
                     DSparkDraft* draft,
-                    int prefix_cache_slots) {
+                    int prefix_cache_slots,
+                    InklingVision* vision) {
     int lfd = bind_listen(host, port);
     if (lfd < 0) {
         std::fprintf(stderr, "[server] could not listen on %s:%d\n", host.c_str(), port);
@@ -1357,23 +1533,32 @@ int run_http_server(InklingEngine& engine,
     sigemptyset(&ign.sa_mask);
     ::sigaction(SIGPIPE, &ign, &old_pipe);
 
-    ServerCtx ctx{Generator(engine, tokenizer, draft, prefix_cache_slots), nullptr, tokenizer, model_name, static_cast<long>(std::time(nullptr)),
-                  engine.kv_type()};
+    ServerCtx ctx{
+        vision,
+        VisionEmbedCache{},
+        Generator(engine, tokenizer, draft, prefix_cache_slots, vision, &ctx.vision_cache),
+        nullptr,
+        tokenizer,
+        model_name,
+        static_cast<long>(std::time(nullptr)),
+        engine.kv_type()
+    };
     if (engine.max_batch() > 1) {
         if (draft) {
             std::fprintf(stderr, "[server] a draft model cannot be combined with max_batch > 1\n");
             ::close(lfd);
             return 1;
         }
-        ctx.sched = std::make_unique<BatchScheduler>(engine, tokenizer, prefix_cache_slots);
+        ctx.sched = std::make_unique<BatchScheduler>(engine, tokenizer, prefix_cache_slots, vision, &ctx.vision_cache);
     }
 
     std::mutex conn_mu;
     std::condition_variable conn_cv;
     int active = 0;
 
-    std::fprintf(stderr, "[server] %s listening on http://%s:%d (ctx=%d, max_batch=%d, kv_dtype=%s)\n", model_name.c_str(),
-                 host.c_str(), port, engine.max_context(), engine.max_batch(), kv_cache_type_name(engine.kv_type()));
+    std::fprintf(stderr, "[server] %s listening on http://%s:%d (ctx=%d, max_batch=%d, kv_dtype=%s, vision=%s)\n",
+                 model_name.c_str(), host.c_str(), port, engine.max_context(), engine.max_batch(),
+                 kv_cache_type_name(engine.kv_type()), vision ? "on" : "off");
 
     while (!g_stop.load()) {
         pollfd pfd{lfd, POLLIN, 0};
