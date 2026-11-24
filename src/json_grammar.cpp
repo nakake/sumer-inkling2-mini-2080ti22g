@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <set>
 #include <mutex>
 
 namespace inkling {
@@ -72,7 +74,7 @@ public:
         }
         if (const Json* a = s.get("allOf")) {
             if (!a->is_arr() || a->arr.empty()) throw JsonSchemaError("allOf must be a non-empty array");
-            return compile(merge_all_of(s, *a), depth + 1);
+            return compile(merge_all_of(s), depth + 1);
         }
         const Json* type = s.get("type");
         if (!type) {
@@ -146,18 +148,27 @@ private:
         return cur;
     }
 
-    const Json& merge_all_of(const Json& s, const Json& all) {
+    // Flattens s and everything its allOf reaches (nested allOf, $ref chains) into one schema: properties and
+    // required are unioned, additionalProperties takes the most restrictive value, other keywords first wins.
+    const Json& merge_all_of(const Json& s) {
         auto out = std::make_unique<Json>();
         out->type = Json::Type::Object;
         Json props;
         props.type = Json::Type::Object;
         Json req;
         req.type = Json::Type::Array;
-        auto absorb = [&](const Json& sub) {
+        bool no_additional = false, any_additional = false;
+        std::vector<const Json*> additional_schemas;
+        std::set<const Json*> seen;
+        std::function<void(const Json&, int)> absorb = [&](const Json& sub, int depth) {
+            if (depth > 64) throw JsonSchemaError("allOf / $ref nesting too deep");
+            if (!sub.is_obj()) throw JsonSchemaError("allOf entries must be objects");
+            // A schema reached twice (shared $ref, or an allOf cycle) adds nothing new the second time.
+            if (!seen.insert(&sub).second) return;
             for (size_t i = 0; i < sub.keys.size(); ++i) {
                 const std::string& k = sub.keys[i];
                 const Json& v = sub.vals[i];
-                if (k == "allOf") continue;
+                if (k == "allOf" || k == "$ref") continue;
                 if (k == "properties" && v.is_obj()) {
                     for (size_t j = 0; j < v.keys.size(); ++j) {
                         props.keys.push_back(v.keys[j]);
@@ -165,19 +176,24 @@ private:
                     }
                 } else if (k == "required" && v.is_arr()) {
                     for (const Json& r : v.arr) req.arr.push_back(r);
+                } else if (k == "additionalProperties") {
+                    if (v.is_bool()) (v.b ? any_additional : no_additional) = true;
+                    else additional_schemas.push_back(&v);
                 } else if (!out->get(k)) {
                     out->keys.push_back(k);
                     out->vals.push_back(v);
                 }
             }
+            if (const Json* r = sub.get("$ref")) {
+                if (!r->is_str()) throw JsonSchemaError("$ref must be a string");
+                absorb(*resolve(r->str), depth + 1);
+            }
+            if (const Json* a = sub.get("allOf")) {
+                if (!a->is_arr() || a->arr.empty()) throw JsonSchemaError("allOf must be a non-empty array");
+                for (const Json& e : a->arr) absorb(e, depth + 1);
+            }
         };
-        absorb(s);
-        for (const Json& sub : all.arr) {
-            const Json* t = &sub;
-            if (const Json* r = sub.get("$ref"); r && r->is_str()) t = resolve(r->str);
-            if (!t->is_obj()) throw JsonSchemaError("allOf entries must be objects");
-            absorb(*t);
-        }
+        absorb(s, 0);
         if (!props.keys.empty()) {
             out->keys.push_back("properties");
             out->vals.push_back(props);
@@ -185,6 +201,27 @@ private:
         if (!req.arr.empty()) {
             out->keys.push_back("required");
             out->vals.push_back(req);
+        }
+        Json additional;
+        if (no_additional) {
+            additional.type = Json::Type::Bool;
+            additional.b = false;
+        } else if (additional_schemas.size() == 1) {
+            additional = *additional_schemas[0];
+        } else if (additional_schemas.size() > 1) {
+            additional.type = Json::Type::Object;
+            Json all;
+            all.type = Json::Type::Array;
+            for (const Json* a : additional_schemas) all.arr.push_back(*a);
+            additional.keys.push_back("allOf");
+            additional.vals.push_back(std::move(all));
+        } else if (any_additional) {
+            additional.type = Json::Type::Bool;
+            additional.b = true;
+        }
+        if (!additional.is_null()) {
+            out->keys.push_back("additionalProperties");
+            out->vals.push_back(std::move(additional));
         }
         merged_.push_back(std::move(out));
         return *merged_.back();
@@ -260,6 +297,22 @@ std::shared_ptr<const JsonGrammar> JsonGrammar::from_schema(const Json& schema) 
     auto g = std::shared_ptr<JsonGrammar>(new JsonGrammar());
     SchemaCompiler c(*g, schema);
     g->root_ = c.compile(schema, 0);
+    // Union edges ($ref placeholders, anyOf / oneOf, type arrays) consume no input, so a cycle made only of them
+    // ({"$ref":"#"}, A -> B -> A) is recursion that never reaches a value: the matcher would accept nothing there.
+    // Recursion through an object property or array items is fine.
+    const auto& nodes = g->nodes_;
+    std::vector<uint8_t> state(nodes.size(), 0); // 0 unvisited, 1 on the DFS path, 2 done
+    std::function<void(int32_t)> visit = [&](int32_t i) {
+        const auto u = static_cast<size_t>(i);
+        if (state[u] == 2) return;
+        if (state[u] == 1) throw JsonSchemaError("schema recursion that never reaches an object or array (unguarded $ref cycle)");
+        state[u] = 1;
+        if (nodes[u].kind == Kind::Union) {
+            for (int32_t a : nodes[u].alts) visit(a);
+        }
+        state[u] = 2;
+    };
+    for (size_t i = 0; i < nodes.size(); ++i) visit(static_cast<int32_t>(i));
     return g;
 }
 
@@ -806,10 +859,8 @@ bool JsonMatcher::in_free_string() const {
 
 std::shared_ptr<const TokenVocab> TokenVocab::get(const InklingTokenizer& tok) {
     static std::mutex mu;
-    static std::map<const InklingTokenizer*, std::shared_ptr<const TokenVocab>> cache;
     std::lock_guard<std::mutex> lk(mu);
-    auto it = cache.find(&tok);
-    if (it != cache.end()) return it->second;
+    if (tok.token_vocab_) return std::static_pointer_cast<const TokenVocab>(tok.token_vocab_);
     auto v = std::make_shared<TokenVocab>();
     const int32_t n = tok.vocab_size();
     v->offsets_.reserve(static_cast<size_t>(n) + 1);
@@ -829,7 +880,7 @@ std::shared_ptr<const TokenVocab> TokenVocab::get(const InklingTokenizer& tok) {
         }
         v->offsets_.push_back(static_cast<uint32_t>(v->blob_.size()));
     }
-    cache[&tok] = v;
+    tok.token_vocab_ = v;
     return v;
 }
 

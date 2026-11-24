@@ -8,6 +8,8 @@
 #include "json_grammar.hpp"
 #include "tokenizer.hpp"
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -166,12 +168,38 @@ public:
     // Consumes what it can from buf (bytes after the body stay there for the next request).
     Status feed(std::string& buf, std::string& body);
 
+    static constexpr size_t kMaxTrailerBytes = 16 * 1024; // all trailer lines incl. CRLFs; more -> TooLarge
+
 private:
     enum class State { Size, Data, DataEnd, Trailer, Done };
     State state_ = State::Size;
     size_t remaining_ = 0;
+    size_t trailer_bytes_ = 0;
     size_t max_body_;
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// HTTP request framing (RFC 9112): kept strict because a lenient parser behind a proxy that frames the request
+// differently enables request smuggling.
+// ---------------------------------------------------------------------------------------------------------------
+
+using HttpHeaders = std::vector<std::pair<std::string, std::string>>; // names lower-cased, values trimmed
+
+// Header field lines after the request line, separated by "\n" or "\r\n". False for a line without ':', an
+// empty field name or whitespace inside / before the name (obs-fold continuation lines included).
+bool parse_header_fields(const std::string& block, HttpHeaders& out);
+
+struct BodyFraming {
+    enum class Kind { None, Length, Chunked };
+    Kind kind = Kind::None;
+    size_t length = 0;
+    int error = 0; // HTTP status to reject the request with (400, 411, 413, 501); 0: framing is valid
+};
+
+// Every Content-Length / Transfer-Encoding field counts: Content-Length must be ASCII digits and identical when
+// repeated, both together are rejected, and the only supported transfer coding is a lone "chunked".
+// `require_length`: a body-less request without either header gets 411 (POST).
+BodyFraming body_framing(const HttpHeaders& headers, bool require_length, size_t max_body);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Host sampling
@@ -201,8 +229,10 @@ public:
     // skips the host sampler. Records t and returns true when it is kept; otherwise call sample().
     bool try_accept(int32_t t);
 
-    double mask_ms() const { return mask_ms_; }
-    int masked_steps() const { return masked_steps_; }
+    // Safe to read from another thread while the sampling thread is still running (the batch scheduler's
+    // connection thread logs them after a cancel, possibly mid decode_step).
+    double mask_ms() const { return static_cast<double>(mask_ns_.load(std::memory_order_relaxed)) * 1e-6; }
+    int masked_steps() const { return masked_steps_.load(std::memory_order_relaxed); }
 
 private:
     enum class Phase { Header, Thinking, Content, Tool, Closed };
@@ -219,8 +249,8 @@ private:
     std::vector<int32_t> counts_ids_;    // distinct generated non-special ids
     std::vector<int32_t> counts_;        // indexed by id (lazily sized)
     std::vector<int32_t> allowed_;       // scratch
-    double mask_ms_ = 0.0;
-    int masked_steps_ = 0;
+    std::atomic<int64_t> mask_ns_{0};
+    std::atomic<int> masked_steps_{0};
 
     void accept(int32_t t);
 };

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <list>
 #include <memory>
@@ -48,7 +49,9 @@ void on_stop_signal(int) { g_stop.store(true); }
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 64 * 1024 * 1024;
 constexpr int kMaxConnections = 64;
-constexpr int kIdleTimeoutMs = 30000;
+constexpr int kIdleTimeoutMs = 30000;    // keep-alive wait for the first byte of the next request
+constexpr int kHeaderTimeoutMs = 30000;  // whole header block, from its first byte (a slow drip cannot reset it)
+constexpr int kBodyTimeoutMs = 120000;   // whole body, from the end of the headers
 constexpr int kPollTickMs = 200;
 constexpr int kDefaultMaxTokens = 4096;
 
@@ -60,7 +63,7 @@ struct HttpRequest {
     std::string method;
     std::string path;
     std::string version;
-    std::vector<std::pair<std::string, std::string>> headers; // names lower-cased
+    HttpHeaders headers; // names lower-cased
     std::string body;
 
     std::string header(const std::string& name) const {
@@ -100,21 +103,22 @@ bool send_all(int fd, const std::string& s) { return send_all(fd, s.data(), s.si
 
 enum class ReadResult { Ok, Closed, Timeout, Stopped, Error };
 
-// poll() in short ticks so a blocked reader notices shutdown without SO_RCVTIMEO.
-ReadResult recv_more(int fd, std::string& buf, int timeout_ms) {
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+using Clock = std::chrono::steady_clock;
+
+// poll() in short ticks so a blocked reader notices shutdown without SO_RCVTIMEO. The deadline is absolute: a
+// caller looping over recv_more keeps one budget for the whole header block / body however slowly bytes arrive.
+ReadResult recv_more(int fd, std::string& buf, Clock::time_point deadline) {
     while (true) {
         if (g_stop.load()) return ReadResult::Stopped;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (left <= 0) return ReadResult::Timeout;
         pollfd pfd{fd, POLLIN, 0};
-        int r = ::poll(&pfd, 1, kPollTickMs);
+        int r = ::poll(&pfd, 1, static_cast<int>(std::min<long long>(left, kPollTickMs)));
         if (r < 0) {
             if (errno == EINTR) continue;
             return ReadResult::Error;
         }
-        if (r == 0) {
-            if (std::chrono::steady_clock::now() >= deadline) return ReadResult::Timeout;
-            continue;
-        }
+        if (r == 0) continue;
         char tmp[16384];
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n < 0) {
@@ -174,12 +178,12 @@ class SseWriter {
 public:
     explicit SseWriter(int fd) : fd_(fd) {}
 
-    bool begin() {
+    bool begin(bool keep_alive) {
         std::string head = std::string("HTTP/1.1 200 OK\r\n") + kCorsHeaders +
                            "Content-Type: text/event-stream\r\n"
                            "Cache-Control: no-cache\r\n"
                            "X-Accel-Buffering: no\r\n"
-                           "Connection: keep-alive\r\n"
+                           "Connection: " + (keep_alive ? "keep-alive" : "close") + "\r\n"
                            "Transfer-Encoding: chunked\r\n\r\n";
         ok_ = send_all(fd_, head);
         return ok_;
@@ -224,12 +228,23 @@ struct GenResult {
 
 enum class EmitAction { Continue, Stop, Abort };
 
+// Checked by the handlers before an SSE stream starts (so a bad prompt is a plain HTTP 400) and again by the
+// generators, which are the ones relying on it.
+void validate_prompt(const std::vector<int32_t>& prompt, int ctx) {
+    if (prompt.empty()) throw RequestError(400, "prompt is empty after tokenization");
+    if (static_cast<int64_t>(prompt.size()) >= ctx) {
+        throw RequestError(400, "prompt has " + std::to_string(prompt.size()) +
+                                    " tokens, which exceeds the context window (" + std::to_string(ctx) + ")");
+    }
+}
+
 class Generator {
 public:
     Generator(InklingEngine& engine, const InklingTokenizer& tok, DSparkDraft* draft, int prefix_slots)
         : engine_(engine), tok_(tok), draft_(draft), prefix_slots_(std::max(0, prefix_slots)) {}
 
     int prefix_slots() const { return prefix_slots_; }
+    int max_context() const { return engine_.max_context(); }
 
     std::mutex& mutex() { return mu_; }
     bool busy() const { return busy_.load(); }
@@ -271,11 +286,7 @@ public:
         res.prompt_tokens = static_cast<int>(prompt.size());
         res.host_sampled = gp.policy != nullptr;
         const int ctx = engine_.max_context();
-        if (prompt.empty()) throw RequestError(400, "prompt is empty after tokenization");
-        if (res.prompt_tokens >= ctx) {
-            throw RequestError(400, "prompt has " + std::to_string(prompt.size()) +
-                                        " tokens, which exceeds the context window (" + std::to_string(ctx) + ")");
-        }
+        validate_prompt(prompt, ctx);
         const int room = ctx - res.prompt_tokens;
         int max_new = gp.max_tokens < 0 ? std::min(room, kDefaultMaxTokens) : std::min(room, gp.max_tokens);
         if (max_new <= 0) {
@@ -320,8 +331,12 @@ public:
             const std::vector<int32_t>& tokens;
             const std::vector<float>& extra;
             bool armed;
-            ~DeferredCapture() { if (armed) g.try_store_checkpoint(tokens, extra); }
-        } deferred{*this, cp_tokens, draft_extra, defer};
+            // Unwinding (a failed decode step) leaves the engine state suspect: never checkpoint it then.
+            int uncaught;
+            ~DeferredCapture() {
+                if (armed && std::uncaught_exceptions() <= uncaught) g.try_store_checkpoint(tokens, extra);
+            }
+        } deferred{*this, cp_tokens, draft_extra, defer, std::uncaught_exceptions()};
 
         res.finish_reason = "length";
         // A TokenPolicy needs every step's logits on the host, which speculative decoding never materializes for
@@ -534,11 +549,7 @@ public:
         res.prompt_tokens = static_cast<int>(prompt.size());
         res.host_sampled = gp.policy != nullptr;
         const int ctx = engine_.max_context();
-        if (prompt.empty()) throw RequestError(400, "prompt is empty after tokenization");
-        if (res.prompt_tokens >= ctx) {
-            throw RequestError(400, "prompt has " + std::to_string(prompt.size()) +
-                                        " tokens, which exceeds the context window (" + std::to_string(ctx) + ")");
-        }
+        validate_prompt(prompt, ctx);
         const int room = ctx - res.prompt_tokens;
         const int max_new = gp.max_tokens < 0 ? std::min(room, kDefaultMaxTokens) : std::min(room, gp.max_tokens);
         if (max_new <= 0) {
@@ -884,7 +895,8 @@ GenResult run_gen(ServerCtx& ctx, const std::vector<int32_t>& prompt, const GenP
 struct Reply {
     int status = 200;
     std::string body;
-    bool streamed = false; // response already written by an SSE handler
+    bool streamed = false;   // response already written by an SSE handler
+    bool close_conn = false; // the SSE stream was cut short (no terminating chunk): the socket cannot be reused
 };
 
 std::string tool_calls_json(const std::vector<ToolCallOut>& calls) {
@@ -897,13 +909,14 @@ std::string tool_calls_json(const std::vector<ToolCallOut>& calls) {
     return out + "]";
 }
 
-Reply handle_chat(ServerCtx& ctx, const Json& req, int fd) {
+Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
     ChatRequest cr = parse_chat_request(req);
     cr.gp.policy = make_token_policy(ctx.tok, cr);
     const GenParams& gp = cr.gp;
 
     std::string prompt_text = ctx.tok.format_chat(cr.messages, cr.fmt);
     std::vector<int32_t> prompt = ctx.tok.encode(prompt_text);
+    validate_prompt(prompt, ctx.gen.max_context());
 
     const std::string id = random_id("chatcmpl-");
     const long created = static_cast<long>(std::time(nullptr));
@@ -965,7 +978,12 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd) {
     SseWriter sse(fd);
     Reply rep;
     rep.streamed = true;
-    if (!sse.begin()) return rep;
+    // Every return below goes through this: a stream without its terminating chunk must not be reused.
+    auto finish_stream = [&] {
+        rep.close_conn = !sse.ok();
+        return rep;
+    };
+    if (!sse.begin(keep_alive)) return finish_stream();
     auto send_delta = [&](const std::string& delta_body) {
         return sse.event(head + "{\"index\":0,\"delta\":" + delta_body + ",\"logprobs\":null,\"finish_reason\":null}]}");
     };
@@ -995,11 +1013,11 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd) {
     } catch (const RequestError& e) {
         sse.event(error_json(e.what(), "invalid_request_error", e.param));
         sse.end();
-        return rep;
+        return finish_stream();
     } catch (const std::exception& e) {
         sse.event(error_json(e.what(), "server_error"));
         sse.end();
-        return rep;
+        return finish_stream();
     }
     {
         Visible v;
@@ -1008,11 +1026,11 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd) {
     }
     log_gen("chat(stream)", r);
     log_policy(gp);
-    if (r.finish_reason == "abort" && !sse.ok()) return rep;
+    if (r.finish_reason == "abort" && !sse.ok()) return finish_stream();
     sse.event(head + "{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":" + jstr(finish_reason(r)) + "}]}");
     if (cr.include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
     sse.end();
-    return rep;
+    return finish_stream();
 }
 
 std::vector<int32_t> parse_completion_prompt(const ServerCtx& ctx, const Json& req) {
@@ -1034,8 +1052,9 @@ std::vector<int32_t> parse_completion_prompt(const ServerCtx& ctx, const Json& r
     throw RequestError(400, "'prompt' must be a string, [string] or an array of token ids", "prompt");
 }
 
-Reply handle_completions(ServerCtx& ctx, const Json& req, int fd) {
+Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_alive) {
     std::vector<int32_t> prompt = parse_completion_prompt(ctx, req);
+    validate_prompt(prompt, ctx.gen.max_context());
     GenParams gp = parse_gen_params(req);
     if (gp.max_tokens < 0) gp.max_tokens = 16; // OpenAI /v1/completions default
     if (gp.presence_penalty != 0.0f || gp.frequency_penalty != 0.0f) {
@@ -1075,7 +1094,12 @@ Reply handle_completions(ServerCtx& ctx, const Json& req, int fd) {
     SseWriter sse(fd);
     Reply rep;
     rep.streamed = true;
-    if (!sse.begin()) return rep;
+    // Every return below goes through this: a stream without its terminating chunk must not be reused.
+    auto finish_stream = [&] {
+        rep.close_conn = !sse.ok();
+        return rep;
+    };
+    if (!sse.begin(keep_alive)) return finish_stream();
     auto send_text = [&](const std::string& t) {
         if (t.empty()) return true;
         return sse.event(head + "{\"text\":" + jstr(t) + ",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}");
@@ -1090,20 +1114,20 @@ Reply handle_completions(ServerCtx& ctx, const Json& req, int fd) {
     } catch (const RequestError& e) {
         sse.event(error_json(e.what(), "invalid_request_error", e.param));
         sse.end();
-        return rep;
+        return finish_stream();
     } catch (const std::exception& e) {
         sse.event(error_json(e.what(), "server_error"));
         sse.end();
-        return rep;
+        return finish_stream();
     }
     if (!stop.matched()) send_text(stop.push(utf8.flush()).text + stop.flush());
     log_gen("completion(stream)", r);
-    if (r.finish_reason == "abort" && !sse.ok()) return rep;
+    if (r.finish_reason == "abort" && !sse.ok()) return finish_stream();
     sse.event(head + "{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":" +
               jstr(public_finish(r.finish_reason)) + "}]}");
     if (include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
     sse.end();
-    return rep;
+    return finish_stream();
 }
 
 std::string model_obj(const ServerCtx& ctx) {
@@ -1111,7 +1135,7 @@ std::string model_obj(const ServerCtx& ctx) {
            ",\"owned_by\":\"inkling\"}";
 }
 
-Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd) {
+Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive) {
     const std::string& m = req.method;
     const std::string& p = req.path;
     if (p == "/health" || p == "/v1/health") {
@@ -1154,7 +1178,7 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd) {
             return {400, error_json(e.what())};
         }
         if (!body.is_obj()) return {400, error_json("request body must be a JSON object")};
-        return is_chat ? handle_chat(ctx, body, fd) : handle_completions(ctx, body, fd);
+        return is_chat ? handle_chat(ctx, body, fd, keep_alive) : handle_completions(ctx, body, fd, keep_alive);
     }
     return {404, error_json("unknown endpoint: " + m + " " + p)};
 }
@@ -1163,22 +1187,25 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd) {
 bool read_request(int fd, std::string& buf, HttpRequest& req, int& err_status) {
     err_status = 0;
     size_t hdr_end;
+    // Idle keep-alive connections close silently; once a request has started, its header block shares one budget.
+    const Clock::time_point idle_deadline = Clock::now() + std::chrono::milliseconds(kIdleTimeoutMs);
+    std::optional<Clock::time_point> header_deadline;
     while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
         if (buf.size() > kMaxHeaderBytes) {
             err_status = 431;
             return false;
         }
-        ReadResult rr = recv_more(fd, buf, kIdleTimeoutMs);
+        if (!buf.empty() && !header_deadline) header_deadline = Clock::now() + std::chrono::milliseconds(kHeaderTimeoutMs);
+        ReadResult rr = recv_more(fd, buf, header_deadline ? *header_deadline : idle_deadline);
         if (rr != ReadResult::Ok) {
             if (rr == ReadResult::Timeout && !buf.empty()) err_status = 408;
             return false;
         }
     }
-    std::istringstream hs(buf.substr(0, hdr_end));
-    std::string line;
-    std::getline(hs, line);
+    const std::string head = buf.substr(0, hdr_end);
+    const size_t line_end = std::min(head.find('\n'), head.size());
     {
-        std::istringstream ls(trim(line));
+        std::istringstream ls(trim(head.substr(0, line_end)));
         std::string target;
         ls >> req.method >> target >> req.version;
         if (req.method.empty() || target.empty() || req.version.rfind("HTTP/1.", 0) != 0) {
@@ -1189,15 +1216,21 @@ bool read_request(int fd, std::string& buf, HttpRequest& req, int& err_status) {
         req.path = q == std::string::npos ? target : target.substr(0, q);
         if (req.path.size() > 1 && req.path.back() == '/') req.path.pop_back();
     }
-    while (std::getline(hs, line)) {
-        size_t colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        req.headers.emplace_back(to_lower(trim(line.substr(0, colon))), trim(line.substr(colon + 1)));
+    if (!parse_header_fields(head.substr(std::min(line_end + 1, head.size())), req.headers)) {
+        err_status = 400;
+        return false;
     }
     buf.erase(0, hdr_end + 4);
 
-    if (to_lower(req.header("transfer-encoding")).find("chunked") != std::string::npos) {
-        if (to_lower(req.header("expect")) == "100-continue" && buf.empty()) {
+    const BodyFraming framing = body_framing(req.headers, req.method == "POST", kMaxBodyBytes);
+    if (framing.error) {
+        err_status = framing.error;
+        return false;
+    }
+    const Clock::time_point body_deadline = Clock::now() + std::chrono::milliseconds(kBodyTimeoutMs);
+    const bool expect_continue = to_lower(req.header("expect")) == "100-continue";
+    if (framing.kind == BodyFraming::Kind::Chunked) {
+        if (expect_continue && buf.empty()) {
             if (!send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return false;
         }
         ChunkedDecoder dec(kMaxBodyBytes);
@@ -1208,36 +1241,19 @@ bool read_request(int fd, std::string& buf, HttpRequest& req, int& err_status) {
                 err_status = st == ChunkedDecoder::Status::Error ? 400 : 413;
                 return false;
             }
-            ReadResult rr = recv_more(fd, buf, kIdleTimeoutMs);
+            ReadResult rr = recv_more(fd, buf, body_deadline);
             if (rr != ReadResult::Ok) {
                 if (rr == ReadResult::Timeout) err_status = 408;
                 return false;
             }
         }
     }
-    size_t content_len = 0;
-    std::string cl = req.header("content-length");
-    if (!cl.empty()) {
-        char* end = nullptr;
-        unsigned long long v = std::strtoull(cl.c_str(), &end, 10);
-        if (end == cl.c_str() || *end != '\0') {
-            err_status = 400;
-            return false;
-        }
-        if (v > kMaxBodyBytes) {
-            err_status = 413;
-            return false;
-        }
-        content_len = static_cast<size_t>(v);
-    } else if (req.method == "POST") {
-        err_status = 411;
-        return false;
-    }
-    if (content_len > 0 && to_lower(req.header("expect")) == "100-continue" && buf.size() < content_len) {
+    const size_t content_len = framing.length; // 0 for BodyFraming::Kind::None
+    if (content_len > 0 && expect_continue && buf.size() < content_len) {
         if (!send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return false;
     }
     while (buf.size() < content_len) {
-        ReadResult rr = recv_more(fd, buf, kIdleTimeoutMs);
+        ReadResult rr = recv_more(fd, buf, body_deadline);
         if (rr != ReadResult::Ok) {
             if (rr == ReadResult::Timeout) err_status = 408;
             return false;
@@ -1268,7 +1284,7 @@ void serve_connection(ServerCtx& ctx, int fd) {
         }
         Reply rep;
         try {
-            rep = dispatch(ctx, req, fd);
+            rep = dispatch(ctx, req, fd, keep_alive);
         } catch (const RequestError& e) {
             rep = {e.status, error_json(e.what(), "invalid_request_error", e.param), false};
         } catch (const std::exception& e) {
@@ -1282,7 +1298,7 @@ void serve_connection(ServerCtx& ctx, int fd) {
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "[server] %s %s -> %d%s (%.1f ms)\n", req.method.c_str(), req.path.c_str(),
                      rep.status, rep.streamed ? " sse" : "", ms);
-        if (!ok || !keep_alive) break;
+        if (!ok || !keep_alive || rep.close_conn) break;
     }
 }
 
@@ -1376,17 +1392,23 @@ int run_http_server(InklingEngine& engine,
         }
         int one = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        timeval snd_to{30, 0};
-        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof(snd_to));
+        bool full = false;
         {
             std::lock_guard<std::mutex> lk(conn_mu);
-            if (active >= kMaxConnections) {
-                send_response(cfd, 503, "application/json", error_json("too many connections", "server_error"), false);
-                ::close(cfd);
-                continue;
-            }
-            ++active;
+            full = active >= kMaxConnections;
+            if (!full) ++active;
         }
+        if (full) {
+            // Outside conn_mu (exiting workers decrement under it) and with a short send timeout: a client that
+            // never reads may stall this accept loop for at most a second.
+            timeval rej_to{1, 0};
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &rej_to, sizeof(rej_to));
+            send_response(cfd, 503, "application/json", error_json("too many connections", "server_error"), false);
+            ::close(cfd);
+            continue;
+        }
+        timeval snd_to{30, 0};
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof(snd_to));
         std::thread([&ctx, &conn_mu, &conn_cv, &active, cfd] {
             try {
                 serve_connection(ctx, cfd);

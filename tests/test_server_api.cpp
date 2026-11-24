@@ -1,5 +1,6 @@
 // Host-only tests of the OpenAI API layer: chat template rendering (tools), channel splitting / tool-call parsing,
-// the JSON (Schema) grammar and its token mask, stop sequences, chunked request bodies and constrained sampling.
+// the JSON (Schema) grammar and its token mask, stop sequences, chunked request bodies and constrained sampling,
+// request validation (non-finite numbers, JSON string edge cases) and HTTP body framing.
 // Needs the model GGUF for the real tokenizer: argv[1] or $INKLING_MODEL (no GPU use).
 
 #include "inkling/gguf.hpp"
@@ -10,9 +11,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
+#include <new>
 #include <random>
 #include <set>
 #include <string>
@@ -532,6 +536,222 @@ void test_chunked() {
     }
 }
 
+
+bool parses(const std::string& text) {
+    try {
+        parse_json(text);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool schema_throws(const std::string& schema) {
+    try {
+        JsonGrammar::from_schema(parse_json(schema));
+    } catch (const JsonSchemaError&) {
+        return true;
+    }
+    return false;
+}
+
+void test_numeric_validation() {
+    std::printf("[numeric validation]\n");
+    check(!parses(R"({"a":1e500})") && !parses("-1e400"), "JSON number overflowing to inf rejected");
+    check(parses("1e-500") && parses("1.7976931348623157e308"), "underflow / DBL_MAX stay valid");
+    Json inf;
+    inf.type = Json::Type::Number;
+    inf.num = std::numeric_limits<double>::infinity();
+    Json nan = inf;
+    nan.num = std::numeric_limits<double>::quiet_NaN();
+    check_eq(json_dump(inf), "null", "programmatic inf dumps as null");
+    check_eq(json_dump(nan), "null", "programmatic nan dumps as null");
+
+    auto gen_status = [](const std::string& body) { return expect_status([&] { parse_gen_params(parse_json(body)); }); };
+    for (const char* body : {R"({"temperature":"NaN"})", R"({"temperature":"Infinity"})", R"({"top_p":"-inf"})",
+                             R"({"min_p":"1e500"})", R"({"max_tokens":"inf"})", R"({"top_k":"nan"})",
+                             R"({"presence_penalty":"NaN"})", R"({"seed":"Infinity"})"}) {
+        check(gen_status(body) == 400, std::string("non-finite numeric string -> 400: ") + body);
+    }
+    check(gen_status(R"({"seed":1e19})") == 400, "seed >= 2^63 -> 400");
+    check(gen_status(R"({"seed":9223372036854775808})") == 400, "seed == 2^63 -> 400");
+    check(gen_status(R"({"seed":-1e19})") == 400, "seed < -2^63 -> 400");
+    check(gen_status(R"({"seed":-9223372036854775808})") == 0, "seed == -2^63 accepted");
+    check(parse_gen_params(parse_json(R"({"seed":-1})")).seed == ~uint64_t{0}, "negative seed wraps like int64");
+    check(parse_gen_params(parse_json(R"({"seed":"42"})")).seed == 42, "numeric string seed");
+    check(parse_gen_params(parse_json(R"({"top_k":1e300})")).top_k == std::numeric_limits<int>::max(), "huge top_k clamps to INT_MAX");
+    check(parse_gen_params(parse_json(R"({"top_k":-5})")).top_k == 0, "negative top_k clamps to 0");
+    check(std::isfinite(parse_gen_params(parse_json(R"({"temperature":1e300})")).temperature), "huge temperature stays a finite float");
+    const uint64_t s1 = parse_gen_params(parse_json("{}")).seed, s2 = parse_gen_params(parse_json("{}")).seed;
+    check(s1 != s2, "default seeds differ between requests");
+
+    auto effort_status = [](const std::string& v) {
+        return expect_status([&] { parse_reasoning_effort(parse_json(R"({"reasoning_effort":)" + v + "}"), 0.9); });
+    };
+    check(effort_status(R"("nan")") == 400 && effort_status(R"("inf")") == 400 && effort_status(R"("-Infinity")") == 400,
+          "non-finite reasoning_effort strings -> 400");
+    check(effort_status(R"("0.5")") == 0 && effort_status(R"("high")") == 0, "valid reasoning_effort strings");
+}
+
+void test_json_strings() {
+    std::printf("[JSON strings]\n");
+    check(!parses("\"a\nb\"") && !parses("\"a\tb\"") && !parses(std::string("\"a\x1f\"")) &&
+              !parses(std::string("\"a\0b\"", 5)),
+          "unescaped control characters rejected");
+    check(!parses("{\"k\ney\":1}"), "unescaped control character in a key rejected");
+    check(parses("\"a\\nb\\t\x7f\""), "escaped controls and DEL accepted");
+    const std::string fffd = "\xEF\xBF\xBD", grin = "\xF0\x9F\x98\x80";
+    auto str = [](const std::string& lit) { return parse_json("\"" + lit + "\"").str; };
+    check_eq(str(R"(😀)"), grin, "surrogate pair");
+    check_eq(str(R"(\uD800\uD800)"), fffd + fffd, "two high surrogates -> two U+FFFD");
+    check_eq(str(R"(\uD800😀)"), fffd + grin, "lone high surrogate, then a valid pair");
+    check_eq(str(R"(\uD800\uDBFF􏿿)"), fffd + fffd + "\xF4\x8F\xBF\xBF", "high-surrogate run ends in a pair");
+    check_eq(str(R"(\uDFFF)"), fffd, "lone low surrogate");
+    check_eq(str(R"(\uDE00\uD83D)"), fffd + fffd, "reversed pair");
+    check_eq(str(R"(\uD800A)"), fffd + "A", "high surrogate followed by a BMP escape");
+    check_eq(str(R"(\uD800x)"), fffd + "x", "high surrogate followed by a plain char");
+    check_eq(str(R"(\uD800)"), fffd, "high surrogate at the end");
+    const std::string mixed = str(R"(𐏿\uDC00\uD800𐀀z)");
+    bool utf8_ok = true;
+    for (size_t i = 0; i < mixed.size();) {
+        const size_t n = utf8_seq_len(mixed, i);
+        if (n == 0) {
+            utf8_ok = false;
+            break;
+        }
+        i += n;
+    }
+    check(utf8_ok && json_escape(mixed) == mixed, "decoded surrogate soup is valid UTF-8");
+}
+
+void test_grammar_schema_edges(const InklingTokenizer& tok) {
+    std::printf("[JsonGrammar schema edges]\n");
+    auto valid = [](const std::shared_ptr<const JsonGrammar>& g, const std::string& s) {
+        JsonMatcher m(g);
+        return m.advance(s) && m.can_finish();
+    };
+    auto prefix_ok = [](const std::shared_ptr<const JsonGrammar>& g, const std::string& s) {
+        JsonMatcher m(g);
+        return m.advance(s);
+    };
+    auto nested = JsonGrammar::from_schema(parse_json(R"({"type":"object","allOf":[
+        {"allOf":[{"properties":{"a":{"type":"integer"}},"required":["a"]}]},
+        {"properties":{"b":{"type":"string"}}}],"additionalProperties":false})"));
+    check(valid(nested, R"({"a":1,"b":"x"})"), "nested allOf: merged properties accepted");
+    check(!prefix_ok(nested, R"({"a":"x")"), "nested allOf: inner property schema enforced");
+    check(!prefix_ok(nested, R"({"b":"x"})"), "nested allOf: inner required enforced");
+    check(!prefix_ok(nested, R"({"c")"), "nested allOf: additionalProperties false");
+
+    auto closed = JsonGrammar::from_schema(parse_json(R"({"allOf":[
+        {"type":"object","properties":{"a":{}},"additionalProperties":true},{"additionalProperties":false}]})"));
+    check(valid(closed, R"({"a":1})") && !prefix_ok(closed, R"({"z")"), "additionalProperties false beats an earlier true");
+    auto both = JsonGrammar::from_schema(parse_json(R"({"type":"object","allOf":[
+        {"additionalProperties":{"type":"integer"}},{"additionalProperties":{"type":"number"}}]})"));
+    check(valid(both, R"({"k":3})") && !prefix_ok(both, R"({"k":3.5)"), "two additionalProperties schemas both apply");
+
+    auto chain = JsonGrammar::from_schema(parse_json(R"({"allOf":[{"$ref":"#/$defs/A"}],"additionalProperties":false,
+        "$defs":{"A":{"$ref":"#/$defs/B"},"B":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}})"));
+    check(valid(chain, R"({"x":1})") && !prefix_ok(chain, R"({"x":"s")") && !prefix_ok(chain, R"({"y")"),
+          "allOf follows a $ref chain");
+    bool cyc_ok = true;
+    std::shared_ptr<const JsonGrammar> cyc;
+    try {
+        cyc = JsonGrammar::from_schema(parse_json(R"({"$ref":"#/$defs/A","$defs":{
+            "A":{"type":"object","allOf":[{"$ref":"#/$defs/B"}],"properties":{"a":{"type":"integer"}},"additionalProperties":false},
+            "B":{"allOf":[{"$ref":"#/$defs/A"}],"properties":{"b":{"type":"integer"}}}}})"));
+    } catch (const std::exception&) {
+        cyc_ok = false;
+    }
+    check(cyc_ok && valid(cyc, R"({"a":1,"b":2})") && !prefix_ok(cyc, R"({"b":"s")"), "allOf cycle merges once and terminates");
+
+    check(schema_throws(R"({"$ref":"#"})"), "direct $ref cycle rejected");
+    check(schema_throws(R"({"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/B"},"B":{"$ref":"#/$defs/A"}}})"),
+          "mutual $ref cycle rejected");
+    check(schema_throws(R"({"$ref":"#/$defs/A","$defs":{"A":{"anyOf":[{"$ref":"#/$defs/A"},{"type":"string"}]}}})"),
+          "left-recursive anyOf cycle rejected");
+    check(schema_throws(R"({"type":"object","properties":{"p":{"$ref":"#/properties/p"}}})"),
+          "self-referencing property schema rejected");
+    check(!schema_throws(R"({"$ref":"#/$defs/A","$defs":{"A":{"type":"object","properties":{"b":{"$ref":"#/$defs/B"}}},
+        "B":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/A"},{"type":"null"}]}}}})"),
+          "recursion through object / array still allowed");
+
+    // A vocab cache keyed by address would hand a tokenizer rebuilt at the same address its predecessor's vocab.
+    alignas(InklingTokenizer) unsigned char storage[sizeof(InklingTokenizer)];
+    auto* t1 = new (storage) InklingTokenizer(tok);
+    const auto v1 = TokenVocab::get(*t1);
+    check(v1 == TokenVocab::get(tok) && v1->size() == tok.vocab_size(), "a tokenizer copy shares the vocab");
+    t1->~InklingTokenizer();
+    auto* t2 = new (storage) InklingTokenizer();
+    const auto v2 = TokenVocab::get(*t2);
+    check(static_cast<void*>(t2) == static_cast<void*>(t1) && v2 != v1 && v2->size() == 0,
+          "tokenizer recreated at the same address gets a fresh vocab");
+    check(TokenVocab::get(*t2) == v2, "vocab is cached per instance");
+    t2->~InklingTokenizer();
+    check(v1->size() == tok.vocab_size(), "the old vocab stays valid for its holders");
+}
+
+void test_http_framing() {
+    std::printf("[HTTP framing]\n");
+    HttpHeaders h;
+    check(parse_header_fields("Host: x\r\nContent-Type:  application/json \r\nX-Empty:\r\n", h) && h.size() == 3 &&
+              h[0] == std::make_pair(std::string("host"), std::string("x")) && h[1].second == "application/json" &&
+              h[2].second.empty(),
+          "header fields parsed, names lower-cased, values trimmed");
+    for (const char* bad : {"NoColonHere\r\n", "Content-Length : 5\r\n", " Content-Length: 5\r\n",
+                            "Host: x\r\n\tfolded\r\n", ": empty-name\r\n", "Bad Name: v\r\n"}) {
+        HttpHeaders hb;
+        check(!parse_header_fields(bad, hb), std::string("malformed header line rejected: ") + bad);
+    }
+    auto framing = [](const std::string& block, bool post = true) {
+        HttpHeaders hh;
+        if (!parse_header_fields(block, hh)) return BodyFraming{BodyFraming::Kind::None, 0, -1};
+        return body_framing(hh, post, 1 << 20);
+    };
+    BodyFraming f = framing("Content-Length: 42\r\n");
+    check(f.error == 0 && f.kind == BodyFraming::Kind::Length && f.length == 42, "Content-Length parsed");
+    f = framing("Content-Length: 7\r\ncontent-length: 7\r\n");
+    check(f.error == 0 && f.length == 7, "identical duplicate Content-Length accepted");
+    check(framing("Content-Length: 7\r\nContent-Length: 8\r\n").error == 400, "conflicting Content-Length -> 400");
+    for (const char* cl : {"-0", "+5", "5 5", "0x10", "5,5", "5a", "99999999999999999999", "1.0"}) {
+        check(framing(std::string("Content-Length: ") + cl + "\r\n").error == 400, std::string("strict Content-Length rejects ") + cl);
+    }
+    check(framing("Content-Length: 2000000\r\n").error == 413, "Content-Length over the cap -> 413");
+    f = framing("Transfer-Encoding: chunked\r\n");
+    check(f.error == 0 && f.kind == BodyFraming::Kind::Chunked, "chunked");
+    check(framing("Transfer-Encoding: Chunked \r\n").kind == BodyFraming::Kind::Chunked, "chunked is case-insensitive");
+    check(framing("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n").error == 400, "TE + CL -> 400");
+    check(framing("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n").error == 400, "CL + TE -> 400");
+    check(framing("Transfer-Encoding: gzip\r\n").error == 501, "unsupported coding -> 501");
+    check(framing("Transfer-Encoding: gzip, chunked\r\n").error == 501, "coding list -> 501");
+    check(framing("Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n").error == 501, "second TE field counts");
+    check(framing("Transfer-Encoding: xchunked\r\n").error == 501, "no substring match on chunked");
+    check(framing("Transfer-Encoding: \r\n").error == 400, "empty Transfer-Encoding -> 400");
+    check(framing("Host: x\r\n").error == 411, "POST without a length -> 411");
+    f = framing("Host: x\r\n", false);
+    check(f.error == 0 && f.kind == BodyFraming::Kind::None, "GET without a body");
+}
+
+void test_chunked_trailers() {
+    std::printf("[ChunkedDecoder trailers]\n");
+    const std::string line = "X-T: " + std::string(1000, 'a') + "\r\n";
+    {
+        ChunkedDecoder dec(1 << 20);
+        std::string buf = "1\r\na\r\n0\r\n", body;
+        for (size_t i = 0; i < 10; ++i) buf += line;
+        buf += "\r\n";
+        check(dec.feed(buf, body) == ChunkedDecoder::Status::Done && body == "a", "trailers under the cap are skipped");
+    }
+    {
+        ChunkedDecoder dec(1 << 20);
+        std::string buf = "0\r\n", body;
+        ChunkedDecoder::Status st = ChunkedDecoder::Status::NeedMore;
+        for (size_t i = 0; i < 100 && st == ChunkedDecoder::Status::NeedMore; ++i) {
+            buf += line; // streamed like a client that never ends its trailer section
+            st = dec.feed(buf, body);
+        }
+        check(st == ChunkedDecoder::Status::TooLarge, "endless trailer lines -> too large");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -546,6 +766,11 @@ int main(int argc, char** argv) {
     test_policy(tok);
     test_stop();
     test_chunked();
+    test_numeric_validation();
+    test_json_strings();
+    test_grammar_schema_edges(tok);
+    test_http_framing();
+    test_chunked_trailers();
 
     std::printf("\ntest_server_api: %d / %d PASS\n", g_pass, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;

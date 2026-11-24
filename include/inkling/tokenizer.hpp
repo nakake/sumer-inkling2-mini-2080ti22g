@@ -2,6 +2,7 @@
 
 #include "gguf.hpp"
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -66,6 +67,11 @@ private:
 
     int32_t eos_id_ = 200006;
     int32_t eot_id_ = 200006;
+
+    // TokenVocab::get's per-instance cache (a const TokenVocab), guarded by TokenVocab's lock. It lives here, not
+    // in a map keyed by address, so a tokenizer recreated at a freed one's address never sees a stale vocab.
+    friend class TokenVocab;
+    mutable std::shared_ptr<const void> token_vocab_;
 
     std::vector<int32_t> bpe_encode_chunk(const std::string& chunk) const;
     std::vector<std::string> pretokenize_gpt4o(const std::string& text) const;

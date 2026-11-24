@@ -18,15 +18,17 @@ public:
 };
 
 // A JSON (Schema) grammar compiled for byte-level matching. Supported keywords: type (incl. union arrays),
-// properties, required, additionalProperties (bool or schema), items, enum, const, anyOf / oneOf, allOf (merged
-// shallowly), local $ref ("#", "#/$defs/..", "#/definitions/.."), recursion through $ref. Other keywords
+// properties, required, additionalProperties (bool or schema), items, enum, const, anyOf / oneOf, allOf (flattened
+// through nested allOf and $ref; properties / required unioned, the most restrictive additionalProperties wins),
+// local $ref ("#", "#/$defs/..", "#/definitions/.."), recursion through $ref inside an object or array. Other keywords
 // (pattern, minLength, format, ...) are not enforced. enum / const values must be produced in compact form
 // (json_dump of the schema value). Immutable once built, so requests share it freely.
 class JsonGrammar {
 public:
     // response_format {"type":"json_object"}: any JSON object at the root.
     static std::shared_ptr<const JsonGrammar> any_object();
-    // Throws JsonSchemaError for unsupported or contradictory schemas.
+    // Throws JsonSchemaError for unsupported or contradictory schemas, and for $ref recursion that never passes
+    // through an object or array ({"$ref":"#"}, A -> B -> A).
     static std::shared_ptr<const JsonGrammar> from_schema(const Json& schema);
 
     enum class Kind : uint8_t { Object, Array, String, Number, Integer, Literal, Union };

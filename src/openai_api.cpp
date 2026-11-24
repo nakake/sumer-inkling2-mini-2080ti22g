@@ -46,12 +46,21 @@ Json make_str(const std::string& s) {
 
 } // namespace
 
-std::string random_id(const char* prefix) {
+namespace {
+
+// One seeded engine for ids and default seeds: std::random_device can be a syscall (or throw) per request.
+uint64_t random_u64() {
     static std::mutex mu;
     static std::mt19937_64 rng(std::random_device{}());
     std::lock_guard<std::mutex> lk(mu);
+    return rng();
+}
+
+} // namespace
+
+std::string random_id(const char* prefix) {
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(rng()));
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(random_u64()));
     return std::string(prefix) + buf;
 }
 
@@ -77,13 +86,15 @@ ChatTokenIds ChatTokenIds::from(const InklingTokenizer& tok) {
 std::optional<double> num_field(const Json& o, const char* key) {
     const Json* v = o.get(key);
     if (!v || v->is_null()) return std::nullopt;
-    if (v->is_num()) return v->num;
     if (v->is_str()) {
         char* end = nullptr;
         double d = std::strtod(v->str.c_str(), &end);
-        if (end != v->str.c_str() && *end == '\0') return d;
+        // strtod also reads "nan", "inf" and overflows to inf; none of them is a usable parameter
+        if (end != v->str.c_str() && *end == '\0' && std::isfinite(d)) return d;
+    } else if (v->is_num() && std::isfinite(v->num)) {
+        return v->num;
     }
-    throw RequestError(400, std::string("'") + key + "' must be a number", key);
+    throw RequestError(400, std::string("'") + key + "' must be a finite number", key);
 }
 
 bool bool_field(const Json& o, const char* key, bool def) {
@@ -106,7 +117,7 @@ double parse_reasoning_effort(const Json& req, double def) {
         std::string s = to_lower(trim_ws(v->str));
         char* end = nullptr;
         double d = std::strtod(s.c_str(), &end);
-        if (!s.empty() && end != s.c_str() && *end == '\0') e = d;
+        if (!s.empty() && end != s.c_str() && *end == '\0' && std::isfinite(d)) e = d;
         else if (s == "none") e = 0.0;
         else if (s == "minimal") e = 0.1;
         else if (s == "low") e = 0.2;
@@ -142,9 +153,16 @@ std::vector<std::string> parse_stop(const Json& req) {
 
 GenParams parse_gen_params(const Json& req) {
     GenParams gp;
-    if (auto v = num_field(req, "temperature")) gp.temperature = static_cast<float>(std::max(0.0, *v));
+    // num_field only returns finite values; the clamps keep every cast below in the target type's range
+    // (an out-of-range float -> int / double -> float conversion is undefined behaviour).
+    if (auto v = num_field(req, "temperature")) {
+        gp.temperature = static_cast<float>(std::clamp(*v, 0.0, static_cast<double>(std::numeric_limits<float>::max())));
+    }
     if (auto v = num_field(req, "top_p")) gp.top_p = static_cast<float>(std::clamp(*v, 0.0, 1.0));
-    if (auto v = num_field(req, "top_k")) gp.top_k = static_cast<int>(std::max(0.0, *v));
+    // top_k beyond the vocabulary keeps every token, exactly like INT_MAX does
+    if (auto v = num_field(req, "top_k")) {
+        gp.top_k = static_cast<int>(std::clamp(*v, 0.0, static_cast<double>(std::numeric_limits<int>::max())));
+    }
     if (auto v = num_field(req, "min_p")) gp.min_p = static_cast<float>(std::clamp(*v, 0.0, 1.0));
     std::optional<double> mt = num_field(req, "max_completion_tokens");
     if (!mt) mt = num_field(req, "max_tokens");
@@ -153,10 +171,13 @@ GenParams parse_gen_params(const Json& req) {
         gp.max_tokens = static_cast<int>(std::min(*mt, 1e9));
     }
     if (auto v = num_field(req, "seed")) {
+        // [-2^63, 2^63): both bounds are exact doubles, and every double in between fits int64_t
+        if (!(*v >= -9223372036854775808.0 && *v < 9223372036854775808.0)) {
+            throw RequestError(400, "'seed' must be a 64-bit signed integer", "seed");
+        }
         gp.seed = static_cast<uint64_t>(static_cast<int64_t>(*v));
     } else {
-        std::random_device rd;
-        gp.seed = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+        gp.seed = random_u64();
     }
     if (const Json* n = req.get("n"); n && n->is_num() && n->num != 1.0) {
         throw RequestError(400, "only n=1 is supported", "n");
@@ -649,6 +670,9 @@ ChunkedDecoder::Status ChunkedDecoder::feed(std::string& buf, std::string& body)
                 const size_t eol = buf.find("\r\n");
                 if (eol == std::string::npos) return buf.size() > kMaxLine ? Status::Error : Status::NeedMore;
                 const bool last = eol == 0;
+                // Trailers are discarded, so without a cap a client could stream them forever.
+                trailer_bytes_ += eol + 2;
+                if (trailer_bytes_ > kMaxTrailerBytes) return Status::TooLarge;
                 buf.erase(0, eol + 2);
                 if (last) {
                     state_ = State::Done;
@@ -790,6 +814,88 @@ int32_t sample_candidates(const float* logits, int32_t n, const int32_t* cand, i
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// HTTP request framing
+// ---------------------------------------------------------------------------------------------------------------
+
+bool parse_header_fields(const std::string& block, HttpHeaders& out) {
+    auto is_ows = [](char c) { return c == ' ' || c == '\t'; };
+    size_t pos = 0;
+    while (pos < block.size()) {
+        size_t eol = block.find('\n', pos);
+        if (eol == std::string::npos) eol = block.size();
+        std::string line = block.substr(pos, eol - pos);
+        pos = eol + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        const size_t colon = line.find(':');
+        // "Name : v" or a folded " v" line must not be re-read as some other header (RFC 9112 5.1 / 5.2)
+        if (colon == std::string::npos || colon == 0) return false;
+        for (size_t i = 0; i < colon; ++i) {
+            const unsigned char c = static_cast<unsigned char>(line[i]);
+            if (c <= 0x20 || c == 0x7F) return false;
+        }
+        size_t a = colon + 1, b = line.size();
+        while (a < b && is_ows(line[a])) ++a;
+        while (b > a && is_ows(line[b - 1])) --b;
+        out.emplace_back(to_lower(line.substr(0, colon)), line.substr(a, b - a));
+    }
+    return true;
+}
+
+BodyFraming body_framing(const HttpHeaders& headers, bool require_length, size_t max_body) {
+    BodyFraming f;
+    bool have_len = false, have_te = false, too_large = false;
+    size_t len = 0;
+    std::vector<std::string> codings;
+    for (const auto& [name, value] : headers) {
+        if (name == "content-length") {
+            // strtoull would also take "+5", " 5", "-0" and wrap on overflow
+            if (value.empty() || value.size() > 19 ||
+                !std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+                f.error = 400;
+                return f;
+            }
+            const size_t v = static_cast<size_t>(std::stoull(value));
+            if (have_len && v != len) {
+                f.error = 400;
+                return f;
+            }
+            have_len = true;
+            len = v;
+            too_large = v > max_body;
+        } else if (name == "transfer-encoding") {
+            have_te = true;
+            size_t p = 0;
+            while (p <= value.size()) {
+                size_t q = value.find(',', p);
+                if (q == std::string::npos) q = value.size();
+                std::string c = to_lower(trim_ws(value.substr(p, q - p)));
+                if (!c.empty()) codings.push_back(std::move(c));
+                p = q + 1;
+            }
+        }
+    }
+    if (have_te) {
+        if (have_len) f.error = 400;
+        else if (codings.empty()) f.error = 400;
+        else if (codings.size() != 1 || codings[0] != "chunked") f.error = 501;
+        else f.kind = BodyFraming::Kind::Chunked;
+        return f;
+    }
+    if (have_len) {
+        if (too_large) {
+            f.error = 413;
+            return f;
+        }
+        f.kind = BodyFraming::Kind::Length;
+        f.length = len;
+        return f;
+    }
+    if (require_length) f.error = 411;
+    return f;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // TokenPolicy
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -885,8 +991,10 @@ int32_t TokenPolicy::sample(std::vector<float>& logits, const GenParams& gp, uin
                 } else {
                     t = sample_candidates(logits.data(), n, allowed_.data(), static_cast<int32_t>(allowed_.size()), gp, seed);
                 }
-                mask_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                ++masked_steps_;
+                // Single writer (the sampling thread): relaxed load + store is enough, readers only need no tearing.
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+                mask_ns_.store(mask_ns_.load(std::memory_order_relaxed) + static_cast<int64_t>(ns), std::memory_order_relaxed);
+                masked_steps_.store(masked_steps_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 break;
             }
             case Phase::Closed:

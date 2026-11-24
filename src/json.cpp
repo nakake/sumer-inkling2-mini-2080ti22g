@@ -122,6 +122,8 @@ private:
             v.type = Json::Type::Number;
             v.str = number_lit();
             v.num = std::strtod(v.str.c_str(), nullptr);
+            // 1e500 overflows to inf, which no JSON writer (nor python_float_repr) can echo back
+            if (!std::isfinite(v.num)) fail("number out of range");
         } else {
             fail("unexpected character");
         }
@@ -192,6 +194,7 @@ private:
             if (p_ >= s_.size()) fail("unterminated string");
             char c = s_[p_++];
             if (c == '"') break;
+            if (static_cast<unsigned char>(c) < 0x20) fail("unescaped control character in string");
             if (c != '\\') {
                 out.push_back(c);
                 continue;
@@ -208,19 +211,25 @@ private:
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
                 case 'u': {
+                    // Unpaired surrogates become U+FFFD: a surrogate code point must never reach put_utf8, whose
+                    // output would be invalid UTF-8. A high surrogate followed by another high one retries the
+                    // pairing with the second.
                     uint32_t cp = hex4();
-                    if (cp >= 0xD800 && cp <= 0xDBFF && p_ + 6 <= s_.size() && s_[p_] == '\\' && s_[p_ + 1] == 'u') {
+                    while (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (!(p_ + 6 <= s_.size() && s_[p_] == '\\' && s_[p_ + 1] == 'u')) {
+                            cp = 0xFFFD;
+                            break;
+                        }
                         p_ += 2;
-                        uint32_t lo = hex4();
+                        const uint32_t lo = hex4();
                         if (lo >= 0xDC00 && lo <= 0xDFFF) {
                             cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                        } else {
-                            put_utf8(out, 0xFFFD);
-                            cp = lo;
+                            break;
                         }
-                    } else if (cp >= 0xD800 && cp <= 0xDFFF) {
-                        cp = 0xFFFD;
+                        put_utf8(out, 0xFFFD);
+                        cp = lo;
                     }
+                    if (cp >= 0xDC00 && cp <= 0xDFFF) cp = 0xFFFD;
                     put_utf8(out, cp);
                     break;
                 }
@@ -233,6 +242,9 @@ private:
 
 // Python repr(float): shortest round-trip digits, fixed notation for 1e-4 <= |v| < 1e16, else d[.ddd]e+XX.
 std::string python_float_repr(double v) {
+    // The parser rejects non-finite numbers; a programmatic inf/nan would print "inf" (no 'e' to find) and
+    // Python's "Infinity" is not JSON either.
+    if (!std::isfinite(v)) return "null";
     if (v == 0.0) return std::signbit(v) ? "-0.0" : "0.0";
     char buf[64];
     int prec = 1;
