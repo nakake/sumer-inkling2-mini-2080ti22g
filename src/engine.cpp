@@ -718,6 +718,13 @@ void InklingEngine::run_layer(
     }
     const bool slots = slot_mode_;
     const int64_t slot_cf = static_cast<int64_t>(slot_conv_floats_);
+    // prefill_slots_packed: cache / conv bases stay at slot 0 and each segment offsets them by its own slot.
+    const std::vector<PackedSegMeta>* packed = packed_segs_;
+    cuda::PackedConvSeg conv_segs[kMaxBatch];
+    int n_conv_segs = 0;
+    if (packed) {
+        for (const PackedSegMeta& sg : *packed) conv_segs[n_conv_segs++] = {sg.slot, sg.row_off, sg.n_tokens};
+    }
 
     const float eps = cfg.f_norm_rms_eps;
     const int n_embd = cfg.n_embd;
@@ -909,14 +916,19 @@ void InklingEngine::run_layer(
         v_proj = d_v_;
     }
 
-    auto post_proj = [&](bool fuse_small) {
+    // Rows [r0, r0 + n) of the batch, continuing sequence `slot` (0 outside packed prefill: bases already set).
+    const int64_t taps_w = static_cast<int64_t>(cfg.n_shortconv_l_cache) * cfg.n_head_kv;
+    auto post_proj = [&](bool fuse_small, int64_t r0, int64_t n, int slot) {
+        const int64_t co = slot * slot_cf;
+        const int64_t ko = slot * kv_slot_bytes;
         return cuda::launch_qkv_post_proj(
-            q_in, r_in, d_q_, d_r_, k_proj, v_proj,
+            q_in + r0 * q_stride, r_in + r0 * r_stride, d_q_ + r0 * q_dim, d_r_ + r0 * r_dim,
+            k_proj + r0 * k_stride, v_proj + r0 * v_stride,
             q_stride, r_stride, k_stride, v_stride,
             lw.attn_q_clip, lw.attn_rel_clip, lw.attn_k_conv, lw.attn_v_conv,
-            lw.is_swa ? nullptr : d_k_taps_, lw.is_swa ? nullptr : d_v_taps_,
-            cp.k_conv, cp.v_conv, kv.k_cache, kv.v_cache,
-            d_pos_, B, kv.cache_len, lw.is_swa, cfg.n_swa,
+            lw.is_swa ? nullptr : d_k_taps_ + r0 * taps_w, lw.is_swa ? nullptr : d_v_taps_ + r0 * taps_w,
+            cp.k_conv + co, cp.v_conv + co, kv.k_cache + ko, kv.v_cache + ko,
+            d_pos_ + r0, n, kv.cache_len, lw.is_swa, cfg.n_swa,
             cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative, cfg.n_shortconv_l_cache,
             cfg.f_qk_clip, cfg.f_relative_clip, eps,
             cfg.n_log_scale_floor, cfg.f_log_scale_alpha, stream_,
@@ -944,55 +956,81 @@ void InklingEngine::run_layer(
             }
             if (!post_proj_slots(false)) throw std::runtime_error("decode_batch: unsupported K/V conv shape");
         }
-    } else if (B > 16 || !post_proj(true)) {
-        // Small batches fold the sink / conv-tap projections into the post-proj launch (prefill keeps cuBLAS).
+    } else if (packed || B > 16 || !post_proj(true, 0, B, 0)) {
+        // Small batches fold the sink / conv-tap projections into the post-proj launch (prefill keeps cuBLAS);
+        // packed prefill projects all rows at once and runs the stateful conv / cache write per segment.
         cuda::launch_linear(lw.attn_sink_proj, x_f32[0], nullptr, d_sinks_, B, scratch_for(lw.attn_sink_proj), cb, stream_, g16(lw.attn_sink_proj));
         if (!lw.is_swa) {
             cuda::launch_linear(lw.attn_k_conv_proj, x_f32[1], nullptr, d_k_taps_, B, scratch_for(lw.attn_k_conv_proj), cb, stream_, g16(lw.attn_k_conv_proj));
             cuda::launch_linear(lw.attn_v_conv_proj, x_f32[2], nullptr, d_v_taps_, B, scratch_for(lw.attn_v_conv_proj), cb, stream_, g16(lw.attn_v_conv_proj));
         }
-        post_proj(false);
+        if (packed) {
+            for (const PackedSegMeta& sg : *packed) post_proj(false, sg.row_off, sg.n_tokens, sg.slot);
+        } else {
+            post_proj(false, 0, B, 0);
+        }
     }
 
     const int attn_extent = lw.is_swa ? cfg.n_swa : cfg.n_relative_extent;
+    const int64_t nb_q = (q_dim + 31) / 32;
     // Prefill Wo goes through cuBLAS on the f32 activations, so the Q8_1 copy is only needed without it.
-    const bool tiled = !slots && B > 16 && opts_.tiled_prefill_attn && cfg.head_dim == 128 && cfg.n_relative == 16 &&
-        cuda::launch_attn_prefill_tiled(
-            d_q_, d_r_, d_sinks_, kv.k_cache, kv.v_cache, lw.attn_rel_bias, gate_ptr, gate_stride,
-            d_wo_in_f32_, scratch_for(lw.wo) ? nullptr : d_wo_in_q8_, d_pos_, B, kv.cache_len, lw.is_swa, cfg.n_swa,
-            cfg.n_head, cfg.n_head_kv, attn_extent, stream_, opts_.kv_type);
-    if (tiled) {
-        // gated attention output is already in d_wo_in_f32_
-    } else if (cuda::attn_gqa_supported(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative)) {
-        cuda::AttnPlan plan = cuda::attn_gqa_plan(max_ctx_hint, lw.is_swa, cfg.n_swa, B, cfg.n_head, cfg.n_head_kv,
-                                                  kFaMaxSplits, fa_max_tok_splits_, opts_.kv_type);
-        cuda::AttnSplitPolicy policy;
-        if ((B > 1 || slots) && B <= kMaxVerify) {
-            // Small batches (speculative verify) reproduce the per-position decode plan exactly.
-            policy.enabled = true;
-            policy.n_bounds = kNumKvBuckets - 1;
-            for (int i = 0; i < policy.n_bounds; ++i) policy.bounds[i] = kKvBucketBound[i];
-            policy.full_len = full_cache_len_;
-            policy.kv_type = opts_.kv_type;
-            plan.share_kv = false;
-            plan.n_splits = max_policy_splits();
+    const bool wo_q8 = scratch_for(lw.wo) == nullptr;
+    // Attention of rows [r0, r0 + n) of sequence `slot` (0 outside packed prefill), keys up to `hint`.
+    auto attend = [&](int64_t r0, int64_t n, int slot, int hint) {
+        const int64_t ko = slot * kv_slot_bytes;
+        const float* q = d_q_ + r0 * q_dim;
+        const float* rel = d_r_ + r0 * r_dim;
+        const float* sinks = d_sinks_ + r0 * cfg.n_head;
+        const float* gate = gate_ptr + r0 * gate_stride;
+        float* out_f32 = d_wo_in_f32_ + r0 * q_dim;
+        block_q8_1* out_q8 = d_wo_in_q8_ + r0 * nb_q;
+        const int32_t* pos = d_pos_ + r0;
+        const uint8_t* kc = kv.k_cache + ko;
+        const uint8_t* vc = kv.v_cache + ko;
+        const bool tiled = !slots && n > 16 && opts_.tiled_prefill_attn && cfg.head_dim == 128 && cfg.n_relative == 16 &&
+            cuda::launch_attn_prefill_tiled(
+                q, rel, sinks, kc, vc, lw.attn_rel_bias, gate, gate_stride,
+                out_f32, wo_q8 ? out_q8 : nullptr, pos, n, kv.cache_len, lw.is_swa, cfg.n_swa,
+                cfg.n_head, cfg.n_head_kv, attn_extent, stream_, opts_.kv_type);
+        if (tiled) return; // gated attention output is already in d_wo_in_f32_
+        if (cuda::attn_gqa_supported(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative)) {
+            cuda::AttnPlan plan = cuda::attn_gqa_plan(hint, lw.is_swa, cfg.n_swa, n, cfg.n_head, cfg.n_head_kv,
+                                                      kFaMaxSplits, fa_max_tok_splits_, opts_.kv_type);
+            cuda::AttnSplitPolicy policy;
+            if ((n > 1 || slots) && n <= kMaxVerify) {
+                // Small batches (speculative verify) reproduce the per-position decode plan exactly.
+                policy.enabled = true;
+                policy.n_bounds = kNumKvBuckets - 1;
+                for (int i = 0; i < policy.n_bounds; ++i) policy.bounds[i] = kKvBucketBound[i];
+                policy.full_len = full_cache_len_;
+                policy.kv_type = opts_.kv_type;
+                plan.share_kv = false;
+                plan.n_splits = max_policy_splits();
+            }
+            // Unpacked small batches keep the Q8_1 copy for the fused Wo + post-conv launch.
+            cuda::launch_attn_gqa_gated(
+                q, rel, sinks, kc, vc, lw.attn_rel_bias,
+                gate, gate_stride, out_f32, (packed && !wo_q8) ? nullptr : out_q8,
+                d_fa_split_partial_, d_fa_split_meta_, d_fa_split_counter_,
+                pos, n, plan.n_splits, plan.share_kv, kv.cache_len, lw.is_swa, cfg.n_swa,
+                cfg.n_head, cfg.n_head_kv, attn_extent, stream_, policy,
+                slots ? d_slot_ids_ : nullptr, kv_slot_bytes, opts_.kv_type);
+        } else {
+            if (slots) throw std::runtime_error("decode_batch: attention shape needs k_attn_gqa");
+            float* attn_out = d_attn_out_ + r0 * q_dim;
+            cuda::launch_inkling2_flash_attn(
+                q, rel, sinks, kc, vc, lw.attn_rel_bias,
+                attn_out, d_fa_split_partial_, d_fa_split_meta_,
+                pos, n, hint, kv.cache_len, lw.is_swa, cfg.n_swa,
+                cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative,
+                attn_extent, stream_, opts_.kv_type);
+            cuda::launch_sigmoid_mul_q8_1(attn_out, gate, out_f32, out_q8, q_dim, n, gate_stride, stream_);
         }
-        cuda::launch_attn_gqa_gated(
-            d_q_, d_r_, d_sinks_, kv.k_cache, kv.v_cache, lw.attn_rel_bias,
-            gate_ptr, gate_stride, d_wo_in_f32_, d_wo_in_q8_,
-            d_fa_split_partial_, d_fa_split_meta_, d_fa_split_counter_,
-            d_pos_, B, plan.n_splits, plan.share_kv, kv.cache_len, lw.is_swa, cfg.n_swa,
-            cfg.n_head, cfg.n_head_kv, lw.is_swa ? cfg.n_swa : cfg.n_relative_extent, stream_, policy,
-            slots ? d_slot_ids_ : nullptr, kv_slot_bytes, opts_.kv_type);
+    };
+    if (packed) {
+        for (const PackedSegMeta& sg : *packed) attend(sg.row_off, sg.n_tokens, sg.slot, slot_pos(sg.slot) + sg.n_tokens);
     } else {
-        if (slots) throw std::runtime_error("decode_batch: attention shape needs k_attn_gqa");
-        cuda::launch_inkling2_flash_attn(
-            d_q_, d_r_, d_sinks_, kv.k_cache, kv.v_cache, lw.attn_rel_bias,
-            d_attn_out_, d_fa_split_partial_, d_fa_split_meta_,
-            d_pos_, B, max_ctx_hint, kv.cache_len, lw.is_swa, cfg.n_swa,
-            cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_relative,
-            lw.is_swa ? cfg.n_swa : cfg.n_relative_extent, stream_, opts_.kv_type);
-        cuda::launch_sigmoid_mul_q8_1(d_attn_out_, gate_ptr, d_wo_in_f32_, d_wo_in_q8_, q_dim, B, gate_stride, stream_);
+        attend(0, B, 0, max_ctx_hint);
     }
     const float* attn_residual = nullptr;
     if (st.ip % cfg.attn_res_block_size == 0) {
@@ -1011,7 +1049,13 @@ void InklingEngine::run_layer(
                                                  n_embd, B, cfg.n_shortconv_l_cache, d_slot_ids_, slot_cf, stream_);
         }
     }
-    const bool wo_fused = slots || ((B <= 16) &&
+    if (packed) {
+        // One Wo GEMM over every row; only the attention post-conv recurrence is per sequence.
+        cuda::launch_linear(lw.wo, d_wo_in_f32_, d_wo_in_q8_, d_wo_out_, B, scratch_for(lw.wo), cb, stream_, g16(lw.wo));
+        cuda::launch_conv_residual_add_packed(d_wo_out_, lw.attn_post_conv, cp.attn_post, slot_cf, attn_residual, d_ffn_inp_,
+                                              n_embd, cfg.n_shortconv_l_cache, conv_segs, n_conv_segs, stream_);
+    }
+    const bool wo_fused = slots || packed || ((B <= 16) &&
         cuda::launch_linear_conv_residual(lw.wo, d_wo_in_q8_, d_ffn_inp_, B, lw.attn_post_conv, cp.attn_post,
                                           attn_residual, cfg.n_shortconv_l_cache, stream_, hist_ap));
     if (!wo_fused) {
@@ -1091,10 +1135,11 @@ void InklingEngine::run_layer(
             lw.ffn_post_conv, cp.ffn_post, d_ffn_inp_, cur_out,
             d_moe_q8_, d_moe_batch_scratch_, d_moe_counter_,
             n_embd, cfg.n_ff, cfg.n_expert_used, B, cfg.n_shortconv_l_cache,
-            cfg.situ_beta, cfg.situ_linear_beta, stream_, hist_fp, B >= 2 ? d_moe_route_ : nullptr);
+            cfg.situ_beta, cfg.situ_linear_beta, stream_, hist_fp, B >= 2 ? d_moe_route_ : nullptr,
+            nullptr, slot_cf, cfg.n_expert, slot_moe_group_, packed ? conv_segs : nullptr, n_conv_segs);
     } else if (recording_) {
         throw std::runtime_error("verify: MoE layout has no recording path");
-    } else if (B == 1 && weight_supports_fused_moe_decode(lw, n_embd, cfg.n_ff, cfg.n_expert_used)) {
+    } else if (B == 1 && !packed && weight_supports_fused_moe_decode(lw, n_embd, cfg.n_ff, cfg.n_expert_used)) {
         cuda::launch_moe_ffn_fused_decode(
             lw.ffn_gate_up_exps, lw.ffn_down_exps, lw.ffn_gate_exps, lw.ffn_up_exps,
             d_ffn_norm_q8_, d_topk_ids_, d_topk_weights_,
@@ -1107,7 +1152,8 @@ void InklingEngine::run_layer(
             lw.ffn_gate_up_exps, lw.ffn_down_exps, d_ffn_norm_f32_, d_topk_ids_, d_topk_weights_,
             lw.ffn_post_conv, cp.ffn_post, d_ffn_inp_, cur_out, d_moe_grouped_scratch_,
             n_embd, cfg.n_ff, cfg.n_expert, cfg.n_expert_used, B, cfg.n_shortconv_l_cache,
-            cfg.situ_beta, cfg.situ_linear_beta, stream_, opts_.prefill_fp32_accum);
+            cfg.situ_beta, cfg.situ_linear_beta, stream_, opts_.prefill_fp32_accum,
+            nullptr, slot_cf, packed ? conv_segs : nullptr, n_conv_segs);
     } else {
         cuda::launch_moe_ffn_batch(
             lw.ffn_gate_up_exps, lw.ffn_down_exps, lw.ffn_gate_exps, lw.ffn_up_exps,
@@ -1115,7 +1161,7 @@ void InklingEngine::run_layer(
             lw.ffn_post_conv, cp.ffn_post, d_ffn_inp_, cur_out,
             d_moe_batch_scratch_, d_moe_q8_,
             n_embd, cfg.n_ff, cfg.n_expert_used, B, cfg.n_shortconv_l_cache,
-            cfg.situ_beta, cfg.situ_linear_beta, stream_);
+            cfg.situ_beta, cfg.situ_linear_beta, stream_, slot_cf, packed ? conv_segs : nullptr, n_conv_segs);
     }
 
     if (d_steering_vec_ != nullptr && opts_.steering_layer == st.step_idx) {
@@ -1205,6 +1251,30 @@ void InklingEngine::run_forward_internal(
     out_states.push_back(cur);
 
     const int64_t nb_embd = (cfg.n_embd + 31) / 32;
+    if (packed_segs_ != nullptr) {
+        // Packed prefill: the last row of each segment that asked for logits, as rows 0.. of d_logits_.
+        int n_rows = 0;
+        std::vector<const float*> row_states(out_states.size());
+        for (const PackedSegMeta& sg : *packed_segs_) {
+            if (!sg.want_last_logits) continue;
+            const int64_t row = sg.row_off + sg.n_tokens - 1;
+            for (size_t i = 0; i < out_states.size(); ++i) row_states[i] = out_states[i] + row * cfg.n_embd;
+            cuda::launch_depth_attn(
+                row_states.data(), static_cast<int>(row_states.size()),
+                weights_.output_res_query, d_attn_inp_f32_ + static_cast<int64_t>(n_rows) * cfg.n_embd,
+                weights_.output_norm, d_attn_inp_q8_ + static_cast<int64_t>(n_rows) * nb_embd,
+                cfg.n_embd, 1, 1, cfg.f_norm_rms_eps, stream_);
+            ++n_rows;
+        }
+        if (n_rows == 0) return;
+        cuda::launch_linear(weights_.output, d_attn_inp_f32_, d_attn_inp_q8_, d_logits_, n_rows, nullptr, nullptr, stream_);
+        for (int r = 0; r < n_rows; ++r) {
+            cuda::launch_softcap_and_sample(
+                d_logits_ + static_cast<int64_t>(r) * cfg.n_vocab, cfg.n_vocab_unpadded, 1, cfg.f_final_logit_softcapping,
+                0.0f, 0, 1.0f, 0.0f, 0, nullptr, nullptr, false, stream_);
+        }
+        return;
+    }
     if (only_last_logits && B > 1) {
         std::vector<const float*> last_states(out_states.size());
         for (size_t i = 0; i < out_states.size(); ++i) {
@@ -1527,6 +1597,101 @@ void InklingEngine::prefill_slot_chunk(int slot, const int32_t* tokens, int n_to
     if (n_tokens <= 0) return;
     SlotScope scope(*this, slot);
     forward_batch_impl(tokens, static_cast<size_t>(n_tokens), overrides, last_logits_host, true);
+}
+
+void InklingEngine::prefill_slots_packed(const std::vector<PrefillSegment>& segments,
+                                         std::vector<std::vector<float>>* out_logits) {
+    if (out_logits) out_logits->clear();
+    if (segments.empty()) return;
+    uint64_t seen = 0;
+    int total = 0;
+    for (const PrefillSegment& sg : segments) {
+        check_slot(sg.slot);
+        if (seen & (1ULL << sg.slot)) {
+            throw std::runtime_error("prefill_slots_packed: slot " + std::to_string(sg.slot) + " listed twice");
+        }
+        seen |= 1ULL << sg.slot;
+        if (sg.n_tokens <= 0 || sg.tokens == nullptr) throw std::runtime_error("prefill_slots_packed: empty segment");
+        if (slot_pos(sg.slot) + sg.n_tokens > full_cache_len_) {
+            throw std::runtime_error("Context limit exceeded (slot " + std::to_string(sg.slot) + ": " +
+                                     std::to_string(slot_pos(sg.slot) + sg.n_tokens) + " > " +
+                                     std::to_string(full_cache_len_) + ")");
+        }
+        if (sg.overrides) {
+            for (const EmbedOverride& ov : *sg.overrides) {
+                if (ov.offset < 0 || ov.n_tokens < 0 || ov.offset + ov.n_tokens > sg.n_tokens) {
+                    throw std::runtime_error("prefill_slots_packed: override span out of range");
+                }
+                if (ov.n_tokens > 0 && !ov.embeds) throw std::runtime_error("prefill_slots_packed: null embedding pointer");
+            }
+        }
+        total += sg.n_tokens;
+    }
+    if (total > B_max_) {
+        throw std::runtime_error("prefill_slots_packed: " + std::to_string(total) + " tokens > prefill chunk " +
+                                 std::to_string(B_max_));
+    }
+    if (segments.size() == 1) {
+        const PrefillSegment& sg = segments[0];
+        std::vector<float>* logits = nullptr;
+        if (out_logits) {
+            out_logits->resize(1);
+            if (sg.want_last_logits) logits = &(*out_logits)[0];
+        }
+        prefill_slot_chunk(sg.slot, sg.tokens, sg.n_tokens, logits, sg.overrides);
+        return;
+    }
+    // The DSpark chunk callback reads one sequence's consecutive positions; packed rows belong to several.
+    if (chunk_cb_) throw std::runtime_error("prefill_slots_packed: not supported with a chunk callback (DSpark)");
+
+    const auto& cfg = weights_.cfg;
+    std::vector<PackedSegMeta> meta;
+    meta.reserve(segments.size());
+    std::vector<int32_t> h_tok(total), h_pos(total);
+    struct PackedGuard {
+        InklingEngine& e;
+        ~PackedGuard() { e.packed_segs_ = nullptr; e.chunk_overrides_.clear(); }
+    } guard{*this};
+    chunk_overrides_.clear();
+    int row = 0, hint = 1;
+    bool any_logits = false;
+    for (const PrefillSegment& sg : segments) {
+        const int pos0 = slot_pos(sg.slot);
+        const bool want = out_logits != nullptr && sg.want_last_logits;
+        meta.push_back({sg.slot, row, sg.n_tokens, want});
+        any_logits = any_logits || want;
+        std::copy(sg.tokens, sg.tokens + sg.n_tokens, h_tok.begin() + row);
+        for (int i = 0; i < sg.n_tokens; ++i) h_pos[row + i] = pos0 + i;
+        if (sg.overrides) {
+            for (const EmbedOverride& ov : *sg.overrides) {
+                if (ov.n_tokens > 0) chunk_overrides_.push_back({ov.offset + row, ov.n_tokens, ov.embeds});
+            }
+        }
+        row += sg.n_tokens;
+        hint = std::max(hint, pos0 + sg.n_tokens);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_tokens_, h_tok.data(), total * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_pos.data(), total * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    packed_segs_ = &meta;
+    run_forward_internal(total, hint, nullptr, any_logits, false);
+    packed_segs_ = nullptr;
+
+    if (out_logits) {
+        out_logits->resize(segments.size());
+        const int nv = cfg.n_vocab_unpadded;
+        int r = 0;
+        for (size_t i = 0; i < meta.size(); ++i) {
+            if (!meta[i].want_last_logits) continue;
+            (*out_logits)[i].resize(nv);
+            CUDA_CHECK(cudaMemcpyAsync((*out_logits)[i].data(), d_logits_ + static_cast<size_t>(r) * cfg.n_vocab,
+                                       nv * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+            ++r;
+        }
+    }
+    // d_pos_ held the packed positions; slot 0's B=1 decode graph reads its own position from d_pos_[0].
+    for (const PackedSegMeta& m : meta) slot_pos_ref(m.slot) += m.n_tokens;
+    cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 void InklingEngine::decode_batch(const std::vector<int>& slots, const std::vector<int32_t>& tokens,

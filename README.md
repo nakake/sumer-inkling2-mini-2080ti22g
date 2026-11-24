@@ -29,6 +29,7 @@ Mainline 形式（`inkling2_loop`）・Unsloth 形式（`inkling2` + `num_loops`
     - **直近プロンプトとの共通接頭辞**（長さ `K`）: 直近 16 件のプロンプト（トークンと画像タグのみ）との最長共通接頭辞を求め、今回のプロンプトの途中で分岐していれば prefill を `K` で区切ってその場で保存する。共通 system / tool プロンプト（A → B → C の 3 件目から system 部分を復元）や、同一プロンプトの再送（`K = L - 1` で 3 回目から最後の 1 トークンだけ prefill）に効く。画像スパンの途中では切らず、画像ハッシュが違えばそこで止める。キャッシュが 1 スロットなら `K` だけを残す。
     - 復元後の prefill は同じ位置で分割した prefill とビット一致する。ただし分割で以降のチャンク境界がキャッシュ無しとずれるため、キャッシュ無しとはチャンク形状の違いによる丸め差がある（チャンク 512 のキャッシュ無し prefill 自体がトークン逐次デコードと同程度に離れている。`test_kernels` の反復プロンプトで cos 0.96〜0.996、自然文で 0.996 以上、argmax 一致）。チェックポイントが 512 の倍数の位置なら従来どおりビット一致。`usage.prompt_tokens_details.cached_tokens` で報告。
 - **連続バッチ処理（Stage 4B, `--max-batch N`, N ≤ 32）**: スロット毎に独立した KV（`[max_batch, cache_len, kv_dim]`）と short-conv 状態（`[max_batch, n_steps, …]`）を持ち、`decode_batch` で最大 32 系列を 1 フォワードでデコード。各行は自分の位置・スロットで QKV ポスト処理（`k_qkv_post_proj_slots`）、GQA attention（slot 対応 `k_attn_gqa`）、`Wo + attn_post_conv` / `MoE + ffn_post_conv`（slot 対応エピローグ）を行い、16 行までは `decode_step` とビット一致（4 系列同時 vs 単独で 96/96 トークン一致、temp 0.7 行を含む）。MoE は系列間でエキスパートを重複排除（1 エキスパート最大 4 トークンのエントリ、[moe.cu](src/kernels/moe.cu) `k_moe_route_groups`）。さらに `k_gemv_soa_q8_0` の K-タイリング、`k_moe_down_dedup` の動的 shared memory 化＋並列 `SLOTS` エピローグ、全行 greedy 時のバッチ化サンプラにより `B=32` で 500+ t/s を達成。`--mode serve` では 1 GPU ワーカースレッドのスケジューラがスロット割当・チャンク単位 prefill のインターリーブ・バッチデコード・SSE 切断キャンセル・スロット対応プレフィックスキャッシュを行う。`max_batch = 1` は従来経路のまま（追加 VRAM なし、CUDA Graph、DSpark）。
+- **Packed Prefill（`InklingEngine::prefill_slots_packed`）**: 複数スロットの prefill チャンクを 1 フォワード（合計 `≤ prefill_chunk` 行）にまとめる。トークン単位の処理（DepthAttn・RMSNorm・ループ制御・QKV / sink / conv-tap 射影・`Wo`・MoE ルータとエキスパート・LM ヘッド）は全行で 1 回、系列の状態を持つ 4 つ（K/V short-conv + キャッシュ書込 `launch_qkv_post_proj`、attention、`attn_post_conv`、`ffn_post_conv`）だけをセグメント毎にそのスロットの KV / conv 状態で回す（MoE は `PackedConvSeg` を受けて全行の縮約後にセグメント毎の post-conv）。LM ヘッドは `want_last_logits` のセグメント末尾行だけ。`EmbedOverride`（Vision）もセグメント内オフセットのまま使える。1 セグメントなら `prefill_slot_chunk` そのもの。サーバの `prefill_step` は prefill 中のジョブを受付順に `prefill_chunk` トークンまで詰め、最初のトークンを全ジョブ分返してから（プロンプト末尾の）チェックポイントを取る。同じ系列を別スロット・別の行オフセットに詰めると logits・後続デコードがビット一致（全 KV 型・`B ≤ 8 / ≤ 16 / > 16` の各経路）。単独チャンクとは B に依存する GEMM / MoE 経路の違いだけずれる（argmax 一致、cos 0.995〜0.9999。単独 prefill をチャンク分割し直したときのずれと同程度）。
 - **KV キャッシュ量子化（Stage 5, `--kv-dtype f16|int8|int4`）**: 本体 48 論理層の K/V を 32 要素グループ単位で量子化。`int8` は対称 `[-127, 127]` + グループ毎 `half` スケール（1 行 1088 B = f16 の 53.1%）、`int4` は非対称 `[0, 15]` + グループ毎 `half2(scale, min)`（640 B = 31.25%）。1 トークン行は `[データ | スケール]` の自己完結バイト列で、スロット・SWA リング・プレフィックスチェックポイントは行バイト数だけで扱う。書込は `k_qkv_post_proj*` の 1 ワープ反復 = 1 グループ（`warp_reduce_max` / `min`、共有メモリ不要）、読出は `k_attn_gqa` の 1 レーン（16 要素）が 1 グループ内に収まりスケール・`min` 括り出し（`q_sum` / `v_bias`）＋ log2 `exp2f` で高速化し、長文脈（8192 以上）では GQA 共有 + 16 split により `int8/int4` 32k で +4.1〜4.6% 向上。タイル化プリフィルは `kv_load8_h` の `i8x4_to_half2x2` / FP16 ビット差し込みで共有メモリ読込時だけ FP16 に戻す。量子化ロジックは [kv_quant.cuh](src/kernels/kv_quant.cuh) の 1 箇所。全カーネルが `KVCacheType` のテンプレート引数で分岐するので、既定 `f16` は従来とビット一致・追加分岐なし。DSpark のドラフト KV は f16 のまま。
 - **HF → GGUF v3 変換（標準ライブラリのみ）**: `numpy` / `torch` なしで `.safetensors`（BF16/F16/F32）から `q8_0`/`f16`/`bf16`/`f32` GGUF を生成可能。
 
@@ -43,7 +44,7 @@ cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"
 cmake --build build -j8
 
 # 単体カーネル精度・帯域テスト
-CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 227 項目（226 [Test] + Tokenizer 検証; 実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / KV 量子化 / 長文脈ビット一致 / DSpark Graph / Tensor Core ViT Attention・mmproj 統合テストも実行）
+CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 251 項目（250 [Test] + Tokenizer 検証; 実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / 長文脈ビット一致 / DSpark Graph / Tensor Core ViT Attention・mmproj 統合テストも実行）
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
 ./build/test_server_api                         # 562 項目: chat template / tool_calls / JSON 文法 / stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード / プレフィックスチェックポイント計画
 ```
@@ -414,6 +415,26 @@ prefill は逆量子化の分 1〜5% 遅く、decode は長文脈ほど読む KV
   - DSpark 長文（10.6k, `-n 64`）: `105.1 → 107.6 t/s`、draft **`3.54 → 2.80 ms/step`（−21%）**、greedy 完全一致。
   - `f16` 経路はビット同一（5.1k 教師強制 NLL `0.568410` 完全一致）。
   - テスト合計: `test_kernels` **213 / 213 PASS**、`test_server_api` **126 / 126 PASS**（ビルド警告 0）。
+
+### Packed Prefill（2026-11-24, GPU 1 = RTX 2080 Ti）
+
+HTTP 16 同時リクエスト（`--max-batch 16 --kv-dtype int8 --ctx 4096 --ctrl-dtype fp16`、SSE、greedy、`max_tokens 32`、`reasoning_effort 0`）。TTFT は最初のテキスト差分までのクライアント計測、burst は 16 件すべての完了まで。Before = `82d87ca`（同じビルド設定）、各 3 回の中央値（ウォームアップ 1 回を除く）。
+
+| ケース | | p50 TTFT | max TTFT | burst 完了 |
+| :--- | :--- | ---: | ---: | ---: |
+| A: 初見 16 件 × 26〜29 トークン | Before | 864 ms | 1692 ms | 2642 ms |
+| | **After** | **403 ms** | **580 ms** | **1612 ms** |
+| B: 共通システム 634 トークン復元 + 22〜25 トークン × 16 | Before | 1700 ms | 3006 ms | 4051 ms |
+| | **After** | **1440 ms** | **1898 ms** | **3009 ms** |
+| A（`--chunk 512`） | Before | 871 ms | 1698 ms | 2646 ms |
+| | **After** | **500 ms** | **506 ms** | **1555 ms** |
+| B（`--chunk 512`） | Before | 1694 ms | 3008 ms | 4052 ms |
+| | **After** | 1784 ms | **1802 ms** | **2917 ms** |
+
+- `--max-batch ≥ 16` の既定チャンクは 256 なので、先に 1 件だけ受け付けられてデコードに入ると残り 15 件は 2 パスに分かれる。`--chunk 512` なら 1 パスに収まり、全員がほぼ同時に最初のトークンを得る（p50 ≈ max）。
+- B の TTFT の残りの大半は、各ジョブの受付時の復元（19.4 ms × 16、受付スレッドで直列）と、最初のトークン後に取るフルプロンプトのチェックポイント（69 MB の D2H、約 52 ms × 16）。最初の可視テキストは 2 トークン目以降なので、次のデコードステップ前に入るこのコピーが TTFT に乗る（Before でも同じ）。
+- 出力は Before / After とも 16 件 × 32 トークンで、内容は同じ書き出しの自然な英文。生成速度・単一リクエストの経路は変更なし（1 セグメントは従来の `prefill_slot_chunk`）。
+- テスト: `test_kernels` 251 項目 PASS（Packed Prefill: 単独チャンク比較 11 件 = 3 KV 型 × 長さ構成 3 + Vision `EmbedOverride` 2、行オフセット不変性のビット一致 12 件、入力検証 1 件）、`test_server_api` 562 / 562 PASS、ビルド警告 0。
 
 ### 改変モデル・動的変更（Mainline, `-p 64 -n 64 -r 1`, `ctrl=fp16`）
 | 設定 | `pp64` | `tg64` |

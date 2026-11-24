@@ -327,7 +327,7 @@ void launch_moe_ffn_grouped(
         const float* post_conv_w, float* post_conv_state, const float* ffn_inp, float* dst_out,
         void* scratch, int n_embd, int n_ff, int n_expert, int top_k, int64_t B, int n_conv,
         float situ_beta, float situ_linear_beta, cudaStream_t stream, bool fp32_accum,
-        const int32_t* slot_ids, int64_t slot_stride) {
+        const int32_t* slot_ids, int64_t slot_stride, const PackedConvSeg* packed_segs, int n_packed_segs) {
     const int64_t S = B * top_k;
     const int max_tiles = static_cast<int>((S + kTileN - 1) / kTileN + n_expert);
     uint8_t* p = reinterpret_cast<uint8_t*>(scratch);
@@ -370,6 +370,9 @@ void launch_moe_ffn_grouped(
     if (slot_ids != nullptr) {
         launch_conv_residual_add_slots(red, post_conv_w, post_conv_state, ffn_inp, dst_out, n_embd, B, n_conv,
                                        slot_ids, slot_stride, stream);
+    } else if (packed_segs != nullptr) {
+        launch_conv_residual_add_packed(red, post_conv_w, post_conv_state, slot_stride, ffn_inp, dst_out, n_embd, n_conv,
+                                        packed_segs, n_packed_segs, stream);
     } else {
         launch_conv_residual_add(red, post_conv_w, post_conv_state, ffn_inp, dst_out, n_embd, B, n_conv, stream);
     }

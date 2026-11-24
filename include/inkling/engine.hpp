@@ -75,6 +75,15 @@ struct EmbedOverride {
     const float* embeds = nullptr; // host [n_tokens, n_embd] float32
 };
 
+// One sequence's share of a packed prefill forward (InklingEngine::prefill_slots_packed).
+struct PrefillSegment {
+    int slot = 0;
+    const int32_t* tokens = nullptr;
+    int n_tokens = 0;
+    bool want_last_logits = false;
+    const std::vector<EmbedOverride>* overrides = nullptr; // offsets relative to this segment's tokens
+};
+
 struct ImageSpanTag {
     int offset = 0;
     int n_tokens = 0;
@@ -179,6 +188,15 @@ public:
     // Prefill n_tokens more tokens of one slot (chunks of different slots may be interleaved with decode_batch).
     void prefill_slot_chunk(int slot, const int32_t* tokens, int n_tokens, std::vector<float>* last_logits_host = nullptr,
                             const std::vector<EmbedOverride>* overrides = nullptr);
+    // Prefill the next chunk of several slots (distinct) in one forward of sum(n_tokens) <= prefill_chunk() rows:
+    // token-wise work (projections, norms, MoE experts, LM head) runs once over all rows, while the per-sequence
+    // recurrences (K/V short conv + cache writes, attention, the attention / FFN post-convs) run per segment. Each
+    // slot advances by its n_tokens. (*out_logits)[i] receives segment i's softcapped last-token logits when
+    // want_last_logits (empty otherwise). Results match prefill_slot_chunk of each segment up to the
+    // batch-size-dependent kernel choices (cuBLAS / grouped MoE), not bit for bit. One segment is exactly
+    // prefill_slot_chunk.
+    void prefill_slots_packed(const std::vector<PrefillSegment>& segments,
+                              std::vector<std::vector<float>>* out_logits = nullptr);
     // One decode step for every listed slot (distinct): feeds tokens[b] at slot_pos(slots[b]), samples the next
     // token on the GPU with samplers[b] and advances each slot by 1. Each row is computed with the per-token
     // arithmetic of decode_step (bitwise equal for up to 16 rows; larger batches may take batched GEMM routes).
@@ -376,6 +394,14 @@ private:
     int slot_pgemm_min_b_ = kMaxBatch + 1;
     int slot_moe_group_ = 4;               // tokens per deduplicated expert entry
     struct SlotScope;
+    // prefill_slots_packed forward: row ranges of the batch and the sequence each belongs to (else nullptr).
+    struct PackedSegMeta {
+        int slot = 0;
+        int row_off = 0;
+        int n_tokens = 0;
+        bool want_last_logits = false;
+    };
+    const std::vector<PackedSegMeta>* packed_segs_ = nullptr;
     int& slot_pos_ref(int slot) { return slot == 0 ? cur_pos_ : slot_pos_[slot]; }
     void check_slot(int slot) const;
     size_t slot_kv_bytes(const KVState& kv) const;

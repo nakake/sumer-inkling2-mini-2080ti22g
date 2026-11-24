@@ -2084,6 +2084,18 @@ void launch_conv_residual_add(const float* x_in, const float* conv_w, float* con
         x_in, conv_w, conv_state, residual_add, dst_out, n_embd, n_tokens, n_conv, scale);
 }
 
+void launch_conv_residual_add_packed(const float* x_in, const float* conv_w, float* conv_state, int64_t slot_stride,
+                                     const float* residual_add, float* dst_out, int n_embd, int n_conv,
+                                     const PackedConvSeg* segs, int n_segs, cudaStream_t stream) {
+    for (int i = 0; i < n_segs; ++i) {
+        const PackedConvSeg& sg = segs[i];
+        const int64_t off = static_cast<int64_t>(sg.row_off) * n_embd;
+        launch_conv_residual_add(x_in + off, conv_w, conv_state + sg.slot * slot_stride,
+                                 residual_add ? residual_add + off : nullptr, dst_out + off, n_embd, sg.n_tokens,
+                                 n_conv, stream);
+    }
+}
+
 // One step of k_conv_residual_add per row, against the conv state of that row's sequence (same arithmetic).
 __global__ void k_conv_residual_add_slots(
         const float* __restrict__ x_in, const float* __restrict__ conv_w, float* __restrict__ conv_state,

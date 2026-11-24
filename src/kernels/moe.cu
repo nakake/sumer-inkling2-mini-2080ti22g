@@ -893,7 +893,10 @@ __global__ void __launch_bounds__(TPR * RW) k_moe_down_fused_tok(
     } else if (tid < RW) {
         const int r = blockIdx.x * RW + tid;
         if (r < n_embd) {
-            const int n_past = n_conv - 1;
+            // Without a conv state (packed prefill) only the reduced rows go to hist_rec; the caller runs the
+            // post-conv of each sequence.
+            const bool conv = post_conv_state != nullptr;
+            const int n_past = conv ? n_conv - 1 : 0;
             float hist[7];
             for (int j = 0; j < n_past; ++j) hist[j] = post_conv_state[r * n_past + j];
             const float* cw = post_conv_w + r * n_conv;
@@ -906,6 +909,7 @@ __global__ void __launch_bounds__(TPR * RW) k_moe_down_fused_tok(
                     sum_all += ew * __ldcg(exp_out + static_cast<int64_t>(sl) * n_embd + r);
                 }
                 if (hist_rec) hist_rec[static_cast<int64_t>(tt) * n_embd + r] = sum_all;
+                if (!conv) continue;
                 float conv_sum = 0.0f;
                 for (int j = 0; j < n_past; ++j) conv_sum += hist[j] * cw[j];
                 conv_sum += sum_all * cw[n_past];
@@ -1347,7 +1351,10 @@ __global__ void __launch_bounds__(TPR * RW) k_moe_down_dedup(
     } else if (tid < RW) {
         const int r = blockIdx.x * RW + tid;
         if (r < n_embd) {
-            const int n_past = n_conv - 1;
+            // Without a conv state (packed prefill) only the reduced rows go to hist_rec; the caller runs the
+            // post-conv of each sequence.
+            const bool conv = post_conv_state != nullptr;
+            const int n_past = conv ? n_conv - 1 : 0;
             float hist[7];
             for (int j = 0; j < n_past; ++j) hist[j] = post_conv_state[r * n_past + j];
             const float* cw = post_conv_w + r * n_conv;
@@ -1360,6 +1367,7 @@ __global__ void __launch_bounds__(TPR * RW) k_moe_down_dedup(
                     sum_all += ew * __ldcg(exp_out + static_cast<int64_t>(sl) * n_embd + r);
                 }
                 if (hist_rec) hist_rec[static_cast<int64_t>(tt) * n_embd + r] = sum_all;
+                if (!conv) continue;
                 float conv_sum = 0.0f;
                 for (int j = 0; j < n_past; ++j) conv_sum += hist[j] * cw[j];
                 conv_sum += sum_all * cw[n_past];
@@ -1431,7 +1439,7 @@ static void launch_gate_up_b1(const PackedWeight& gu, const block_q8_1* x_q8_1, 
                                   n_embd, n_ff, situ_beta, situ_linear_beta, nullptr, nullptr);
 }
 
-void launch_moe_ffn_decode_tokens(
+static void moe_ffn_decode_tokens_impl(
         const PackedWeight& gate_up_exps,
         const PackedWeight& down_exps,
         const block_q8_1* x_q8_1,      // [n_tokens, n_embd/32]
@@ -1550,6 +1558,35 @@ void launch_moe_ffn_decode_tokens(
             dn.qs_slice_bytes, dn.d_slice_bytes, dn.qs_row_bytes, dn.d_row_bytes,
             n_embd, n_ff, n_conv, conv_scale, hist, slot_ids, slot_stride);
     }
+}
+
+void launch_moe_ffn_decode_tokens(
+        const PackedWeight& gate_up_exps, const PackedWeight& down_exps, const block_q8_1* x_q8_1,
+        const int32_t* topk_ids, const float* topk_weights, const float* post_conv_w, float* post_conv_state,
+        const float* ffn_inp, float* dst_out, block_q8_1* scratch_moe_q8_1, float* scratch_exp_out,
+        unsigned int* counters, int n_embd, int n_ff, int top_k, int64_t n_tokens, int n_conv,
+        float situ_beta, float situ_linear_beta, cudaStream_t stream, float* hist, int32_t* route_table,
+        const int32_t* slot_ids, int64_t slot_stride, int n_expert_hint, int slot_group,
+        const PackedConvSeg* packed_segs, int n_packed_segs) {
+    if (packed_segs == nullptr) {
+        moe_ffn_decode_tokens_impl(gate_up_exps, down_exps, x_q8_1, topk_ids, topk_weights, post_conv_w, post_conv_state,
+                                   ffn_inp, dst_out, scratch_moe_q8_1, scratch_exp_out, counters, n_embd, n_ff, top_k,
+                                   n_tokens, n_conv, situ_beta, situ_linear_beta, stream, hist, route_table, slot_ids,
+                                   slot_stride, n_expert_hint, slot_group);
+        return;
+    }
+    if (slot_ids != nullptr || hist != nullptr) {
+        throw std::runtime_error("launch_moe_ffn_decode_tokens: packed segments exclude slot_ids / hist");
+    }
+    // The fused epilogue runs the post-conv over all n_tokens as one sequence, so it only records the reduced
+    // rows here and each segment's post-conv runs against its own state.
+    float* red = scratch_exp_out + n_tokens * top_k * (n_embd + n_ff);
+    moe_ffn_decode_tokens_impl(gate_up_exps, down_exps, x_q8_1, topk_ids, topk_weights, post_conv_w, nullptr, ffn_inp,
+                               dst_out, scratch_moe_q8_1, scratch_exp_out, counters, n_embd, n_ff, top_k, n_tokens, n_conv,
+                               situ_beta, situ_linear_beta, stream, red, route_table, nullptr, 0, n_expert_hint,
+                               slot_group);
+    launch_conv_residual_add_packed(red, post_conv_w, post_conv_state, slot_stride, ffn_inp, dst_out, n_embd, n_conv,
+                                    packed_segs, n_packed_segs, stream);
 }
 
 // ============================================================================
@@ -1691,8 +1728,16 @@ void launch_moe_ffn_batch(
         block_q8_1* scratch_q8_1,
         int n_embd, int n_ff, int top_k, int64_t B, int n_conv,
         float situ_beta, float situ_linear_beta,
-        cudaStream_t stream) {
+        cudaStream_t stream, int64_t slot_stride, const PackedConvSeg* packed_segs, int n_packed_segs) {
     const int64_t total_slots = B * top_k;
+    const auto post_conv = [&](const float* reduced) {
+        if (packed_segs != nullptr) {
+            launch_conv_residual_add_packed(reduced, post_conv_w, post_conv_state, slot_stride, ffn_inp, dst_out, n_embd,
+                                            n_conv, packed_segs, n_packed_segs, stream);
+        } else {
+            launch_conv_residual_add(reduced, post_conv_w, post_conv_state, ffn_inp, dst_out, n_embd, B, n_conv, stream);
+        }
+    };
     std::vector<int32_t> h_ids(total_slots);
     CUDA_CHECK(cudaMemcpyAsync(h_ids.data(), topk_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1793,8 +1838,7 @@ void launch_moe_ffn_batch(
                 buf_down, down_exps.expert_scales, topk_ids, topk_weights, d_slot_to_p, buf_reduced, n_embd, top_k);
         }
 
-        launch_conv_residual_add(buf_reduced, post_conv_w, post_conv_state, ffn_inp, dst_out,
-                                 n_embd, B, n_conv, stream);
+        post_conv(buf_reduced);
         return;
     }
 
@@ -1846,8 +1890,7 @@ void launch_moe_ffn_batch(
             buf_down, down_exps.expert_scales, topk_ids, topk_weights, buf_reduced, n_embd, top_k);
     }
 
-    launch_conv_residual_add(buf_reduced, post_conv_w, post_conv_state, ffn_inp, dst_out,
-                             n_embd, B, n_conv, stream);
+    post_conv(buf_reduced);
 }
 
 } // namespace cuda

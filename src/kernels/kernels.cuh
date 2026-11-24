@@ -12,6 +12,14 @@ namespace cuda {
 
 void init_device_constants();
 
+// Packed prefill: rows [row_off, row_off + n_tokens) of a batch continue sequence `slot` (its short-conv state is
+// conv_state + slot * slot_stride), so recurrences over tokens restart at every segment boundary.
+struct PackedConvSeg {
+    int slot = 0;
+    int row_off = 0;
+    int n_tokens = 0;
+};
+
 // repack.cu
 void launch_repack_q8_0_to_soa(const void* src, void* dst_qs, void* dst_d,
                                int64_t M, int64_t K, int64_t qs_row_bytes, int64_t d_row_bytes,
@@ -215,6 +223,10 @@ void launch_conv_residual_add(const float* x_in, const float* conv_w, float* con
                               float* dst_out,
                               int n_embd, int64_t n_tokens, int n_conv,
                               cudaStream_t stream);
+// launch_conv_residual_add over each packed segment's rows against that segment's conv state.
+void launch_conv_residual_add_packed(const float* x_in, const float* conv_w, float* conv_state, int64_t slot_stride,
+                                     const float* residual_add, float* dst_out, int n_embd, int n_conv,
+                                     const PackedConvSeg* segs, int n_segs, cudaStream_t stream);
 
 // flash_attn.cu
 void launch_inkling2_flash_attn(
@@ -346,7 +358,10 @@ void launch_moe_ffn_decode_tokens(
         // Multi-sequence decode: token t advances post_conv_state + slot_ids[t] * slot_stride by one step instead
         // of running the post-conv over the tokens in order (slots must be distinct). With a route table of
         // moe_route_table_ints() and 2..32 tokens, experts are deduplicated in entries of <= slot_group tokens.
-        const int32_t* slot_ids = nullptr, int64_t slot_stride = 0, int n_expert = 128, int slot_group = 4);
+        const int32_t* slot_ids = nullptr, int64_t slot_stride = 0, int n_expert = 128, int slot_group = 4,
+        // Packed prefill (slot_ids == nullptr): the post-conv runs per segment with state + seg.slot * slot_stride.
+        // scratch_exp_out then also holds [n_tokens, n_embd] reduced rows after its [n_tokens, top_k, n_embd + n_ff].
+        const PackedConvSeg* packed_segs = nullptr, int n_packed_segs = 0);
 inline int moe_route_table_ints(bool multi_seq) { return multi_seq ? 1 + 2 * 256 + 256 * 8 : 1 + 2 * 128 + 128 * 16; }
 
 // Grouped tensor-core MoE for prefill batches (device-side routing, no host sync). scratch must hold
@@ -361,7 +376,9 @@ void launch_moe_ffn_grouped(
         void* scratch, int n_embd, int n_ff, int n_expert, int top_k, int64_t B, int n_conv,
         float situ_beta, float situ_linear_beta, cudaStream_t stream, bool fp32_accum = false,
         // Multi-sequence decode: the post-conv epilogue is launch_conv_residual_add_slots.
-        const int32_t* slot_ids = nullptr, int64_t slot_stride = 0);
+        const int32_t* slot_ids = nullptr, int64_t slot_stride = 0,
+        // Packed prefill: the post-conv epilogue is launch_conv_residual_add_packed (slot_ids must be nullptr).
+        const PackedConvSeg* packed_segs = nullptr, int n_packed_segs = 0);
 
 void launch_moe_ffn_batch(
         const PackedWeight& gate_up_exps,
@@ -380,7 +397,9 @@ void launch_moe_ffn_batch(
         block_q8_1* scratch_q8_1,
         int n_embd, int n_ff, int top_k, int64_t B, int n_conv,
         float situ_beta, float situ_linear_beta,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        // Packed prefill: the post-conv runs per segment (launch_conv_residual_add_packed).
+        int64_t slot_stride = 0, const PackedConvSeg* packed_segs = nullptr, int n_packed_segs = 0);
 
 // Greedy rows of decode_batch in two launches: row r (logits at r * row_stride, softcapped in place) gets exactly the
 // B = 1 greedy result of launch_softcap_and_sample into d_out_tokens[r]. scratch_val_idx: rows * 128 floats.

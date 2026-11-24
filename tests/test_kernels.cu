@@ -2923,6 +2923,214 @@ int main() {
                 printf("[Test prefill_multimodal chunk-split override] exact_err=%.3e pert_diff=%.3f post_text_err=%.3e %s\n",
                        exact_err, pert_diff, after_err, pass_fail(mm_ok));
             }
+
+            // (p) Packed prefill: several slots' chunks in one forward (prefill_slots_packed) vs each chunk alone
+            //     (prefill_slot_chunk). Slots start at non-zero positions, segments are listed out of slot order,
+            //     lengths straddle 16 (tiled vs GQA attention, token-parallel vs sequential conv) and the totals hit
+            //     the grouped (> 16), dedup (<= 16) and GEMV-Wo (<= 8) routes.
+            //     Exactness: one sequence packed twice (rows 0.. and a later row offset, other slots) gives bitwise
+            //     equal logits and decode rows. Against solo chunks the batch-size-dependent GEMM / MoE routes move
+            //     the logits by about as much as re-chunking a solo prefill does (cos 0.983-0.9999 for halves on this
+            //     model), so: same argmax, cos > 0.99, and the next decode_batch (which reads every slot's K/V +
+            //     conv state, including slots that asked for no logits) has cos > 0.99 rows and agrees on >= 90% of
+            //     8 teacher-forced greedy steps (near-tie argmaxes may flip).
+            {
+                auto cosine = [](const std::vector<float>& x, const std::vector<float>& y) {
+                    double xy = 0.0, xx = 0.0, yy = 0.0;
+                    for (size_t i = 0; i < x.size() && i < y.size(); ++i) { xy += double(x[i]) * y[i]; xx += double(x[i]) * x[i]; yy += double(y[i]) * y[i]; }
+                    return (x.size() == y.size() && xx > 0.0 && yy > 0.0) ? xy / std::sqrt(xx * yy) : -1.0;
+                };
+                auto argmax = [](const std::vector<float>& v) {
+                    return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
+                };
+                // Exact tok_norm(tok_embd) rows of ids, perturbed so the override visibly changes the logits.
+                auto override_embeds = [&](const int32_t* ids, int n) {
+                    int32_t* d_ids = dev_upload(std::vector<int32_t>(ids, ids + n));
+                    float *d_raw = nullptr, *d_nrm = nullptr;
+                    CUDA_CHECK(cudaMalloc(&d_raw, static_cast<size_t>(n) * mc.n_embd * sizeof(float)));
+                    CUDA_CHECK(cudaMalloc(&d_nrm, static_cast<size_t>(n) * mc.n_embd * sizeof(float)));
+                    cuda::launch_embedding_lookup(mw.tok_embd, d_ids, d_raw, n, 0);
+                    cuda::launch_rms_norm(d_raw, mw.tok_norm, d_nrm, mc.n_embd, n, mc.f_norm_rms_eps, 0);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    std::vector<float> h = dev_download(d_nrm, static_cast<size_t>(n) * mc.n_embd);
+                    cudaFree(d_ids); cudaFree(d_raw); cudaFree(d_nrm);
+                    for (float& x : h) x = -x + 0.5f;
+                    return h;
+                };
+                struct PackCase {
+                    const char* name;
+                    std::vector<int> slots, heads, lens;
+                    std::vector<bool> want;
+                    int ov_seg = -1; // segment index carrying an EmbedOverride (-1: none)
+                };
+                const std::vector<PackCase> cases = {
+                    {"13/37/128/250 B=428", {2, 0, 3, 1}, {64, 7, 300, 0}, {13, 37, 128, 250}, {true, true, false, true}},
+                    {"1/7/6 B=14", {1, 3, 0}, {40, 0, 5}, {1, 7, 6}, {true, true, true}},
+                    {"3/5 B=8", {3, 2}, {9, 0}, {3, 5}, {true, false}},
+                    {"20/37 +override B=57", {0, 2}, {11, 30}, {20, 37}, {true, true}, 1},
+                    {"4/9 +override B=13", {1, 0}, {0, 17}, {4, 9}, {true, true}, 1},
+                };
+                for (KVCacheType kvt : kAllKV) {
+                    // One engine (the weights leave room for one max_batch = 4 workspace): each case runs solo, then
+                    // again packed from the same reset state.
+                    EngineOptions peo;
+                    peo.max_context = 1024;
+                    peo.max_batch = 4;
+                    peo.kv_type = kvt;
+                    InklingEngine e(mw, peo);
+                    for (const PackCase& pc : cases) {
+                        if (pc.ov_seg >= 0 && kvt != KVCacheType::F16) continue;
+                        const size_t ns = pc.slots.size();
+                        std::vector<std::vector<int32_t>> head(ns), seg(ns);
+                        for (size_t i = 0; i < ns; ++i) {
+                            for (int k = 0; k < pc.heads[i]; ++k) head[i].push_back(toks[(k * 3 + i * 11 + 5) % toks.size()]);
+                            for (int k = 0; k < pc.lens[i]; ++k) seg[i].push_back(toks[(k * (i + 2) + i * 13 + pc.heads[i]) % toks.size()]);
+                        }
+                        std::vector<std::vector<EmbedOverride>> ovs(ns);
+                        std::vector<float> ov_emb;
+                        if (pc.ov_seg >= 0) {
+                            const int o = pc.ov_seg, off = 2, n = std::min(6, pc.lens[o] - off);
+                            ov_emb = override_embeds(seg[o].data() + off, n);
+                            ovs[o].push_back({off, n, ov_emb.data()});
+                        }
+                        auto setup = [&] {
+                            e.reset();
+                            for (size_t i = 0; i < ns; ++i) {
+                                if (!head[i].empty()) e.prefill_slot_chunk(pc.slots[i], head[i].data(), static_cast<int>(head[i].size()));
+                            }
+                        };
+                        // Greedy decode_batch on every slot of the case, fed the solo run's tokens in both runs.
+                        const int n_dec = 8;
+                        std::vector<std::vector<int32_t>> feeds;
+                        auto decode = [&](std::vector<std::vector<int32_t>>& outs, std::vector<std::vector<float>>& rows0) {
+                            for (int step = 0; step < n_dec; ++step) {
+                                std::vector<SamplerParams> sps(ns);
+                                std::vector<bool> want_rows(ns, step == 0);
+                                std::vector<int32_t> out;
+                                std::vector<std::vector<float>> rows;
+                                e.decode_batch(pc.slots, feeds[step], sps, out, &want_rows, &rows);
+                                if (step == 0) rows0 = rows;
+                                outs.push_back(out);
+                                if (static_cast<int>(feeds.size()) == step + 1) feeds.push_back(out);
+                            }
+                        };
+                        // The override must actually reach the packed rows (else solo and packed agree trivially).
+                        std::vector<float> plain;
+                        if (pc.ov_seg >= 0) {
+                            setup();
+                            const int o = pc.ov_seg;
+                            e.prefill_slot_chunk(pc.slots[o], seg[o].data(), pc.lens[o], &plain);
+                        }
+                        setup();
+                        std::vector<std::vector<float>> solo_lg(ns), packed_lg, rows_s, rows_p;
+                        for (size_t i = 0; i < ns; ++i) {
+                            e.prefill_slot_chunk(pc.slots[i], seg[i].data(), pc.lens[i], pc.want[i] ? &solo_lg[i] : nullptr,
+                                                 ovs[i].empty() ? nullptr : &ovs[i]);
+                        }
+                        std::vector<int> solo_pos(ns);
+                        for (size_t i = 0; i < ns; ++i) solo_pos[i] = e.slot_pos(pc.slots[i]);
+                        feeds.assign(1, std::vector<int32_t>(ns));
+                        for (size_t i = 0; i < ns; ++i) feeds[0][i] = pc.want[i] ? argmax(solo_lg[i]) : seg[i].back();
+                        std::vector<std::vector<int32_t>> out_s, out_p;
+                        decode(out_s, rows_s);
+
+                        setup();
+                        std::vector<PrefillSegment> segs(ns);
+                        for (size_t i = 0; i < ns; ++i) {
+                            segs[i].slot = pc.slots[i];
+                            segs[i].tokens = seg[i].data();
+                            segs[i].n_tokens = pc.lens[i];
+                            segs[i].want_last_logits = pc.want[i];
+                            segs[i].overrides = ovs[i].empty() ? nullptr : &ovs[i];
+                        }
+                        e.prefill_slots_packed(segs, &packed_lg);
+                        bool ok = packed_lg.size() == ns;
+                        double min_cos = 1.0;
+                        int am_match = 0, am_total = 0;
+                        for (size_t i = 0; i < ns && ok; ++i) {
+                            ok &= e.slot_pos(pc.slots[i]) == solo_pos[i] && solo_pos[i] == pc.heads[i] + pc.lens[i];
+                            if (!pc.want[i]) { ok &= packed_lg[i].empty(); continue; }
+                            const double c = cosine(solo_lg[i], packed_lg[i]);
+                            min_cos = std::min(min_cos, c);
+                            ++am_total;
+                            am_match += argmax(solo_lg[i]) == argmax(packed_lg[i]);
+                        }
+                        ok &= am_match == am_total && min_cos > 0.99;
+                        double ov_cos = 1.0;
+                        if (pc.ov_seg >= 0 && ok) {
+                            ov_cos = cosine(plain, packed_lg[pc.ov_seg]);
+                            ok &= ov_cos < 0.999;
+                        }
+                        decode(out_p, rows_p);
+                        int dec_match = 0, dec_total = 0;
+                        double dec_cos = 1.0;
+                        for (size_t i = 0; i < ns; ++i) dec_cos = std::min(dec_cos, cosine(rows_s[i], rows_p[i]));
+                        for (int step = 0; step < n_dec; ++step) {
+                            for (size_t i = 0; i < ns; ++i) {
+                                ++dec_total;
+                                dec_match += out_s[step][i] == out_p[step][i];
+                            }
+                        }
+                        ok &= dec_cos > 0.99 && dec_match * 10 >= dec_total * 9;
+                        printf("[Test prefill_slots_packed vs solo chunks kv=%s (%s)] argmax %d/%d min_cos=%.6f%s, "
+                               "decode tokens %d/%d step0_cos=%.6f %s\n",
+                               kv_cache_type_name(kvt), pc.name, am_match, am_total, min_cos,
+                               pc.ov_seg >= 0 ? (std::string(" override_vs_plain_cos=") + std::to_string(ov_cos)).c_str() : "",
+                               dec_match, dec_total, dec_cos, pass_fail(ok));
+                    }
+                    // Row-offset invariance: sequence A in slots 2 and 0 (rows 0.. and na + nb..) around sequence B in
+                    // slot 3 must come out bitwise equal, logits and the following decode rows alike.
+                    const int inv_shapes[4][3] = {{37, 13, 30}, {180, 128, 64}, {5, 3, 9}, {1, 6, 4}};
+                    for (const auto& sh : inv_shapes) {
+                        const int na = sh[0], nb = sh[1], hd = sh[2];
+                        std::vector<int32_t> head, hb, sa, sb;
+                        for (int k = 0; k < hd; ++k) head.push_back(toks[(k * 3 + 5) % toks.size()]);
+                        for (int k = 0; k < 17; ++k) hb.push_back(toks[(k * 7 + 1) % toks.size()]);
+                        for (int k = 0; k < na; ++k) sa.push_back(toks[(k * 2 + 9) % toks.size()]);
+                        for (int k = 0; k < nb; ++k) sb.push_back(toks[(k * 5 + 3) % toks.size()]);
+                        e.reset();
+                        if (hd > 0) {
+                            e.prefill_slot_chunk(0, head.data(), hd);
+                            e.prefill_slot_chunk(2, head.data(), hd);
+                        }
+                        e.prefill_slot_chunk(3, hb.data(), static_cast<int>(hb.size()));
+                        std::vector<std::vector<float>> lg, rows;
+                        e.prefill_slots_packed({{2, sa.data(), na, true}, {3, sb.data(), nb, true}, {0, sa.data(), na, true}}, &lg);
+                        const bool bit = lg.size() == 3 && lg[0].size() == static_cast<size_t>(nv) && lg[0] == lg[2];
+                        std::vector<int32_t> out;
+                        std::vector<bool> want_rows(3, true);
+                        e.decode_batch({0, 3, 2}, {7, 7, 7}, std::vector<SamplerParams>(3), out, &want_rows, &rows);
+                        const bool bit_dec = rows[0] == rows[2] && out[0] == out[2];
+                        printf("[Test prefill_slots_packed row-offset invariance kv=%s (A=%d at rows 0/%d, B=%d, head %d)] "
+                               "logits bitwise=%d decode bitwise=%d %s\n", kv_cache_type_name(kvt), na, na + nb, nb, hd,
+                               (int)bit, (int)bit_dec, pass_fail(bit && bit_dec));
+                    }
+                }
+                // Validation: duplicate slots, oversized totals and out-of-range overrides throw before any launch.
+                {
+                    EngineOptions veo;
+                    veo.max_context = 2048;
+                    veo.max_batch = 2;
+                    InklingEngine ev(mw, veo);
+                    auto throws = [](auto&& f) { try { f(); } catch (const std::exception&) { return true; } return false; };
+                    std::vector<int32_t> t600(600, toks[0]);
+                    std::vector<EmbedOverride> bad_ov = {{3, 4, nullptr}};
+                    std::vector<float> dummy(static_cast<size_t>(8) * mc.n_embd, 0.0f);
+                    std::vector<EmbedOverride> oob_ov = {{3, 4, dummy.data()}};
+                    std::vector<std::vector<float>> lg;
+                    const bool dup = throws([&] { ev.prefill_slots_packed({{0, t600.data(), 4}, {0, t600.data(), 4}}, &lg); });
+                    const bool big = throws([&] { ev.prefill_slots_packed({{0, t600.data(), 300}, {1, t600.data(), 300}}, &lg); });
+                    const bool nul = throws([&] { ev.prefill_slots_packed({{0, t600.data(), 4}, {1, t600.data(), 8, false, &bad_ov}}, &lg); });
+                    const bool oob = throws([&] { ev.prefill_slots_packed({{0, t600.data(), 4}, {1, t600.data(), 5, false, &oob_ov}}, &lg); });
+                    const bool emp = throws([&] { ev.prefill_slots_packed({{0, t600.data(), 4}, {1, t600.data(), 0}}, &lg); });
+                    const bool rng = throws([&] { ev.prefill_slots_packed({{0, t600.data(), 4}, {2, t600.data(), 4}}, &lg); });
+                    ev.prefill_slots_packed({}, &lg);
+                    const bool untouched = ev.slot_pos(0) == 0 && ev.slot_pos(1) == 0 && lg.empty();
+                    const bool vok = dup && big && nul && oob && emp && rng && untouched;
+                    printf("[Test prefill_slots_packed validation] dup=%d over_chunk=%d null_embeds=%d ov_oob=%d empty=%d "
+                           "slot_range=%d untouched=%d %s\n", dup, big, nul, oob, emp, rng, untouched, pass_fail(vok));
+                }
+            }
         }
     }
     // Host-side guards: shapes the kernels' fixed register arrays / launch shapes cannot take must throw before launch.

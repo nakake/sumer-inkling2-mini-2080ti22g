@@ -919,33 +919,66 @@ private:
         }
     }
 
-    // One chunk of the oldest admitted request still prefilling; returns the tokens prefilled (0: none pending).
-    int prefill_step() {
+    // One packed forward over the admitted requests still prefilling, oldest first, up to max_tokens (at most one
+    // prefill chunk) in total; returns the tokens prefilled (0: none pending).
+    int prefill_step(int max_tokens) {
+        struct Seg {
+            JobPtr j;
+            int slot = 0;
+            int n = 0;
+            bool is_end = false;
+        };
+        std::vector<Seg> picked;
+        std::vector<std::vector<EmbedOverride>> ovs;
+        ovs.reserve(active_.size()); // PrefillSegment::overrides points into it
+        std::vector<PrefillSegment> segs;
+        int budget = std::min(max_tokens, engine_.prefill_chunk());
         for (const JobPtr& j : active_) {
+            if (budget <= 0) break;
             if (j->decoding || j->slot < 0) continue;
             const auto& prompt = j->pi.tokens;
             const int L = static_cast<int>(prompt.size());
             // chunks end at every planned checkpoint, where the slot then holds exactly that prefix's state
             const int next_cap = j->keep_lens.empty() ? L : j->keep_lens.front();
-            const int n = std::min(engine_.prefill_chunk(), next_cap - j->prefilled);
+            const int n = std::min(budget, next_cap - j->prefilled);
+            if (n <= 0) continue;
             const bool is_end = j->prefilled + n == L;
-            // on_token may finish the job (EOS, max_new == 1) and clear j->slot; the slot is not reused before the
-            // next loop() iteration admits, so the checkpoint below can still read it
-            const int slot = j->slot;
-            std::vector<EmbedOverride> ovs;
+            ovs.emplace_back();
             if (!j->pi.image_tags.empty()) {
-                ovs = build_range_overrides(j->prefilled, j->prefilled + n, j->pi.image_tags, j->encoded_images);
+                ovs.back() = build_range_overrides(j->prefilled, j->prefilled + n, j->pi.image_tags, j->encoded_images);
             }
-            std::vector<float> logits;
-            engine_.prefill_slot_chunk(slot, prompt.data() + j->prefilled, n, is_end ? &logits : nullptr,
-                                       ovs.empty() ? nullptr : &ovs);
-            j->prefilled += n;
-            if (is_end) {
-                // the first token goes out before the checkpoint's device-to-host copy
-                const int32_t t = j->gp.policy ? j->gp.policy->sample(logits, j->gp, j->gp.seed) : sample_host(logits, j->gp, j->gp.seed);
+            PrefillSegment sg;
+            sg.slot = j->slot;
+            sg.tokens = prompt.data() + j->prefilled;
+            sg.n_tokens = n;
+            sg.want_last_logits = is_end;
+            sg.overrides = ovs.back().empty() ? nullptr : &ovs.back();
+            segs.push_back(sg);
+            picked.push_back({j, j->slot, n, is_end});
+            budget -= n;
+        }
+        if (segs.empty()) return 0;
+        std::vector<std::vector<float>> logits;
+        if (segs.size() == 1) {
+            logits.resize(1);
+            engine_.prefill_slot_chunk(segs[0].slot, segs[0].tokens, segs[0].n_tokens,
+                                       segs[0].want_last_logits ? &logits[0] : nullptr, segs[0].overrides);
+        } else {
+            engine_.prefill_slots_packed(segs, &logits);
+        }
+        int packed_tokens = 0;
+        // Every finished prompt's first token goes out before any checkpoint's device-to-host copy, so one job's
+        // capture does not delay the next job's first token.
+        for (size_t i = 0; i < picked.size(); ++i) {
+            const JobPtr& j = picked[i].j;
+            j->prefilled += picked[i].n;
+            packed_tokens += picked[i].n;
+            if (picked[i].is_end) {
+                std::vector<float>& lg = logits[i];
+                const int32_t t = j->gp.policy ? j->gp.policy->sample(lg, j->gp, j->gp.seed) : sample_host(lg, j->gp, j->gp.seed);
                 record_gpu_penalty(j, t);
                 std::optional<TokenLogprob> lp;
-                if (j->gp.logprobs) lp = compute_token_logprob(logits, t, j->gp.top_logprobs);
+                if (j->gp.logprobs) lp = compute_token_logprob(lg, t, j->gp.top_logprobs);
                 j->t_first = std::chrono::steady_clock::now();
                 {
                     std::lock_guard<std::mutex> lk(j->mu);
@@ -953,14 +986,30 @@ private:
                 }
                 on_token(j, t, std::move(lp));
             }
+        }
+        for (const Seg& sg : picked) {
+            const JobPtr& j = sg.j;
+            // on_token may have finished the job (EOS, max_new == 1) and cleared j->slot; the slot is not reused
+            // before the next loop() iteration admits, so the checkpoint can still read sg.slot
             if (!j->keep_lens.empty() && j->prefilled == j->keep_lens.front()) {
                 const int target = j->keep_lens.front();
                 j->keep_lens.erase(j->keep_lens.begin());
-                if (!cache_.has(j->pi, target)) capture_prefix(*j, slot, target);
+                if (cache_.has(j->pi, target)) continue;
+                // A finished prompt's slot stays at target until the next decode step, so its checkpoint waits for
+                // the other prefill passes of this step (their first tokens go out first); a mid-prompt one is
+                // taken before the job's next chunk moves the slot.
+                if (sg.is_end) deferred_captures_.push_back({j, sg.slot, target});
+                else capture_prefix(*j, sg.slot, target);
             }
-            return n;
         }
-        return 0;
+        return packed_tokens;
+    }
+
+    void flush_deferred_captures() {
+        for (const DeferredCapture& c : deferred_captures_) {
+            if (!cache_.has(c.j->pi, c.target)) capture_prefix(*c.j, c.slot, c.target);
+        }
+        deferred_captures_.clear();
     }
 
     // The slot sits exactly at position target (no decode step has run on it yet).
@@ -1050,19 +1099,22 @@ private:
                     if (j->slot >= 0 && (j->cancel.load() || g_stop.load())) finish(j, "abort");
                 }
                 prune();
-                // While nothing decodes yet (a burst of new requests), spend up to one chunk's worth of tokens on
-                // prefills before the first decode step; otherwise one chunk per step keeps decode latency bounded.
+                // Up to one chunk's worth of prefill tokens per step, packed over the pending requests. While
+                // nothing decodes yet (a burst of new requests), a pass that stops short at a checkpoint boundary
+                // leaves budget for another; otherwise one pass per step keeps decode latency bounded.
                 const bool any_decoding = std::any_of(active_.begin(), active_.end(), [](const JobPtr& j) { return j->decoding; });
-                int budget = any_decoding ? 1 : engine_.prefill_chunk();
+                int budget = engine_.prefill_chunk();
                 while (budget > 0) {
-                    const int n = prefill_step();
+                    const int n = prefill_step(budget);
                     if (n == 0) break;
-                    budget -= n;
+                    budget = any_decoding ? 0 : budget - n;
                 }
+                flush_deferred_captures();
                 decode_step();
             } catch (const std::exception& e) {
                 // An engine failure poisons every in-flight sequence (shared stream); fail them and start clean.
                 std::fprintf(stderr, "[server] batch step failed: %s\n", e.what());
+                deferred_captures_.clear();
                 for (const JobPtr& j : active_) if (j->slot >= 0) finish(j, "abort", e.what());
                 try { engine_.reset(); } catch (...) {}
             }
@@ -1093,6 +1145,12 @@ private:
     std::vector<bool> slot_free_;     // worker thread only
     std::vector<JobPtr> active_;      // worker thread only, admission order
     std::vector<std::vector<float>> row_logits_; // worker thread only: host rows of TokenPolicy requests
+    struct DeferredCapture {
+        JobPtr j;
+        int slot = 0;
+        int target = 0;
+    };
+    std::vector<DeferredCapture> deferred_captures_; // worker thread only: prompt-end checkpoints of this step
     std::mutex mu_;                   // guards pending_ / quit_
     std::condition_variable cv_;
     std::deque<JobPtr> pending_;
