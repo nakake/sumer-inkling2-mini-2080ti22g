@@ -10,8 +10,14 @@ src/tokenizer.cpp read:
                         loop_res_query / loop_kv_res_query, blk.N.loop_{attn,k,v,mlp}_*, logical
                         block_count and num_loops).
 
-Packed MXFP8/NVFP4 expert checkpoints (uint8 + *_scale companions) are not supported: dequantize
-them to BF16 first.
+Packed routed-expert weights (.w13_weight / .w2_weight) are dequantized to f32 on the fly, per
+expert row chunk in the worker pool, using the scheme hf_quant_config.json names for each tensor:
+
+  mxfp8_nearest  F8_E4M3 weights + U8 UE8M0 *_scale per (1, 32) block.
+  nvfp4_nearest  U8 E2M1 nibble pairs (low nibble first) + F8_E4M3 *_scale per (1, 16) block, times
+                 float32(*_amax[expert]) / float32(*_outer_scale_denominator[0]).
+
+The results match llama.cpp's conversion/inkling2.py bit for bit before --outtype conversion.
 """
 
 from __future__ import annotations
@@ -44,6 +50,8 @@ ALIGNMENT = 32
 CHUNK_ELEMS = 1 << 20
 
 ST_DTYPE_SIZE = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
+_COMPANION_SUFFIXES = ("_scale", "_amax", "_outer_scale_denominator")
+_COMPANION_ENDINGS = tuple("_weight" + s for s in _COMPANION_SUFFIXES)
 
 TOKEN_NORMAL, TOKEN_CONTROL, TOKEN_USER_DEFINED, TOKEN_UNUSED = 1, 3, 4, 5
 
@@ -238,8 +246,109 @@ def read_entry_f32(e: STEntry) -> array:
 def _worker(task):
     # Workers re-open the shard via their own mmap, so only descriptors cross the process boundary.
     kind, payload, dtype, qtype = task
+    if kind == "packed":
+        return convert_f32(dequant_packed(payload), qtype)
     raw = read_segments(*payload) if kind == "file" else payload
     return convert_raw(raw, dtype, qtype)
+
+
+# --------------------------------------------------------------------------------------------
+# Packed MXFP8 / NVFP4 expert dequantization (conversion/inkling2.py _dequant_expert_chunk)
+# --------------------------------------------------------------------------------------------
+
+def _e4m3fn(c: int) -> float:
+    if (c & 0x7F) == 0x7F:
+        return math.nan
+    exp, mant = (c & 0x7F) >> 3, c & 7
+    v = math.ldexp(mant, -9) if exp == 0 else math.ldexp(1 + mant / 8, exp - 7)
+    return -v if c & 0x80 else v
+
+
+E4M3FN = [_e4m3fn(c) for c in range(256)]
+E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+
+
+def _f32(v: float) -> float:
+    """Round a double to float32 like a numpy float32 op; OverflowError when the result is inf."""
+    return _F32.unpack(_F32.pack(v))[0]
+
+
+def _pack_or_empty(fmt: struct.Struct, *vals) -> bytes:
+    # b"" marks a non-finite result: the joined chunk comes out short and the caller raises.
+    try:
+        return fmt.pack(*vals)
+    except OverflowError:
+        return b""
+
+
+# Per-process lookup tables, from a block-scale byte (and the NVFP4 outer scale) to the f32 bytes of
+# every weight byte. The products are exact before the final float32 rounding, so a table gives the
+# same bits as numpy's element-wise float32 math in inkling2.py.
+_MX_TABLES: dict[int, list[bytes]] = {}
+_NV_TABLES: dict[tuple[int, bytes], list[bytes]] = {}
+_F32X2 = struct.Struct("<ff")
+
+
+def _mx_table(sb: int) -> list[bytes]:
+    t = _MX_TABLES.get(sb)
+    if t is None:
+        t = [_pack_or_empty(_F32, math.ldexp(v, sb - 127)) if v == v else b"" for v in E4M3FN]
+        _MX_TABLES[sb] = t
+    return t
+
+
+def _nv_table(sb: int, outer: float) -> list[bytes]:
+    key = (sb, _F32.pack(outer))  # by bits: -0.0 == 0.0 as a float key but flips every sign
+    t = _NV_TABLES.get(key)
+    if t is None:
+        if len(_NV_TABLES) > 8192:
+            _NV_TABLES.clear()
+        s = E4M3FN[sb]
+        t = [_pack_or_empty(_F32X2, E2M1[b & 15] * s * outer, E2M1[b >> 4] * s * outer) for b in range(256)]
+        _NV_TABLES[key] = t
+    return t
+
+
+def _read_f32_at(loc: tuple[str, int]) -> float:
+    return _F32.unpack_from(_mm(loc[0]), loc[1])[0]
+
+
+def dequant_packed(payload) -> bytes:
+    """Whole rows of one expert -> little-endian f32 bytes."""
+    scheme, name, expert, w_path, w_segs, s_path, s_segs, amax_loc, denom_loc = payload
+    w = read_segments(w_path, w_segs)
+    s = read_segments(s_path, s_segs)
+    parts = []
+    if scheme == "nvfp4_nearest":
+        if 0x7F in s or 0xFF in s:
+            raise ValueError(f"{name}_scale expert {expert}: E4M3FN NaN")
+        a, d = _read_f32_at(amax_loc), _read_f32_at(denom_loc)
+        if not math.isfinite(a) or a < 0:
+            raise ValueError(f"{name}_amax expert {expert}: expected finite nonnegative value, got {a}")
+        if not math.isfinite(d) or d <= 0:
+            raise ValueError(f"{name}_outer_scale_denominator expert {expert}: expected finite positive value, got {d}")
+        try:
+            outer = _f32(a / d)  # np.float32(a) / np.float32(d)
+        except OverflowError:
+            raise ValueError(f"{name} expert {expert}: non-finite dequantized weight") from None
+        group = 8  # 16 nibbles
+        for g, sb in enumerate(s):
+            parts.append(b"".join(map(_nv_table(sb, outer).__getitem__, w[g * group:(g + 1) * group])))
+        out = b"".join(parts)
+        if len(out) != len(w) * 8:
+            raise ValueError(f"{name} expert {expert}: non-finite dequantized weight")
+        return out
+    if 255 in s:
+        raise ValueError(f"{name}_scale expert {expert}: UE8M0 byte 255 is NaN")
+    if 0x7F in w or 0xFF in w:
+        raise ValueError(f"{name} expert {expert}: E4M3FN NaN")
+    group = 32
+    for g, sb in enumerate(s):
+        parts.append(b"".join(map(_mx_table(sb).__getitem__, w[g * group:(g + 1) * group])))
+    out = b"".join(parts)
+    if len(out) != len(w) * 4:
+        raise ValueError(f"{name} expert {expert}: non-finite dequantized weight")
+    return out
 
 
 # --------------------------------------------------------------------------------------------
@@ -293,6 +402,46 @@ def w13_chunks(e: STEntry, qtype: int, n_expert: int):
                 for r0 in range(0, ff, rows_per_task):
                     segs = [(base + (2 * r + half) * row_bytes, row_bytes) for r in range(r0, min(ff, r0 + rows_per_task))]
                     yield ("file", (e.path, segs), e.dtype, qtype)
+    return gen
+
+
+class PackedExpert:
+    """A validated packed .w13_weight / .w2_weight with its companions (logical shape E x rows x cols)."""
+
+    def __init__(self, name, scheme, weight, scale, amax, denom, rows, cols):
+        self.name, self.scheme = name, scheme
+        self.weight, self.scale, self.amax, self.denom = weight, scale, amax, denom
+        self.rows, self.cols = rows, cols
+
+
+def packed_chunks(p: PackedExpert, qtype: int, n_expert: int, w13: bool):
+    """Like w13_chunks/direct_chunks, but each task dequantizes whole rows of one expert."""
+    nvfp4 = p.scheme == "nvfp4_nearest"
+    rows, cols = p.rows, p.cols
+    w_row = cols // 2 if nvfp4 else cols
+    s_row = cols // (16 if nvfp4 else 32)
+    out_rows = rows // 2 if w13 else rows
+    rows_per_task = max(1, CHUNK_ELEMS // cols)
+
+    def gen():
+        for ex in range(n_expert):
+            w_base = p.weight.begin + ex * rows * w_row
+            s_base = p.scale.begin + ex * rows * s_row
+            amax_loc = (p.amax.path, p.amax.begin + 4 * ex) if nvfp4 else None
+            denom_loc = (p.denom.path, p.denom.begin) if nvfp4 else None
+            for half in ((0, 1) if w13 else (0,)):
+                for r0 in range(0, out_rows, rows_per_task):
+                    r1 = min(out_rows, r0 + rows_per_task)
+                    if w13:
+                        # the same interleaved source row selects the weight and its scale groups
+                        src = [2 * r + half for r in range(r0, r1)]
+                        w_segs = [(w_base + r * w_row, w_row) for r in src]
+                        s_segs = [(s_base + r * s_row, s_row) for r in src]
+                    else:
+                        w_segs = [(w_base + r0 * w_row, (r1 - r0) * w_row)]
+                        s_segs = [(s_base + r0 * s_row, (r1 - r0) * s_row)]
+                    yield ("packed", (p.scheme, p.name, ex, p.weight.path, w_segs, p.scale.path, s_segs,
+                                      amax_loc, denom_loc), "F32", qtype)
     return gen
 
 
@@ -472,6 +621,80 @@ def hp_get(hp: dict, keys, default, label: str):
             return hp[k]
     log(f"warning: config.json has no {label} ({keys}); using engine default {default!r}")
     return default
+
+
+def load_quant_config(model_dir: Path) -> dict[str, dict]:
+    """hf_quant_config.json parameter groups keyed by normalized .w13_weight / .w2_weight name."""
+    path = model_dir / "hf_quant_config.json"
+    if not path.is_file():
+        return {}
+    groups = json.loads(path.read_text()).get("model", {}).get("parameter_groups", [])
+    out: dict[str, dict] = {}
+    for group in groups:
+        for name in group.get("tensors", []):
+            norm = normalize_name(name)
+            if norm is None or not norm.endswith((".w13_weight", ".w2_weight")):
+                continue
+            if norm in out:
+                raise ValueError(f"duplicate hf_quant_config.json scheme for {norm}")
+            out[norm] = group
+    return out
+
+
+def resolve_packed_experts(by_norm: dict[str, STEntry], quant: dict[str, dict], n_expert: int,
+                           n_embd: int, n_ff: int) -> tuple[dict[str, PackedExpert], set[str]]:
+    """Validates packed expert weights like inkling2.py dequant_model; returns them and the consumed
+    companion names. Values (NaN scales, amax, denominator) are checked per chunk in the workers."""
+    packed: dict[str, PackedExpert] = {}
+    consumed: set[str] = set()
+    for name, e in by_norm.items():
+        if not name.endswith((".w13_weight", ".w2_weight")):
+            continue
+        companions = [name + s for s in _COMPANION_SUFFIXES]
+        if e.dtype in ST_DTYPE_SIZE:  # every float type here is wider than one byte
+            if any(c in by_norm for c in companions):
+                raise ValueError(f"floating-point {name} has packed quantization companions")
+            continue
+        config = quant.get(name, {})
+        scheme = config.get("weight_transform")
+        if scheme not in ("nvfp4_nearest", "mxfp8_nearest"):
+            raise ValueError(f"{name}: missing or unsupported hf_quant_config.json scheme {scheme!r}")
+        nvfp4 = scheme == "nvfp4_nearest"
+        if nvfp4 and config.get("weight_scale_format") != "amax_denominator":
+            raise ValueError(f"{name}: expected NVFP4 amax_denominator scale format")
+        required = companions if nvfp4 else companions[:1]
+        for c in required:
+            if c not in by_norm:
+                raise ValueError(f"{name}: missing companion {c}")
+        if not nvfp4 and any(c in by_norm for c in companions[1:]):
+            raise ValueError(f"{name}: MXFP8 must not have amax or outer_scale_denominator")
+        scale = by_norm[companions[0]]
+        w_dtype, s_dtype = ("U8", "F8_E4M3") if nvfp4 else ("F8_E4M3", "U8")
+        if e.dtype != w_dtype or scale.dtype != s_dtype:
+            raise ValueError(f"{name}: expected {w_dtype} weights and {s_dtype} scales, got {e.dtype} and {scale.dtype}")
+        w13 = name.endswith(".w13_weight")
+        rows, cols = (2 * n_ff, n_embd) if w13 else (n_embd, n_ff)
+        shape = (n_expert, rows, cols)
+        if min(shape) <= 0 or cols % (16 if nvfp4 else 32) or e.shape != (n_expert, rows, cols // (2 if nvfp4 else 1)):
+            raise ValueError(f"{name}: invalid packed shape {e.shape} for logical shape {shape}")
+        ss = scale.shape
+        if len(ss) != 3 or ss[0] != n_expert or min(ss) <= 0 or rows % ss[1] or cols % ss[2]:
+            raise ValueError(f"{name}_scale: shape {ss} does not divide logical shape {shape}")
+        block = (rows // ss[1], cols // ss[2])
+        if block != (1, 16 if nvfp4 else 32):
+            raise ValueError(f"{name}_scale: unsupported stored block shape {block}")
+        if list(block) != config.get("weight_block_shape"):
+            log(f"warning: {name}: hf_quant_config.json weight_block_shape {config.get('weight_block_shape')} "
+                f"conflicts with stored weight/scale shapes {e.shape}/{ss}; using {list(block)}")
+        amax = denom = None
+        if nvfp4:
+            amax, denom = by_norm[companions[1]], by_norm[companions[2]]
+            for c, t, expected in ((companions[1], amax, (n_expert,)), (companions[2], denom, (1,))):
+                if t.dtype != "F32" or t.shape != expected:
+                    raise ValueError(f"{c}: expected F32 {expected}, got {t.dtype} {t.shape}")
+        packed[name] = PackedExpert(name, scheme, e, scale, amax, denom, rows, cols)
+        consumed.update(required)
+    return packed, consumed
 
 
 class Plan:
@@ -686,20 +909,28 @@ def build_plan(args) -> Plan:
     plan.add("general.file_type", GGUF_U32, FILE_TYPES[args.outtype])
 
     # ---- tensors ----
+    by_norm: dict[str, STEntry] = {}
+    for hf_name, e in entries.items():
+        norm = normalize_name(hf_name)
+        if norm is not None:
+            if norm in by_norm and norm.endswith((".w13_weight", ".w2_weight") + _COMPANION_ENDINGS):
+                raise ValueError(f"{hf_name} and {by_norm[norm].name} normalize to the same name {norm}")
+            by_norm[norm] = e
+    packed, consumed = resolve_packed_experts(by_norm, load_quant_config(model_dir), n_expert_src, n_embd, n_ff)
+
     queries: dict[str, STEntry] = {}
     seen: dict[str, str] = {}
     unknown: list[str] = []
     for hf_name in sorted(entries):
         e = entries[hf_name]
         norm = normalize_name(hf_name)
-        if norm is None:
+        if norm is None or norm in consumed:
             continue
         if norm in _QUERY_KINDS:
             queries[_QUERY_KINDS[norm]] = e
             continue
-        if norm.endswith(("_weight_scale", "_weight_amax", "_weight_outer_scale_denominator")) or e.dtype not in ST_DTYPE_SIZE:
-            raise ValueError(f"{hf_name}: dtype {e.dtype} / packed expert weights are not supported; "
-                             f"dequantize the checkpoint to BF16 first")
+        if norm not in packed and (norm.endswith(_COMPANION_ENDINGS) or e.dtype not in ST_DTYPE_SIZE):
+            raise ValueError(f"{hf_name}: unexpected packed tensor or orphan companion (dtype {e.dtype})")
         mapped = map_name(norm)
         if mapped is None:
             unknown.append(hf_name)
@@ -720,6 +951,12 @@ def build_plan(args) -> Plan:
                 m = re.match(r"^blk\.(\d+)\.loop_(q|k|v|ffn)_ctrl_(down|gain|forget)\.weight$", gname)
                 gname = f"blk.{m[1]}.loop_{_UNSLOTH_CTRL[m[2]]}_{m[3]}.weight"
 
+        if norm in packed:
+            p = packed[norm]
+            shape = (n_expert, p.rows, p.cols)
+            qt = choose_type(gname, shape, args.outtype)
+            plan.tensors.append(OutTensor(gname, shape, qt, packed_chunks(p, qt, n_expert, transform == "w13")))
+            continue
         shape = e.shape
         expert_slice = n_expert < n_expert_src and re.search(r"(_exps\.weight|ffn_gate_inp\.weight|exp_probs_b\.bias)$", gname)
         if transform == "w13":
