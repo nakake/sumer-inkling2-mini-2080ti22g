@@ -32,7 +32,7 @@ Mainline 形式（`inkling2_loop`）・Unsloth 形式（`inkling2` + `num_loops`
 - **Packed Prefill（`InklingEngine::prefill_slots_packed`）**: 複数スロットの prefill チャンクを 1 フォワード（合計 `≤ prefill_chunk` 行）にまとめる。トークン単位の処理（DepthAttn・RMSNorm・ループ制御・QKV / sink / conv-tap 射影・`Wo`・MoE ルータとエキスパート・LM ヘッド）は全行で 1 回、系列の状態を持つ 4 つ（K/V short-conv + キャッシュ書込 `launch_qkv_post_proj`、attention、`attn_post_conv`、`ffn_post_conv`）だけをセグメント毎にそのスロットの KV / conv 状態で回す（MoE は `PackedConvSeg` を受けて全行の縮約後にセグメント毎の post-conv）。LM ヘッドは `want_last_logits` のセグメント末尾行だけ。`EmbedOverride`（Vision）もセグメント内オフセットのまま使える。1 セグメントなら `prefill_slot_chunk` そのもの。サーバの `prefill_step` は prefill 中のジョブを受付順に `prefill_chunk` トークンまで詰め、最初のトークンを全ジョブ分返してから（プロンプト末尾の）チェックポイントを取る。同じ系列を別スロット・別の行オフセットに詰めると logits・後続デコードがビット一致（全 KV 型・`B ≤ 8 / ≤ 16 / > 16` の各経路）。単独チャンクとは B に依存する GEMM / MoE 経路の違いだけずれる（argmax 一致、cos 0.995〜0.9999。単独 prefill をチャンク分割し直したときのずれと同程度）。
 - **KV キャッシュ量子化（Stage 5, `--kv-dtype f16|int8|int4`）**: 本体 48 論理層の K/V を 32 要素グループ単位で量子化。`int8` は対称 `[-127, 127]` + グループ毎 `half` スケール（1 行 1088 B = f16 の 53.1%）、`int4` は非対称 `[0, 15]` + グループ毎 `half2(scale, min)`（640 B = 31.25%）。1 トークン行は `[データ | スケール]` の自己完結バイト列で、スロット・SWA リング・プレフィックスチェックポイントは行バイト数だけで扱う。書込は `k_qkv_post_proj*` の 1 ワープ反復 = 1 グループ（`warp_reduce_max` / `min`、共有メモリ不要）、読出は `k_attn_gqa` の 1 レーン（16 要素）が 1 グループ内に収まりスケール・`min` 括り出し（`q_sum` / `v_bias`）＋ log2 `exp2f` で高速化し、長文脈（8192 以上）では GQA 共有 + 16 split により `int8/int4` 32k で +4.1〜4.6% 向上。タイル化プリフィルは `kv_load8_h` の `i8x4_to_half2x2` / FP16 ビット差し込みで共有メモリ読込時だけ FP16 に戻す。量子化ロジックは [kv_quant.cuh](src/kernels/kv_quant.cuh) の 1 箇所。全カーネルが `KVCacheType` のテンプレート引数で分岐するので、既定 `f16` は従来とビット一致・追加分岐なし。DSpark のドラフト KV は f16 のまま。
 - **Paged KV + GPU 常駐プレフィックス共有（`--paged-kv`、`--max-batch > 1` で既定 ON）**: 全論理層の K/V を 16 トークン単位のブロックプール（Full 層用と SWA 層用の 2 プール）に置き、スロット毎のブロックテーブルで引く。`max_batch × ctx` の静的確保をやめ、1 本の長い系列が短い系列の残したブロックを使える。SWA 層は窓を出たブロックを即プールに返す（スロット毎のリング `(n_swa + max(64, chunk) − 1) / 16 + 2` ブロック）。プレフィックスキャッシュは GPU 上のブロック参照（`cache_ref`）と short-conv スナップショット（約 3.5 MiB、pinned ホスト）だけで持ち、登録・復元とも K/V を 1 バイトもコピーしない。共有ブロックの途中から書くときだけ、その部分ブロックを 1 カーネル（`launch_kv_copy_block`）でコピーする（copy-on-write）。完全なブロックは連鎖ハッシュ（トークン + 画像タグ）で重複排除。プール不足時は LRU でプレフィックスを追い出し、スケジューラは空き + 追い出し可能ブロックで受付を判断する。管理部は CUDA 非依存の [paged_kv.hpp](include/inkling/paged_kv.hpp)。`--no-paged-kv` と `max_batch = 1` は従来経路のまま（ビット一致）。
-- **HF → GGUF v3 変換（標準ライブラリのみ）**: `numpy` / `torch` なしで `.safetensors`（BF16/F16/F32）から `q8_0`/`f16`/`bf16`/`f32` GGUF を生成可能。
+- **HF → GGUF v3 変換（標準ライブラリのみ）**: `numpy` / `torch` なしで `.safetensors`（BF16/F16/F32 および `hf_quant_config.json` 付きパック済み MXFP8 `mxfp8_nearest` / NVFP4 `nvfp4_nearest` エキスパート）から `q8_0`/`f16`/`bf16`/`f32` GGUF をストリーミング生成可能。
 
 ---
 
@@ -45,9 +45,11 @@ cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"
 cmake --build build -j8
 
 # 単体カーネル精度・帯域テスト
-CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 251 項目（250 [Test] + Tokenizer 検証; 実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / 長文脈ビット一致 / DSpark Graph / Tensor Core ViT Attention・mmproj 統合テストも実行）
+CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 260 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / Paged K/V / 長文脈ビット一致 / DSpark Graph / Tensor Core ViT Attention・mmproj 統合テストも実行）
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
-./build/test_server_api                         # 684 項目: chat template / tool_calls / JSON 文法 / stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード・JPEG EXIF Orientation / プレフィックスチェックポイント計画 / paged K/V
+./build/test_server_api                         # 912 項目: chat template / tool_calls / JSON 文法（範囲・format・pattern）/ stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード・JPEG EXIF Orientation・超大画像自動リサイズ / プレフィックスチェックポイント計画 / paged K/V
+# HF → GGUF 変換スクリプト単体テスト（標準ライブラリのみ）
+python3 -m unittest -v tests/test_hf_to_inkling_gguf.py   # 27 項目: MXFP8/NVFP4 パック済みエキスパート変換・BF16 回帰・エラー検証
 ```
 
 ---
@@ -157,7 +159,7 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 ```
 `tool_choice`: `"auto"`（既定）/ `"none"`（宣言しない・`tool_calls` を返さない）/ `"required"`（宣言 + 呼び出しを促す system 文）/ `{"type":"function","function":{"name":"foo"}}`（全ツール宣言を維持したまま末尾の system 文で `foo` の呼び出しを促すため Prefix Cache が維持される。未宣言の名前は 400）。`parallel_tool_calls:false` は最初の呼び出しで生成を止める。
 
-**Structured Outputs**（`response_format`）: `{"type":"text"}`（既定）、`{"type":"json_object"}`、`{"type":"json_schema","json_schema":{"name":..,"schema":{..},"strict":true}}`。スキーマは `type`（union 配列含む）/ `properties` / `required` / `additionalProperties`（bool・スキーマ）/ `items` / `enum` / `const` / `anyOf` / `oneOf` / `allOf`（浅いマージ）/ ローカル `$ref`（`#/$defs/…`・`#/definitions/…`・再帰）に対応（`pattern`・`minLength`・`format` 等は検査しない）。
+**Structured Outputs**（`response_format`）: `{"type":"text"}`（既定）、`{"type":"json_object"}`、`{"type":"json_schema","json_schema":{"name":..,"schema":{..},"strict":true}}`。スキーマは `type`（union 配列含む）/ `properties` / `required` / `additionalProperties`（bool・スキーマ）/ `items` / `enum` / `const` / `anyOf` / `oneOf` / `allOf`（プロパティ・境界の積集合マージ）/ ローカル `$ref`（`#/$defs/…`・`#/definitions/…`・再帰）に加え、`minLength` / `maxLength`（コードポイント単位、UTF-8・エスケープ・サロゲートペア対応）、`minItems` / `maxItems`、`minProperties` / `maxProperties`、`minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum`（`integer` / `number`、境界付き数値は 10 進表記）、`format`（`date` / `time` / `date-time` / `uuid` / `email` / `ipv4` / `uri`、未知 `format` は無視）、`pattern`（ECMA-262 サブセット → dead-state 除去 DFA、状態上限 2048）に対応（`enum`/`const` は境界キーワードより優先、制約付き文字列は有効な UTF-8・単独サロゲート禁止）。
 - 思考と分離: `<|content_thinking|>` 中は自由に考え（ターン終了トークンだけ禁止）、`<|content_text|>` に入った時点から JSON 文法でロジットをマスクする。ルート値が閉じるまで `<|end_message|>` は出せず、閉じた後は終了しか出せない。文法の指示文（スキーマ付き）も system メッセージで渡す
 - マスクは厳密（無効トークンは決してサンプルされない）。先頭バイトでトークン群を絞ってから完全シミュレーションし、文字列内部は「`"`・`\`・制御文字を含まないトークン」を一括許可する。実測 0.56〜1.7 ms/トークン
 - 該当リクエストだけホスト側でサンプリングする（単一系列は `decode_step` の logits、連続バッチは `decode_batch` の行ごとの logits 取得）。思考中は GPU がサンプルしたトークンが許可集合に入っていればそのまま採用する（厳密な棄却サンプリング）。DSpark はこのリクエストだけ迂回する。指定のない通常リクエストの経路は変わらない
@@ -184,6 +186,7 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 - **Vision 画像入力**（`--mmproj /path/to/mmproj-F16.gguf`、`inkling2v` projector、VRAM ~610 MiB）:
   - Inkling 2 仕様準拠: アルファ透過の 8×8 チェッカーボード（`204`/`153`）合成、40px 単位（`patch=20 × merge=2`）のネイティブ解像度右・下パディング（`-1.0` fill）、CHW パッチ抽出、2D axial RoPE、Turing+ Tensor Core（`mma.sync m16n8k8`）タイル化双方向オンラインソフトマックス FlashAttention、2×2 空間マージ、LM `tok_norm` 後の直接埋め込み注入（既定 FP32 GEMM 累積、`--vision-fp16-accum` で ViT ブロック GEMM の FP16 累積を有効化）。
   - JPEG の EXIF Orientation（1〜8）を自動補正（`stb_image` は EXIF を無視するため自前でパース。スマホ縦撮り写真も正しい向きでエンコーダに渡り、画像ハッシュも補正後の画素で計算）。
+  - **超大画像の自動リサイズ（ダウンサンプリング）**: `kMaxPatches = 8192`（2048 LM トークン）を超える高解像度画像（4K スクリーンショット等）も HTTP 400 にせず、アスペクト比を維持した精密エリア平均ボックスフィルタで自動縮小（HTTP `/v1/chat/completions`・CLI `--image` 両対応、ハッシュも縮小後に再計算）。
   - CLI (`--mode run --mmproj ... --image a.png`)・DSpark 併用・HTTP `/v1/chat/completions`（`image_url` / `input_image` / `image` の `data:image/...;base64,...` URI、PNG/JPEG/BMP/GIF/WebP）・連続バッチ処理（`--max-batch`）・プレフィックスキャッシュ（画像ハッシュタグ付きで同解像度別画像の誤一致を防止）に対応。`--mmproj` 未指定時や `system`/`assistant` ロール・非 data URI 画像は HTTP 400 を返す。
 ```bash
 curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/json' \
@@ -222,7 +225,7 @@ python3 tools/hf_to_inkling_gguf.py /path/to/hf_checkpoint \
 ```
 主なオプション:
 `--outtype {bf16,f16,f32,q8_0}`, `--arch {auto,inkling2_loop,inkling2}`, `--num-hidden-layers`, `--core-start`, `--core-end`, `--num-loops`, `--num-experts`, `--num-experts-per-tok`, `--sliding-window`, `--shortconv-l-cache`, `--threads`, `--dry-run`。  
-*(注: パック済み MXFP8/NVFP4 Safetensors チェックポイントは未対応のため、BF16 等へデクォンタイズ後に変換してください。)*
+*(注: `hf_quant_config.json` を持つパック済み MXFP8 `mxfp8_nearest` / NVFP4 `nvfp4_nearest` エキスパートチェックポイントも、チャンク単位のストリーミング展開により事前 BF16 変換・`numpy`/`torch` なしで直接変換できます。)*
 
 ---
 
@@ -491,12 +494,16 @@ HTTP 16 同時リクエスト（`--max-batch 16 --kv-dtype int8 --ctx 4096 --ctr
 - **HTTP `/v1/chat/completions` E2E TTFT（`--ctx 4096 --ctrl-dtype fp16`, 既定 FP32 累積, VRAM `18921 / 22528 MiB`）**:
   - `640×640`: `300.0 → 200.0 ms` / `1024×768`: `755.1 → 372.1 ms` / `1280×720`: `866.6 → 399.4 ms`（キャッシュヒット時 `141.1 ms`） / `1600×1200`: `2808.7 → 771.6 ms`（**3.6×**）
 - **テスト・認識検証**: `test_kernels` 219 項目 PASS（`8e` `640×640` FP16/FP32 累積一致 `cos=0.999718`）、`test_server_api` 243 / 243 PASS、HTTP 実画像認識（赤丸・青四角・`"42"`）確認済み
+- **`llama.cpp` マルチモーダル logit 数値照合**（[verify_multimodal_llama_cpp.py](tools/verify_multimodal_llama_cpp.py)、Mainline GGUF + `llama.cpp 06f94e6`、プロンプトトークン一致、48 ステップ教師強制）:
+  - `320×320 RGB`: prefill cos `0.999946`, top1 一致, top5 5/5, greedy **49/49**, max decode KL `9.1e-3`（`--vision-fp16-accum`: cos `0.999927`, greedy 49/49）
+  - `333×217 RGB`（`-1.0` パディング境界）: prefill cos `0.999288`, top1 一致, top5 4/5, greedy 48/49（step 35 近接タイ反転）
+  - `160×120 RGBA`（`204/153` チェッカーボード合成）: prefill cos `0.998956`, top1 一致, top5 4/5, greedy **49/49**, max decode KL `7.4e-3`
+- **JPEG EXIF Orientation 実モデル E2E**（`240×360` 縦長画像、`--ctrl-dtype fp16`）: `EXIF=6`（格納 `360×240`）と `EXIF=3` が両方 `[Vision] 240×360 -> 9×6 = 54 tok` として認識され、正立 `EXIF=1` に対し prefill cos `0.999940` / `0.999942`・top1 一致・top5 5/5・出力内容一致（EXIF 無し横倒し対照は `360×240`, cos `0.987`）。
+- **超大画像自動リサイズ**: `3840×2160 → 2400×1350`（8160 patches）、`4032×3024 → 2080×1560`（8112 patches）、`8192×1024 → 5120×640`（8192 patches）。
 
 #### Vision 今後の改良点（バックログ）
 
-1. **超大画像の自動リサイズ（ダウンサンプリング）**: 現状は `kMaxPatches = 8192`（2048 LM トークン、およそ `1920×1680` 相当）超過時に縮小せず HTTP 400 エラーを返す仕様。4K スクリーンショット等を透過的に通すためのアスペクト比維持リサイズ追加。
-2. **`llama.cpp` とのマルチモーダル logit 数値照合**: 同一画像入力での `verify-logits` による cosine / argmax の厳密照合。
-3. **量子化 `mmproj`（Q8_0 等）対応・外部 `http(s)://` 画像 URL オプション**: 現状は `mmproj` が `F16` / `F32` / `BF16` のみ、画像 URL は SSRF 回避のため `data:image/...;base64,...` のみ許可。用途に応じて明示フラグ付きで拡張検討。
+1. **量子化 `mmproj`（Q8_0 等）対応・外部 `http(s)://` 画像 URL オプション**: 現状は `mmproj` が `F16` / `F32` / `BF16` のみ、画像 URL は SSRF 回避のため `data:image/...;base64,...` のみ許可。用途に応じて明示フラグ付きで拡張検討。
 
 ---
 
@@ -504,6 +511,6 @@ HTTP 16 同時リクエスト（`--max-batch 16 --kv-dtype int8 --ctx 4096 --ctr
 - `include/inkling/`: `paged_kv.hpp`（Paged K/V のブロック・プレフィックス管理）, `gguf.hpp`, `config.hpp`, `tokenizer.hpp`, `weights.hpp`, `engine.hpp`, `dspark.hpp`, `sampling.hpp`, `server.hpp`, `server_auth.hpp`, `server_metrics.hpp`, `types.hpp`, `json.hpp`, `json_grammar.hpp`, `openai_api.hpp`, `logprobs.hpp`, `prefix_plan.hpp`（プレフィックスチェックポイントの配置計画）, `image_decode.hpp`, `vision.hpp`
 - `src/`: `gguf.cpp`, `config.cpp`, `tokenizer.cpp`, `weights.cpp`, `engine.cpp`, `dspark.cpp`, `sampling.cpp`, `server.cpp`, `json.cpp`（JSON DOM / Python 互換 dump）, `json_grammar.cpp`（JSON Schema 文法・トークンマスク）, `openai_api.cpp`（リクエスト解析・チャネル分割・stop・chunked・ホストサンプリング）, `logprobs.cpp`, `image_decode.cpp`, `stb_image_impl.cpp`, `vision.cpp`, `main.cpp`
 - `src/kernels/`: `common.cuh`, `kernels.cuh`, `kv_quant.cuh`, `repack.cu`, `gemv_quant.cu`, `gemm_prefill.cu`, `inkling_ops.cu`, `flash_attn.cu`, `moe.cu`, `moe_prefill.cu`, `sampler.cu`, `dspark_kernels.cu`, `dspark_kernels.cuh`, `vision_kernels.cu`, `vision_kernels.cuh`
-- `tests/`: `test_kernels.cu`, `test_server_api.cpp`, `test_paged_kv.hpp`, `test_server_auth.hpp`, `test_server_metrics.hpp`, `test_logprobs.hpp`, `test_prefix_plan.hpp`, `test_exif_orientation.hpp`
+- `tests/`: `test_kernels.cu`, `test_server_api.cpp`, `test_paged_kv.hpp`, `test_server_auth.hpp`, `test_server_metrics.hpp`, `test_logprobs.hpp`, `test_prefix_plan.hpp`, `test_exif_orientation.hpp`, `test_image_resize.hpp`, `test_json_grammar_ext.hpp`, `test_hf_to_inkling_gguf.py`
 - `third_party/`: `stb_image.h`
-- `tools/`: `hf_to_inkling_gguf.py`
+- `tools/`: `hf_to_inkling_gguf.py`, `verify_multimodal_llama_cpp.py`
