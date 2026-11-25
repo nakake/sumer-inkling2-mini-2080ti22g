@@ -44,13 +44,20 @@ Mainline 形式（`inkling2_loop`）・Unsloth 形式（`inkling2` + `num_loops`
 cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"
 cmake --build build -j8
 
+# テスト 3 本をまとめて実行（GPU は ctest に渡す CUDA_VISIBLE_DEVICES で選ぶ）
+CUDA_VISIBLE_DEVICES=1 ctest --test-dir build --output-on-failure
+# GPU を使わない 2 本（test_server_api・HF → GGUF 変換）だけ実行
+ctest --test-dir build -L host --output-on-failure
+
 # 単体カーネル精度・帯域テスト
 CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 278 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / Paged K/V / 長文脈ビット一致 / DSpark（Graph・ペナルティ・logprobs・json_schema 整合性・Paged K/V・連続バッチ併用）/ Tensor Core ViT Attention・量子化 mmproj 統合テストも実行）
-# OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
+# OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数があればそのファイル）
 ./build/test_server_api                         # 1103 項目: chat template / tool_calls / JSON 文法（範囲・format・pattern）/ stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード・JPEG EXIF Orientation・超大画像自動リサイズ・外部 http(s):// URL・SSRF 防御 / プレフィックスチェックポイント計画 / paged K/V
 # HF → GGUF 変換スクリプト単体テスト（標準ライブラリのみ）
 python3 -m unittest -v tests/test_hf_to_inkling_gguf.py   # 27 項目: MXFP8/NVFP4 パック済みエキスパート変換・BF16 回帰・エラー検証
 ```
+
+テストが読むモデルは、環境変数 `INKLING_TEST_MODEL`（無ければ `INKLING_MODEL`）・`INKLING_TEST_DRAFT`・`INKLING_TEST_MMPROJ` を優先し、未設定なら CMake のキャッシュ変数 `INKLING_TEST_MODEL_DIR`（既定 `~/models/Inkling-2-Mini`。`cmake -B build -DINKLING_TEST_MODEL_DIR=...` で変更）の `Inkling-2-Mini-UD-Q4_K_XL.gguf`・`dspark-Inkling-2-Mini-Q8_0.gguf`・`mmproj-F16.gguf` を使う。ファイルが無いテストは SKIP と表示し、最後の集計行にスキップ件数を出す。
 
 ---
 
