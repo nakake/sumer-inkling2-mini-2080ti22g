@@ -45,9 +45,9 @@ cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"
 cmake --build build -j8
 
 # 単体カーネル精度・帯域テスト
-CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 265 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / Paged K/V / 長文脈ビット一致 / DSpark Graph / Tensor Core ViT Attention・量子化 mmproj 統合テストも実行）
+CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 274 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / Paged K/V / 長文脈ビット一致 / DSpark（Graph・ペナルティ・logprobs・json_schema 整合性）/ Tensor Core ViT Attention・量子化 mmproj 統合テストも実行）
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
-./build/test_server_api                         # 1076 項目: chat template / tool_calls / JSON 文法（範囲・format・pattern）/ stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード・JPEG EXIF Orientation・超大画像自動リサイズ・外部 http(s):// URL・SSRF 防御 / プレフィックスチェックポイント計画 / paged K/V
+./build/test_server_api                         # 1079 項目: chat template / tool_calls / JSON 文法（範囲・format・pattern）/ stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード・JPEG EXIF Orientation・超大画像自動リサイズ・外部 http(s):// URL・SSRF 防御 / プレフィックスチェックポイント計画 / paged K/V
 # HF → GGUF 変換スクリプト単体テスト（標準ライブラリのみ）
 python3 -m unittest -v tests/test_hf_to_inkling_gguf.py   # 27 項目: MXFP8/NVFP4 パック済みエキスパート変換・BF16 回帰・エラー検証
 ```
@@ -162,7 +162,7 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 **Structured Outputs**（`response_format`）: `{"type":"text"}`（既定）、`{"type":"json_object"}`、`{"type":"json_schema","json_schema":{"name":..,"schema":{..},"strict":true}}`。スキーマは `type`（union 配列含む）/ `properties` / `required` / `additionalProperties`（bool・スキーマ）/ `items` / `enum` / `const` / `anyOf` / `oneOf` / `allOf`（プロパティ・境界の積集合マージ）/ ローカル `$ref`（`#/$defs/…`・`#/definitions/…`・再帰）に加え、`minLength` / `maxLength`（コードポイント単位、UTF-8・エスケープ・サロゲートペア対応）、`minItems` / `maxItems`、`minProperties` / `maxProperties`、`minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum`（`integer` / `number`、境界付き数値は 10 進表記）、`format`（`date` / `time` / `date-time` / `uuid` / `email` / `ipv4` / `uri`、未知 `format` は無視）、`pattern`（ECMA-262 サブセット → dead-state 除去 DFA、状態上限 2048）に対応（`enum`/`const` は境界キーワードより優先、制約付き文字列は有効な UTF-8・単独サロゲート禁止）。
 - 思考と分離: `<|content_thinking|>` 中は自由に考え（ターン終了トークンだけ禁止）、`<|content_text|>` に入った時点から JSON 文法でロジットをマスクする。ルート値が閉じるまで `<|end_message|>` は出せず、閉じた後は終了しか出せない。文法の指示文（スキーマ付き）も system メッセージで渡す
 - マスクは厳密（無効トークンは決してサンプルされない）。先頭バイトでトークン群を絞ってから完全シミュレーションし、文字列内部は「`"`・`\`・制御文字を含まないトークン」を一括許可する。実測 0.56〜1.7 ms/トークン
-- 該当リクエストだけホスト側でサンプリングする（単一系列は `decode_step` の logits、連続バッチは `decode_batch` の行ごとの logits 取得）。思考中は GPU がサンプルしたトークンが許可集合に入っていればそのまま採用する（厳密な棄却サンプリング）。DSpark はこのリクエストだけ迂回する。指定のない通常リクエストの経路は変わらない
+- 該当リクエストだけホスト側でサンプリングする（単一系列は `decode_step` の logits、連続バッチは `decode_batch` の行ごとの logits 取得）。思考中は GPU がサンプルしたトークンが許可集合に入っていればそのまま採用する（厳密な棄却サンプリング）。単一系列の `--draft-model` 指定時もそのまま DSpark 投機デコードで動作する（greedy は非投機と完全一致、`temp > 0` はマスク済みターゲット分布に対する厳密棄却サンプリング）。指定のない通常リクエストの経路は変わらない
 ```bash
 curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "messages": [{"role": "user", "content": "Profile of Maria, 29, engineer from Lisbon"}],
@@ -177,12 +177,12 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 
 **その他**:
 - `stop`: 文字列または最大 4 個の配列（chat は content チャネル、`/v1/completions` は本文に適用）。ストリーミングでも停止文字列の途中までを送らない（停止文字列の接頭辞になりうる末尾だけ保留）。一致したら手前までを返し `finish_reason:"stop"`
-- `presence_penalty` / `frequency_penalty`（`[-2, 2]`）: 生成済みトークン（特殊トークン以外）に OpenAI と同じ加算ペナルティ。GPU 上でスロット毎の出現回数から softcap 後のロジットに適用し（`k_apply_penalties`、CUDA Graph 内でも回数・係数をデバイスから読む）、単一系列・連続バッチとも GPU サンプリングのまま（旧ホスト経路と出力はビット一致、DSpark は迂回）。`response_format` 併用時はホスト側の TokenPolicy が適用する。0 のときは追加コストなし
+- `presence_penalty` / `frequency_penalty`（`[-2, 2]`）: 生成済みトークン（特殊トークン以外）に OpenAI と同じ加算ペナルティ。GPU 上でスロット毎の出現回数から softcap 後のロジットに適用し（`k_apply_penalties`、CUDA Graph 内でも回数・係数をデバイスから読む）、単一系列・連続バッチとも GPU サンプリングのまま（旧ホスト経路と出力はビット一致、単一系列の DSpark 併用時も verify 行ごとに厳密適用して投機デコード可能）。`response_format` 併用時はホスト側の TokenPolicy が適用する。0 のときは追加コストなし
 - 受信側の `Transfer-Encoding: chunked`（上限 64 MiB、不正なフレーミングは 400）
 - `content: null`・テキスト / 画像 part 配列・`developer` ロール・`user` / `store` / `metadata` / `service_tier` を受け付ける。
 - **Bearer 認証（`--api-key <key>`）＋ SSE 例外ガード**: `OPTIONS` と `GET`/`HEAD /health`（`/v1/health`）以外で `Authorization: Bearer <key>` を定数時間比較で検証（不正・欠落時は `401 Unauthorized` + `WWW-Authenticate: Bearer`）。また SSE 開始後の例外で 2 重の HTTP 応答を流さないようガードし、ストリーム途中の異常時はソケットを安全に切断する。
 - **Prometheus メトリクス（`GET /metrics`）**: `text/plain; version=0.0.4; charset=utf-8` で稼働時間・エンドポイント／ステータス別リクエスト数・in-flight 数・アクティブ接続数・バッチスロット状況・トークン数・prefill/decode 累積秒数・Prefix/Vision キャッシュのヒット/ミス/使用量・DSpark 受理統計・GPU VRAM 使用量（CUDA 取得時）を出力。
-- **`logprobs` / `top_logprobs` 返却**: `/v1/chat/completions`（`logprobs` bool + `top_logprobs` 0〜20、`content` チャネル対象、`bytes` 付き）および `/v1/completions`（`logprobs` 0〜20、`tokens` / `token_logprobs` / `top_logprobs` / `text_offset`）の非ストリーム・SSE 両対応（単発・連続バッチとも対応、`logprobs` 指定時は DSpark を迂回して全語彙ロジットから安定計算）。
+- **`logprobs` / `top_logprobs` 返却**: `/v1/chat/completions`（`logprobs` bool + `top_logprobs` 0〜20、`content` チャネル対象、`bytes` 付き）および `/v1/completions`（`logprobs` 0〜20、`tokens` / `token_logprobs` / `top_logprobs` / `text_offset`）の非ストリーム・SSE 両対応（単発・連続バッチとも対応、単一系列の DSpark 併用時も verify ロジットから厳密計算して投機デコード可能）。
 - **Vision 画像入力**（`--mmproj /path/to/mmproj.gguf`、`inkling2v` projector、GPU 常駐量子化対応: `F16`/`F32`/`BF16`/`Q8_0`/`Q6_K`/`Q5_K`/`Q4_K`/`Q4_0`/`IQ4_NL`/`IQ4_XS`/`MXFP4`/`NVFP4`、`F16` ~610 MiB / `Q8_0` ~328 MiB）:
   - Inkling 2 仕様準拠: アルファ透過の 8×8 チェッカーボード（`204`/`153`）合成、40px 単位（`patch=20 × merge=2`）のネイティブ解像度右・下パディング（`-1.0` fill）、CHW パッチ抽出、2D axial RoPE、Turing+ Tensor Core（`mma.sync m16n8k8`）タイル化双方向オンラインソフトマックス FlashAttention、2×2 空間マージ、LM `tok_norm` 後の直接埋め込み注入（既定 FP32 GEMM 累積、`--vision-fp16-accum` で ViT ブロック GEMM の FP16 累積を有効化）。量子化行列はブロック形式のまま GPU に保持し、GEMM 直前に共有スクラッチへ逆量子化する（`F16`/`F32`/`BF16` は無変換パス）。
   - JPEG の EXIF Orientation（1〜8）を自動補正（`stb_image` は EXIF を無視するため自前でパース。スマホ縦撮り写真も正しい向きでエンコーダに渡り、画像ハッシュも補正後の画素で計算）。
@@ -403,9 +403,13 @@ prefill は逆量子化の分 1〜5% 遅く、decode は長文脈ほど読む KV
 | `test_kernels` / `test_server_api` | 191 / 191 PASS、125 / 125 PASS |
 | 実モデル E2E 単一系列（`--max-batch 1`） | 66 / 66 PASS（tool calling EN/JA × effort 0.7/0 × 非ストリーム/SSE × 2 ターン、`tool_choice` none/required/指名、`json_schema` EN/JA × effort 0.7/0、`json_object`、`stop`、chunked POST、ペナルティ、`/health`） |
 | 実モデル E2E 連続バッチ（`--max-batch 8`） | 67 / 67 PASS（上記 + tool / json / 通常の 5 同時リクエスト） |
-| DSpark（`--draft-model`） | 18 / 18 PASS。tool calling は投機デコードのまま 143〜149 t/s、`response_format` は DSpark を迂回 |
+| DSpark（`--draft-model`） | 18 / 18 PASS。tool calling は投機デコードのまま 143〜149 t/s（旧版時点では `response_format` は迂回） |
 | デコード速度（単一系列） | 通常 94〜96 t/s、`json_schema` / `json_object` 89〜91 t/s（JSON 本文のマスク 0.56〜1.7 ms/トークン）、ペナルティ指定 81 t/s |
 | 回帰 `bench -p 512 -n 128 -r 3 --ctrl-dtype fp16` | pp512 = 2400.29 t/s、tg128 = 87.60 t/s |
+
+- **DSpark フル OpenAI API 対応（Wave 3A, 2026-11-25, GPU 1 = RTX 2080 Ti, `Inkling-2-Mini`, `dspark-Q8_0`）**:
+  - 整合性: `penalties`（pres 0.8 / freq 0.6, greedy n=96）**96/96 一致**（49/69 受理）、`logprobs`（top5, greedy n=64）**64/64 一致・max logprob 差 0.0**（38/47 受理）、`json_schema`（effort 0.5, greedy）**221/221 一致**（115/146 受理、59 マスクステップ）、複合（`json_schema` + `presence` + `logprobs` + `temp 0.7`, 3 シード）すべて有効 JSON・有限 logprob 確認。
+  - HTTP スループット（非投機 → `--draft-model`）: plain greedy `96.1 → 111.4 t/s`、penalties greedy `95.1 → 98.2 t/s`、logprobs greedy `84.9 → 94.6 t/s`、`json_schema`（思考込み）`89.6 → 104.3 t/s`（`temp 0.7` + penalties / logprobs はホスト側行処理分 `94.5 → 86.7` / `84.5 → 81.0 t/s`）。
 
 ### CUDA レビュー修正・最適化（Pack 1〜3, 2026-11-24, GPU 1 = RTX 2080 Ti）
 
