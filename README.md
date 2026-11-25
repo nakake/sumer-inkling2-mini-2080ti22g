@@ -33,6 +33,8 @@ cmake --build build -j8
 # Debug + AddressSanitizer / UndefinedBehaviorSanitizer（ホスト側 C++ のみ計装。CUDA コードは計装しない）
 cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DINKLING_SANITIZE=ON
 cmake --build build-asan -j8 && ctest --test-dir build-asan -L host --output-on-failure
+# GPU テストも ASan で実行（約 10 分。必要な ASAN_OPTIONS / LSAN_OPTIONS は CMake が設定する）
+CUDA_VISIBLE_DEVICES=1 ctest --test-dir build-asan -L gpu --output-on-failure
 
 # テスト 3 本をまとめて実行（GPU は ctest に渡す CUDA_VISIBLE_DEVICES で選ぶ）
 CUDA_VISIBLE_DEVICES=1 ctest --test-dir build --output-on-failure
@@ -41,6 +43,9 @@ ctest --test-dir build -L host --output-on-failure
 
 # 単体カーネル精度・帯域テスト
 CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 278 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / Paged K/V / 長文脈ビット一致 / DSpark（Graph・ペナルティ・logprobs・json_schema 整合性・Paged K/V・連続バッチ併用）/ Tensor Core ViT Attention・量子化 mmproj 統合テストも実行）
+# テスト名の一覧と、名前の部分文字列での個別実行（各テストは自分の乱数を使うので、単独でも全件と同じ入力になる）
+./build/test_kernels --list
+CUDA_VISIBLE_DEVICES=1 ./build/test_kernels dspark paged_kv
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数があればそのファイル）
 ./build/test_server_api                         # 1103 項目: chat template / tool_calls / JSON 文法（範囲・format・pattern）/ stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード・JPEG EXIF Orientation・超大画像自動リサイズ・外部 http(s):// URL・SSRF 防御 / プレフィックスチェックポイント計画 / paged K/V
 # HF → GGUF 変換スクリプト単体テスト（標準ライブラリのみ）
@@ -184,6 +189,7 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 - `stop`: 文字列または最大 4 個の配列（chat は content チャネル、`/v1/completions` は本文に適用）。ストリーミングでも停止文字列の途中までを送らない（停止文字列の接頭辞になりうる末尾だけ保留）。一致したら手前までを返し `finish_reason:"stop"`
 - `presence_penalty` / `frequency_penalty`（`[-2, 2]`）: 生成済みトークン（特殊トークン以外）に OpenAI と同じ加算ペナルティ。GPU 上でスロット毎の出現回数から softcap 後のロジットに適用し（`k_apply_penalties`、CUDA Graph 内でも回数・係数をデバイスから読む）、単一系列・連続バッチとも GPU サンプリングのまま（旧ホスト経路と出力はビット一致、単一系列の DSpark 併用時も verify 行ごとに厳密適用して投機デコード可能）。`response_format` 併用時はホスト側の TokenPolicy が適用する。0 のときは追加コストなし
 - 受信側の `Transfer-Encoding: chunked`（上限 64 MiB、不正なフレーミングは 400）
+- `seed`: 指定したリクエストは、DSpark の実測速度による退避（`--draft-probe`）を行わず、同じリクエストに同じ応答を返す。ただし、プレフィックスキャッシュから復元した prefill はコールド時と丸めが異なるため、キャッシュの状態が変わる初回だけは応答が変わりうる。
 - `content: null`・テキスト / 画像 part 配列・`developer` ロール・`user` / `store` / `metadata` / `service_tier` を受け付ける。
 - **Bearer 認証（`--api-key <key>`）＋ SSE 例外ガード**: `OPTIONS` と `GET`/`HEAD /health`（`/v1/health`）以外で `Authorization: Bearer <key>` を定数時間比較で検証（不正・欠落時は `401 Unauthorized` + `WWW-Authenticate: Bearer`）。また SSE 開始後の例外で 2 重の HTTP 応答を流さないようガードし、ストリーム途中の異常時はソケットを安全に切断する。
 - **Prometheus メトリクス（`GET /metrics`）**: `text/plain; version=0.0.4; charset=utf-8` で稼働時間・エンドポイント／ステータス別リクエスト数・in-flight 数・アクティブ接続数・バッチスロット状況・トークン数・prefill/decode 累積秒数・Prefix/Vision キャッシュのヒット/ミス/使用量・DSpark 受理統計・GPU VRAM 使用量（CUDA 取得時）を出力。
@@ -261,9 +267,9 @@ python3 tools/hf_to_inkling_gguf.py /path/to/hf_checkpoint \
 
 ## ディレクトリ構成
 - `docs/`: `optimizations.md`（主な最適化と機能の詳細）, `benchmarks.md`（日付つきの実測ベンチマークと検証の履歴）
-- `include/inkling/`: `paged_kv.hpp`（Paged K/V のブロック・プレフィックス管理）, `gguf.hpp`, `config.hpp`, `tokenizer.hpp`, `weights.hpp`, `engine.hpp`, `dspark.hpp`, `sampling.hpp`, `server.hpp`, `server_auth.hpp`, `server_metrics.hpp`, `server_http.hpp`（HTTP/1.1 の受信・応答・SSE）, `server_common.hpp`（サーバの翻訳単位が共有する停止フラグ・生成の型・プレフィックスチェックポイントキャッシュ）, `server_generator.hpp`（単一系列の Generator）, `server_batch.hpp`（連続バッチの BatchScheduler）, `types.hpp`, `json.hpp`, `json_grammar.hpp`, `openai_api.hpp`, `logprobs.hpp`, `prefix_plan.hpp`（プレフィックスチェックポイントの配置計画）, `image_decode.hpp`, `image_fetch.hpp`, `vision.hpp`
+- `include/inkling/`: `paged_kv.hpp`（Paged K/V のブロック・プレフィックス管理）, `gguf.hpp`, `config.hpp`, `tokenizer.hpp`, `weights.hpp`, `engine.hpp`, `dspark.hpp`, `sampling.hpp`, `server.hpp`, `server_auth.hpp`, `server_metrics.hpp`, `server_http.hpp`（HTTP/1.1 の受信・応答・SSE）, `server_common.hpp`（サーバの翻訳単位が共有する停止フラグ・生成の型・プレフィックスチェックポイントキャッシュ）, `server_generator.hpp`（単一系列の Generator）, `server_batch.hpp`（連続バッチの BatchScheduler）, `types.hpp`, `json.hpp`, `json_grammar.hpp`, `openai_api.hpp`, `logprobs.hpp`, `prefix_plan.hpp`（プレフィックスチェックポイントの配置計画）, `image_decode.hpp`, `stb_image_guard.hpp`（stb_image のチェック失敗を例外にし、確保済み領域を解放）, `image_fetch.hpp`, `vision.hpp`
 - `src/`: `gguf.cpp`, `config.cpp`, `tokenizer.cpp`, `weights.cpp`, `engine.cpp`, `dspark.cpp`, `sampling.cpp`, `server.cpp`（OpenAI ハンドラ・接続処理・accept ループ）, `server_http.cpp`, `server_common.cpp`, `server_generator.cpp`, `server_batch.cpp`, `json.cpp`（JSON DOM / Python 互換 dump）, `json_grammar.cpp`（JSON Schema 文法・トークンマスク）, `openai_api.cpp`（リクエスト解析・チャネル分割・stop・chunked・ホストサンプリング）, `logprobs.cpp`, `image_decode.cpp`, `image_fetch.cpp`, `stb_image_impl.cpp`, `vision.cpp`, `main.cpp`
 - `src/kernels/`: `common.cuh`, `kernels.cuh`, `kv_quant.cuh`, `repack.cu`, `gemv_quant.cu`, `gemm_prefill.cu`, `inkling_ops.cu`, `flash_attn.cu`, `moe.cu`, `moe_prefill.cu`, `sampler.cu`, `dspark_kernels.cu`, `dspark_kernels.cuh`, `vision_kernels.cu`, `vision_kernels.cuh`
-- `tests/`: `test_kernels.cu`, `test_server_api.cpp`, `test_paths.hpp`（テストが読むモデルのパス）, `test_paged_kv.hpp`, `test_server_auth.hpp`, `test_server_metrics.hpp`, `test_logprobs.hpp`, `test_prefix_plan.hpp`, `test_exif_orientation.hpp`, `test_image_resize.hpp`, `test_image_fetch.hpp`, `test_json_grammar_ext.hpp`, `test_hf_to_inkling_gguf.py`
+- `tests/`: `test_kernels.cu`, `test_server_api.cpp`, `test_paths.hpp`（テストが読むモデルのパス）, `test_paged_kv.hpp`, `test_server_auth.hpp`, `test_server_metrics.hpp`, `test_logprobs.hpp`, `test_prefix_plan.hpp`, `test_exif_orientation.hpp`, `test_image_resize.hpp`, `test_image_fetch.hpp`, `test_json_grammar_ext.hpp`, `test_stbi_guard.hpp`, `test_hf_to_inkling_gguf.py`, `lsan_cuda.supp`（ASan ビルドで NVIDIA ドライバ内部のリーク報告を抑制）
 - `third_party/`: `stb_image.h`
 - `tools/`: `hf_to_inkling_gguf.py`, `verify_multimodal_llama_cpp.py`
