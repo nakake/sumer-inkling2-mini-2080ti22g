@@ -47,7 +47,7 @@ cmake --build build -j8
 # 単体カーネル精度・帯域テスト
 CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 251 項目（250 [Test] + Tokenizer 検証; 実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / 長文脈ビット一致 / DSpark Graph / Tensor Core ViT Attention・mmproj 統合テストも実行）
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
-./build/test_server_api                         # 562 項目: chat template / tool_calls / JSON 文法 / stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード / プレフィックスチェックポイント計画
+./build/test_server_api                         # 684 項目: chat template / tool_calls / JSON 文法 / stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード・JPEG EXIF Orientation / プレフィックスチェックポイント計画 / paged K/V
 ```
 
 ---
@@ -183,6 +183,7 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 - **`logprobs` / `top_logprobs` 返却**: `/v1/chat/completions`（`logprobs` bool + `top_logprobs` 0〜20、`content` チャネル対象、`bytes` 付き）および `/v1/completions`（`logprobs` 0〜20、`tokens` / `token_logprobs` / `top_logprobs` / `text_offset`）の非ストリーム・SSE 両対応（単発・連続バッチとも対応、`logprobs` 指定時は DSpark を迂回して全語彙ロジットから安定計算）。
 - **Vision 画像入力**（`--mmproj /path/to/mmproj-F16.gguf`、`inkling2v` projector、VRAM ~610 MiB）:
   - Inkling 2 仕様準拠: アルファ透過の 8×8 チェッカーボード（`204`/`153`）合成、40px 単位（`patch=20 × merge=2`）のネイティブ解像度右・下パディング（`-1.0` fill）、CHW パッチ抽出、2D axial RoPE、Turing+ Tensor Core（`mma.sync m16n8k8`）タイル化双方向オンラインソフトマックス FlashAttention、2×2 空間マージ、LM `tok_norm` 後の直接埋め込み注入（既定 FP32 GEMM 累積、`--vision-fp16-accum` で ViT ブロック GEMM の FP16 累積を有効化）。
+  - JPEG の EXIF Orientation（1〜8）を自動補正（`stb_image` は EXIF を無視するため自前でパース。スマホ縦撮り写真も正しい向きでエンコーダに渡り、画像ハッシュも補正後の画素で計算）。
   - CLI (`--mode run --mmproj ... --image a.png`)・DSpark 併用・HTTP `/v1/chat/completions`（`image_url` / `input_image` / `image` の `data:image/...;base64,...` URI、PNG/JPEG/BMP/GIF/WebP）・連続バッチ処理（`--max-batch`）・プレフィックスキャッシュ（画像ハッシュタグ付きで同解像度別画像の誤一致を防止）に対応。`--mmproj` 未指定時や `system`/`assistant` ロール・非 data URI 画像は HTTP 400 を返す。
 ```bash
 curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/json' \
@@ -494,9 +495,8 @@ HTTP 16 同時リクエスト（`--max-batch 16 --kv-dtype int8 --ctx 4096 --ctr
 #### Vision 今後の改良点（バックログ）
 
 1. **超大画像の自動リサイズ（ダウンサンプリング）**: 現状は `kMaxPatches = 8192`（2048 LM トークン、およそ `1920×1680` 相当）超過時に縮小せず HTTP 400 エラーを返す仕様。4K スクリーンショット等を透過的に通すためのアスペクト比維持リサイズ追加。
-2. **JPEG の EXIF Orientation 回転補正**: `stb_image` は EXIF 回転タグを適用しないため、スマホ縦撮り写真などの向き補正を追加。
-3. **`llama.cpp` とのマルチモーダル logit 数値照合**: 同一画像入力での `verify-logits` による cosine / argmax の厳密照合。
-4. **量子化 `mmproj`（Q8_0 等）対応・外部 `http(s)://` 画像 URL オプション**: 現状は `mmproj` が `F16` / `F32` / `BF16` のみ、画像 URL は SSRF 回避のため `data:image/...;base64,...` のみ許可。用途に応じて明示フラグ付きで拡張検討。
+2. **`llama.cpp` とのマルチモーダル logit 数値照合**: 同一画像入力での `verify-logits` による cosine / argmax の厳密照合。
+3. **量子化 `mmproj`（Q8_0 等）対応・外部 `http(s)://` 画像 URL オプション**: 現状は `mmproj` が `F16` / `F32` / `BF16` のみ、画像 URL は SSRF 回避のため `data:image/...;base64,...` のみ許可。用途に応じて明示フラグ付きで拡張検討。
 
 ---
 
@@ -504,6 +504,6 @@ HTTP 16 同時リクエスト（`--max-batch 16 --kv-dtype int8 --ctx 4096 --ctr
 - `include/inkling/`: `paged_kv.hpp`（Paged K/V のブロック・プレフィックス管理）, `gguf.hpp`, `config.hpp`, `tokenizer.hpp`, `weights.hpp`, `engine.hpp`, `dspark.hpp`, `sampling.hpp`, `server.hpp`, `server_auth.hpp`, `server_metrics.hpp`, `types.hpp`, `json.hpp`, `json_grammar.hpp`, `openai_api.hpp`, `logprobs.hpp`, `prefix_plan.hpp`（プレフィックスチェックポイントの配置計画）, `image_decode.hpp`, `vision.hpp`
 - `src/`: `gguf.cpp`, `config.cpp`, `tokenizer.cpp`, `weights.cpp`, `engine.cpp`, `dspark.cpp`, `sampling.cpp`, `server.cpp`, `json.cpp`（JSON DOM / Python 互換 dump）, `json_grammar.cpp`（JSON Schema 文法・トークンマスク）, `openai_api.cpp`（リクエスト解析・チャネル分割・stop・chunked・ホストサンプリング）, `logprobs.cpp`, `image_decode.cpp`, `stb_image_impl.cpp`, `vision.cpp`, `main.cpp`
 - `src/kernels/`: `common.cuh`, `kernels.cuh`, `kv_quant.cuh`, `repack.cu`, `gemv_quant.cu`, `gemm_prefill.cu`, `inkling_ops.cu`, `flash_attn.cu`, `moe.cu`, `moe_prefill.cu`, `sampler.cu`, `dspark_kernels.cu`, `dspark_kernels.cuh`, `vision_kernels.cu`, `vision_kernels.cuh`
-- `tests/`: `test_kernels.cu`, `test_server_api.cpp`, `test_paged_kv.hpp`, `test_server_auth.hpp`, `test_server_metrics.hpp`, `test_logprobs.hpp`, `test_prefix_plan.hpp`
+- `tests/`: `test_kernels.cu`, `test_server_api.cpp`, `test_paged_kv.hpp`, `test_server_auth.hpp`, `test_server_metrics.hpp`, `test_logprobs.hpp`, `test_prefix_plan.hpp`, `test_exif_orientation.hpp`
 - `third_party/`: `stb_image.h`
 - `tools/`: `hf_to_inkling_gguf.py`

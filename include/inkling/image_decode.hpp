@@ -40,7 +40,16 @@ std::vector<uint8_t> parse_image_data_uri(const std::string& uri, size_t max_byt
 
 // Decodes PNG, JPEG, BMP, GIF, TGA, PNM (via stb_image) or WebP (via optional libwebp.so.7 dlopen) from memory,
 // checks image dimensions before full pixel allocation, and composites RGBA onto Inkling 2's 8x8 checkerboard.
+// JPEG EXIF Orientation (2..8) is applied after compositing (width/height swap for 5..8), and hash0/hash1
+// are computed on the oriented pixels, so caches key on what the encoder actually sees.
 DecodedImage decode_image_bytes(const uint8_t* data, size_t size);
+
+// Returns the IFD0 Orientation tag (1..8) of a JPEG's APP1 "Exif" segment. Returns 1 for non-JPEG input,
+// a missing tag, or any malformed / truncated header; never throws and never reads out of bounds.
+// Decoding maps src(x, y) of the stored W x H image to:
+//   2: dst(W-1-x, y)  3: dst(W-1-x, H-1-y)  4: dst(x, H-1-y)          (W x H)
+//   5: dst(y, x)      6: dst(H-1-y, x)      7: dst(H-1-y, W-1-x)  8: dst(y, W-1-x)  (H x W)
+int parse_jpeg_exif_orientation(const uint8_t* data, size_t size);
 
 // Reads an image file from disk (up to kMaxImageBytes) and decodes it via decode_image_bytes().
 DecodedImage load_image_file(const std::string& path);

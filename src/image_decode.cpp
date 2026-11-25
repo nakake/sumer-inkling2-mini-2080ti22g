@@ -150,7 +150,84 @@ const WebPFuncs& get_webp_funcs() {
     return funcs;
 }
 
-DecodedImage composite_checkerboard_rgba(const uint8_t* rgba, int w, int h) {
+struct TiffReader {
+    const uint8_t* base;
+    size_t len;
+    bool big_endian;
+    uint16_t u16(size_t off) const {
+        return big_endian ? static_cast<uint16_t>((base[off] << 8) | base[off + 1])
+                          : static_cast<uint16_t>(base[off] | (base[off + 1] << 8));
+    }
+    uint32_t u32(size_t off) const {
+        const uint32_t b0 = base[off], b1 = base[off + 1], b2 = base[off + 2], b3 = base[off + 3];
+        return big_endian ? (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 : b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+};
+
+int parse_tiff_orientation(const uint8_t* tiff_base, size_t tiff_len) {
+    if (tiff_len < 8) return 1;
+    TiffReader r{tiff_base, tiff_len, false};
+    if (tiff_base[0] == 'I' && tiff_base[1] == 'I') {
+        r.big_endian = false;
+    } else if (tiff_base[0] == 'M' && tiff_base[1] == 'M') {
+        r.big_endian = true;
+    } else {
+        return 1;
+    }
+    if (r.u16(2) != 42) return 1;
+    const uint32_t ifd0 = r.u32(4);
+    // Subtraction-form bounds checks: `ifd0 + 2 > tiff_len` could wrap for adversarial offsets.
+    if (ifd0 > tiff_len || tiff_len - ifd0 < 2) return 1;
+    const size_t n_entries = r.u16(ifd0);
+    const size_t entries_off = static_cast<size_t>(ifd0) + 2;
+    const size_t max_entries = (tiff_len - entries_off) / 12;
+    const size_t n = std::min(n_entries, max_entries);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t e = entries_off + i * 12;
+        if (r.u16(e) != 0x0112) continue;
+        if (r.u16(e + 2) != 3 || r.u32(e + 4) != 1) return 1;
+        // A single SHORT is left-justified in the 4-byte value field for both byte orders,
+        // so it is always bytes 8..9 (on "MM" it is NOT the low-order half of a u32 read).
+        const uint16_t v = r.u16(e + 8);
+        return (v >= 1 && v <= 8) ? v : 1;
+    }
+    return 1;
+}
+
+// Pixel mapping per EXIF 2.3 Orientation (see the dst(...) = src(x, y) table in image_decode.hpp).
+void apply_exif_orientation(DecodedImage& img, int orientation) {
+    if (orientation < 2 || orientation > 8) return;
+    const int W = img.width, H = img.height;
+    const bool swap = orientation >= 5;
+    const int dw = swap ? H : W;
+    const int dh = swap ? W : H;
+    std::vector<uint8_t> dst(img.rgb.size());
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            int dx = x, dy = y;
+            switch (orientation) {
+                case 2: dx = W - 1 - x; dy = y; break;
+                case 3: dx = W - 1 - x; dy = H - 1 - y; break;
+                case 4: dx = x; dy = H - 1 - y; break;
+                case 5: dx = y; dy = x; break;
+                case 6: dx = H - 1 - y; dy = x; break;
+                case 7: dx = H - 1 - y; dy = W - 1 - x; break;
+                case 8: dx = y; dy = W - 1 - x; break;
+                default: break;
+            }
+            const size_t si = (static_cast<size_t>(y) * W + x) * 3;
+            const size_t di = (static_cast<size_t>(dy) * dw + dx) * 3;
+            dst[di + 0] = img.rgb[si + 0];
+            dst[di + 1] = img.rgb[si + 1];
+            dst[di + 2] = img.rgb[si + 2];
+        }
+    }
+    img.width = dw;
+    img.height = dh;
+    img.rgb = std::move(dst);
+}
+
+DecodedImage composite_checkerboard_rgba(const uint8_t* rgba, int w, int h, int orientation = 1) {
     DecodedImage out;
     out.width = w;
     out.height = h;
@@ -168,11 +245,35 @@ DecodedImage composite_checkerboard_rgba(const uint8_t* rgba, int w, int h) {
             }
         }
     }
+    apply_exif_orientation(out, orientation);
     compute_image_hash(out);
     return out;
 }
 
 } // namespace
+
+int parse_jpeg_exif_orientation(const uint8_t* data, size_t size) {
+    if (!data || size < 2 || data[0] != 0xFF || data[1] != 0xD8) return 1;
+    size_t pos = 2;
+    while (pos < size) {
+        if (data[pos] != 0xFF) return 1;
+        while (pos < size && data[pos] == 0xFF) ++pos; // fill bytes
+        if (pos >= size) return 1;
+        const uint8_t marker = data[pos++];
+        if (marker == 0xDA || marker == 0xD9 || marker == 0x00) return 1;
+        if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) continue;
+        if (size - pos < 2) return 1;
+        const size_t seg_len = (static_cast<size_t>(data[pos]) << 8) | data[pos + 1];
+        if (seg_len < 2 || seg_len > size - pos) return 1;
+        const uint8_t* payload = data + pos + 2;
+        const size_t payload_len = seg_len - 2;
+        if (marker == 0xE1 && payload_len >= 6 && std::memcmp(payload, "Exif\0\0", 6) == 0) {
+            return parse_tiff_orientation(payload + 6, payload_len - 6);
+        }
+        pos += seg_len;
+    }
+    return 1;
+}
 
 std::vector<uint8_t> decode_base64(const std::string& b64, size_t max_bytes) {
     static const std::array<int8_t, 256> kDec = [] {
@@ -329,9 +430,11 @@ DecodedImage decode_image_bytes(const uint8_t* data, size_t size) {
         const char* reason = stbi_failure_reason();
         throw std::runtime_error(std::string("failed to decode image: ") + (reason ? reason : "unknown error"));
     }
+    // stb_image ignores EXIF, so phone portrait shots would otherwise reach the encoder sideways.
+    const int orientation = parse_jpeg_exif_orientation(data, size);
     try {
         validate_dimensions(lw, lh);
-        DecodedImage out = composite_checkerboard_rgba(rgba, lw, lh);
+        DecodedImage out = composite_checkerboard_rgba(rgba, lw, lh, orientation);
         stbi_image_free(rgba);
         return out;
     } catch (...) {
