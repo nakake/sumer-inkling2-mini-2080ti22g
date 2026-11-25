@@ -346,14 +346,79 @@ private:
     const GenParams& gp_;
 };
 
+// Host checkpoints of prompt prefixes (longest strict prefix wins, LRU order, slot count and byte bound), plus the
+// recent prompts that place them. Generator and BatchScheduler each own one; only one thread uses it at a time
+// (Generator's mutex holder / the batch worker thread).
+class PrefixCheckpointCache {
+public:
+    explicit PrefixCheckpointCache(int slots, ServerMetrics* metrics = nullptr)
+        : slots_(std::max(0, slots)), metrics_(metrics) {}
+    int slots() const { return slots_; }
+    size_t size() const { return entries_.size(); }
+
+    // Longest checkpoint that is a strict prefix of the prompt (at least one token is always prefilled, which
+    // yields the first-token logits). Moves it to the front (most recently used).
+    const PrefixCheckpoint* find(const PromptInput& pi) {
+        if (slots_ <= 0) return nullptr;
+        const auto& prompt = pi.tokens;
+        auto best = entries_.end();
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            const auto& t = it->tokens;
+            if (t.size() < prompt.size() && (best == entries_.end() || t.size() > best->tokens.size()) &&
+                std::equal(t.begin(), t.end(), prompt.begin()) &&
+                prefix_tags_match(it->image_tags, static_cast<int>(t.size()), pi.image_tags)) {
+                best = it;
+            }
+        }
+        if (metrics_) metrics_->record_prefix_cache(best != entries_.end());
+        if (best == entries_.end()) return nullptr;
+        entries_.splice(entries_.begin(), entries_, best);
+        return &entries_.front();
+    }
+
+    bool has(const PromptInput& pi, int n) const {
+        const auto& prompt = pi.tokens;
+        for (const auto& c : entries_) {
+            if (static_cast<int>(c.tokens.size()) == n &&
+                std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin()) &&
+                prefix_tags_match(c.image_tags, n, pi.image_tags)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void store(PrefixCheckpoint&& cp) {
+        entries_.push_front(std::move(cp));
+        size_t total = 0;
+        for (const auto& c : entries_) total += c.bytes();
+        while (entries_.size() > 1 && (entries_.size() > static_cast<size_t>(slots_) || total > kMaxBytes)) {
+            total -= entries_.back().bytes();
+            entries_.pop_back();
+        }
+        if (metrics_) metrics_->set_prefix_cache_usage(entries_.size(), total);
+    }
+
+    int longest_recent_match(const PromptInput& pi) const { return recent_.longest_match(pi.tokens, pi.image_tags); }
+    void record_recent(const PromptInput& pi) { recent_.record(pi.tokens, pi.image_tags); }
+
+private:
+    // Host RAM bound across all checkpoints (a 16k-token checkpoint is ~0.7 GB: full layers keep every position).
+    static constexpr size_t kMaxBytes = size_t(3) << 30;
+    int slots_;
+    ServerMetrics* metrics_ = nullptr;
+    std::list<PrefixCheckpoint> entries_; // most recently used first
+    RecentPrompts recent_;                // shared-prefix detection for checkpoint placement
+};
+
 class Generator {
 public:
     Generator(InklingEngine& engine, const InklingTokenizer& tok, DSparkDraft* draft, int prefix_slots,
               InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr, ServerMetrics* metrics = nullptr)
-        : engine_(engine), tok_(tok), draft_(draft), prefix_slots_(std::max(0, prefix_slots)),
-          vision_(vision), vcache_(vcache), metrics_(metrics) {}
+        : engine_(engine), tok_(tok), draft_(draft), cache_(prefix_slots, metrics),
+          vision_(vision), vcache_(vcache) {}
 
-    int prefix_slots() const { return prefix_slots_; }
+    int prefix_slots() const { return cache_.slots(); }
     int max_context() const { return engine_.max_context(); }
 
     std::mutex& mutex() { return mu_; }
@@ -410,16 +475,14 @@ public:
         // computes bit for bit what a prefill split at the same position does, and the cold prefill only to
         // rounding (no closer than two chunk sizes agree with each other; see test_kernels (p2)).
         const int L = static_cast<int>(prompt.size());
-        const PrefixCheckpoint* cp = prefix_slots_ > 0 ? find_prefix(pi) : nullptr;
-        if (prefix_slots_ > 0 && metrics_) metrics_->record_prefix_cache(cp != nullptr);
+        const PrefixCheckpoint* cp = cache_.find(pi);
         const int restored = cp ? static_cast<int>(cp->tokens.size()) : 0;
         std::vector<int> targets;
-        if (prefix_slots_ > 0) {
-            targets = plan_prefix_checkpoints(L, restored, recent_prompts_.longest_match(pi.tokens, pi.image_tags),
-                                              kMinCheckpointTokens, pi.image_tags,
-                                              [&](int n) { return has_checkpoint(pi, n); });
-            limit_checkpoints_to_slots(targets, prefix_slots_);
-            recent_prompts_.record(pi.tokens, pi.image_tags);
+        if (cache_.slots() > 0) {
+            targets = plan_prefix_checkpoints(L, restored, cache_.longest_recent_match(pi), kMinCheckpointTokens,
+                                              pi.image_tags, [&](int n) { return cache_.has(pi, n); });
+            limit_checkpoints_to_slots(targets, cache_.slots());
+            cache_.record_recent(pi);
         }
         const int split_k = !targets.empty() && targets.front() < L ? targets.front() : 0;
         const bool keep_full = !targets.empty() && targets.back() == L;
@@ -578,38 +641,6 @@ public:
 
 private:
     static constexpr int kMinCheckpointTokens = 16;
-    // Host RAM bound across all checkpoints (a 16k-token checkpoint is ~0.7 GB: full layers keep every position).
-    static constexpr size_t kMaxCheckpointBytes = size_t(3) << 30;
-
-    // Longest checkpoint that is a strict prefix of the prompt (at least one token is always prefilled, which
-    // yields the first-token logits). Moves it to the front (most recently used).
-    const PrefixCheckpoint* find_prefix(const PromptInput& pi) {
-        const auto& prompt = pi.tokens;
-        auto best = prefix_cache_.end();
-        for (auto it = prefix_cache_.begin(); it != prefix_cache_.end(); ++it) {
-            const auto& t = it->tokens;
-            if (t.size() < prompt.size() && (best == prefix_cache_.end() || t.size() > best->tokens.size()) &&
-                std::equal(t.begin(), t.end(), prompt.begin()) &&
-                prefix_tags_match(it->image_tags, static_cast<int>(t.size()), pi.image_tags)) {
-                best = it;
-            }
-        }
-        if (best == prefix_cache_.end()) return nullptr;
-        prefix_cache_.splice(prefix_cache_.begin(), prefix_cache_, best);
-        return &prefix_cache_.front();
-    }
-
-    bool has_checkpoint(const PromptInput& pi, int n) const {
-        const auto& prompt = pi.tokens;
-        for (const auto& c : prefix_cache_) {
-            if (static_cast<int>(c.tokens.size()) == n &&
-                std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin()) &&
-                prefix_tags_match(c.image_tags, n, pi.image_tags)) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     static std::vector<ImageSpanTag> tags_before(const std::vector<ImageSpanTag>& tags, int n) {
         std::vector<ImageSpanTag> out;
@@ -643,26 +674,15 @@ private:
         std::fprintf(stderr, "[server] prefix checkpoint: %zu tokens, %.1f MB in %.1f ms\n", tokens.size(),
                      static_cast<double>(cp.bytes()) / (1 << 20),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-        prefix_cache_.push_front(std::move(cp));
-        size_t total = 0;
-        for (const auto& c : prefix_cache_) total += c.bytes();
-        while (prefix_cache_.size() > 1 &&
-               (prefix_cache_.size() > static_cast<size_t>(prefix_slots_) || total > kMaxCheckpointBytes)) {
-            total -= prefix_cache_.back().bytes();
-            prefix_cache_.pop_back();
-        }
-        if (metrics_) metrics_->set_prefix_cache_usage(prefix_cache_.size(), total);
+        cache_.store(std::move(cp));
     }
 
     InklingEngine& engine_;
     const InklingTokenizer& tok_;
     DSparkDraft* draft_ = nullptr;
-    int prefix_slots_ = 0;
+    PrefixCheckpointCache cache_;
     InklingVision* vision_ = nullptr;
     VisionEmbedCache* vcache_ = nullptr;
-    ServerMetrics* metrics_ = nullptr;
-    std::list<PrefixCheckpoint> prefix_cache_;  // most recently used first
-    RecentPrompts recent_prompts_;              // shared-prefix detection for checkpoint placement
     std::vector<float> step_logits_;           // host logits row of TokenPolicy requests
     std::mutex mu_;
     std::atomic<bool> busy_{false};
@@ -671,68 +691,6 @@ private:
 // ---------------------------------------------------------------------------------------------
 // Continuous batching (engine.max_batch() > 1)
 // ---------------------------------------------------------------------------------------------
-
-// Host checkpoints of prompt prefixes for the batch scheduler (same policy as Generator's cache: longest strict
-// prefix wins, LRU order, slot count and byte bound), plus the recent prompts that place them. Only the GPU worker
-// thread touches it.
-class SlotPrefixCache {
-public:
-    explicit SlotPrefixCache(int slots, ServerMetrics* metrics = nullptr)
-        : slots_(std::max(0, slots)), metrics_(metrics) {}
-    int slots() const { return slots_; }
-    size_t size() const { return entries_.size(); }
-
-    const PrefixCheckpoint* find(const PromptInput& pi) {
-        if (slots_ <= 0) return nullptr;
-        const auto& prompt = pi.tokens;
-        auto best = entries_.end();
-        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            const auto& t = it->tokens;
-            if (t.size() < prompt.size() && (best == entries_.end() || t.size() > best->tokens.size()) &&
-                std::equal(t.begin(), t.end(), prompt.begin()) &&
-                prefix_tags_match(it->image_tags, static_cast<int>(t.size()), pi.image_tags)) {
-                best = it;
-            }
-        }
-        if (metrics_) metrics_->record_prefix_cache(best != entries_.end());
-        if (best == entries_.end()) return nullptr;
-        entries_.splice(entries_.begin(), entries_, best);
-        return &entries_.front();
-    }
-
-    bool has(const PromptInput& pi, int n) const {
-        const auto& prompt = pi.tokens;
-        for (const auto& c : entries_) {
-            if (static_cast<int>(c.tokens.size()) == n &&
-                std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin()) &&
-                prefix_tags_match(c.image_tags, n, pi.image_tags)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void store(PrefixCheckpoint&& cp) {
-        entries_.push_front(std::move(cp));
-        size_t total = 0;
-        for (const auto& c : entries_) total += c.bytes();
-        while (entries_.size() > 1 && (entries_.size() > static_cast<size_t>(slots_) || total > kMaxBytes)) {
-            total -= entries_.back().bytes();
-            entries_.pop_back();
-        }
-        if (metrics_) metrics_->set_prefix_cache_usage(entries_.size(), total);
-    }
-
-    int longest_recent_match(const PromptInput& pi) const { return recent_.longest_match(pi.tokens, pi.image_tags); }
-    void record_recent(const PromptInput& pi) { recent_.record(pi.tokens, pi.image_tags); }
-
-private:
-    static constexpr size_t kMaxBytes = size_t(3) << 30;
-    int slots_;
-    ServerMetrics* metrics_ = nullptr;
-    std::list<PrefixCheckpoint> entries_;
-    RecentPrompts recent_;
-};
 
 // One GPU worker thread owns the engine. Each step it admits queued requests into free slots (restoring a prefix
 // checkpoint when one matches), prefills one chunk of one admitted request, then decodes every decoding slot in a
@@ -1470,7 +1428,7 @@ private:
 
     InklingEngine& engine_;
     const InklingTokenizer& tok_;
-    SlotPrefixCache cache_;           // worker thread only
+    PrefixCheckpointCache cache_;     // worker thread only
     InklingVision* vision_ = nullptr;
     VisionEmbedCache* vcache_ = nullptr;
     ServerMetrics* metrics_ = nullptr;
