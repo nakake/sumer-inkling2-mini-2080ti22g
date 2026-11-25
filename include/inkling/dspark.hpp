@@ -227,7 +227,7 @@ struct SpecOptions {
 
 // Every token is emitted with its logprob (nullptr unless opts.top_logprobs >= 0). Without a policy, penalties or
 // logprobs this is the overload above, bit for bit. With them, every verified row goes to the host and is
-// processed exactly as the plain decode loop processes its row (server.cpp Generator::run), so greedy output
+// processed exactly as the plain decode loop processes its row (server_generator.cpp Generator::run), so greedy output
 // still matches the plain loop token for token and sampling stays exact rejection sampling against the processed
 // target distribution.
 DSparkStats speculative_generate(InklingEngine& engine, DSparkDraft& draft, int32_t first_tok, int max_new,

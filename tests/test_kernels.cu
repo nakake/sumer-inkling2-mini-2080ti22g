@@ -3315,12 +3315,12 @@ int main() {
                 print_skip("Test DSpark CUDA Graph ON vs OFF", "draft", draft_path);
             }
 
-            // (e) DSpark with host rows (server.cpp Generator::run): penalties, logprobs and a json_schema TokenPolicy
+            // (e) DSpark with host rows (server_generator.cpp Generator::run): penalties, logprobs and a json_schema TokenPolicy
             //     run speculatively; greedy output must equal the plain decode loop token for token.
             if (std::ifstream(draft_path).good()) {
                 DSparkDraft dsp(draft_path, eng, DSparkOptions{});
                 const ChatTokenIds cids = ChatTokenIds::from(mt);
-                struct PolicyRowsT final : SpecRowPolicy { // = server.cpp PolicyRows
+                struct PolicyRowsT final : SpecRowPolicy { // = server_common.hpp PolicyRows
                     const GenParams& gp;
                     explicit PolicyRowsT(const GenParams& g) : gp(g) {}
                     int32_t pick(std::vector<float>& row, int32_t g, uint64_t seed) override {

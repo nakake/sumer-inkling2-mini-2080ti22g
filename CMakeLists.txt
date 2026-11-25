@@ -43,6 +43,10 @@ set(INKLING_BASE_SOURCES
     src/dspark.cpp
     src/sampling.cpp
     src/server.cpp
+    src/server_batch.cpp
+    src/server_common.cpp
+    src/server_generator.cpp
+    src/server_http.cpp
     src/json.cpp
     src/json_grammar.cpp
     src/openai_api.cpp
