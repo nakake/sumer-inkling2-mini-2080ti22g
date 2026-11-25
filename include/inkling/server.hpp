@@ -2,6 +2,7 @@
 
 #include "dspark.hpp"
 #include "engine.hpp"
+#include "image_fetch.hpp"
 #include "tokenizer.hpp"
 #include "vision.hpp"
 #include <string>
@@ -19,6 +20,8 @@ namespace inkling {
 // requires full logits). With a `vision` encoder (--mmproj), /v1/chat/completions accepts image_url / input_image /
 // image data URIs. prefix_cache_slots > 0 keeps that many host checkpoints of prompt prefixes (see PrefixCheckpoint)
 // so requests that share a prefix with an earlier one (multi-turn chat, shared system prompt) skip prefilling it.
+// `image_fetch.enabled` (--allow-image-urls) additionally lets image parts reference http(s) URLs, fetched with
+// the SSRF guards of fetch_image_url; /health reports the effective state as remote_image_urls.
 int run_http_server(InklingEngine& engine,
                     const InklingTokenizer& tokenizer,
                     const std::string& model_name,
@@ -27,6 +30,7 @@ int run_http_server(InklingEngine& engine,
                     DSparkDraft* draft = nullptr,
                     int prefix_cache_slots = 4,
                     InklingVision* vision = nullptr,
-                    const std::string& api_key = "");
+                    const std::string& api_key = "",
+                    const ImageFetchConfig& image_fetch = ImageFetchConfig{});
 
 } // namespace inkling

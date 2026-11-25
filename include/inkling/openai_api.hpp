@@ -28,6 +28,7 @@ public:
 };
 
 class TokenPolicy;
+struct ImageFetchConfig;
 
 struct GenParams {
     float temperature = 1.0f; // OpenAI default
@@ -89,7 +90,9 @@ struct ChatRequest {
 };
 
 // Throws RequestError (400) for invalid fields. Does not create the TokenPolicy (see make_token_policy).
-ChatRequest parse_chat_request(const Json& req, bool vision_enabled = false);
+// http(s) image URLs are fetched only when `fetch_cfg` is non-null and enabled; otherwise they are rejected.
+ChatRequest parse_chat_request(const Json& req, bool vision_enabled = false,
+                               const ImageFetchConfig* fetch_cfg = nullptr);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Output processing

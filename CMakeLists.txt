@@ -37,6 +37,7 @@ set(INKLING_BASE_SOURCES
     src/logprobs.cpp
     src/stb_image_impl.cpp
     src/image_decode.cpp
+    src/image_fetch.cpp
     src/vision.cpp
     src/kernels/repack.cu
     src/kernels/gemv_quant.cu
@@ -56,6 +57,15 @@ target_include_directories(inkling_base PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(inkling_base PUBLIC CUDA::cudart CUDA::cublas pthread ${CMAKE_DL_LIBS})
+
+# https:// image URLs (--allow-image-urls) need TLS; without OpenSSL only http:// can be fetched.
+find_package(OpenSSL)
+if(OPENSSL_FOUND)
+    target_link_libraries(inkling_base PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(inkling_base PRIVATE INKLING_HAVE_OPENSSL=1)
+else()
+    message(WARNING "OpenSSL not found: https:// image URLs will be rejected")
+endif()
 
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels PRIVATE inkling_base)

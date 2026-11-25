@@ -102,7 +102,10 @@ void print_usage(const char* prog) {
         "  --mmproj <path>           Vision projector GGUF path (mmproj-F16.gguf)\n"
         "  --image <path>            Input image file for multimodal run / verify-logits (repeatable)\n"
         "  --vision-fp16-accum       Enable FP16 accumulation for ViT block GEMMs (default: FP32)\n"
-        "  --api-key <key>           serve: require Authorization: Bearer <key> on HTTP endpoints\n",
+        "  --api-key <key>           serve: require Authorization: Bearer <key> on HTTP endpoints\n"
+        "  --allow-image-urls        serve: fetch http(s):// image URLs (off by default; private, loopback and\n"
+        "                            link-local addresses are always refused)\n"
+        "  --image-url-timeout <sec> serve: total fetch timeout per image URL, redirects included (1..120, default 15)\n",
         prog);
 }
 
@@ -148,6 +151,7 @@ struct CliArgs {
     std::vector<std::string> images;
     bool vision_fp16_accum = false;
     std::string api_key;
+    inkling::ImageFetchConfig image_fetch;
 };
 
 CliArgs parse_args(int argc, char** argv) {
@@ -231,6 +235,12 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--image") a.images.push_back(next());
         else if (k == "--vision-fp16-accum") a.vision_fp16_accum = true;
         else if (k == "--api-key") a.api_key = next();
+        else if (k == "--allow-image-urls") a.image_fetch.enabled = true;
+        else if (k == "--image-url-timeout") {
+            const int t = std::stoi(next());
+            if (t < 1 || t > 120) throw std::runtime_error("--image-url-timeout must be in [1, 120] seconds");
+            a.image_fetch.timeout_sec = t;
+        }
         else throw std::runtime_error("Unknown option: " + k);
     }
     if (a.model.empty()) throw std::runtime_error("--model is required");
@@ -629,8 +639,11 @@ int main(int argc, char** argv) {
                 draft = std::make_unique<DSparkDraft>(args.draft_model, engine, args.dspark);
                 if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
             }
+            if (args.image_fetch.enabled && !vision) {
+                std::fprintf(stderr, "[server] --allow-image-urls has no effect without --mmproj\n");
+            }
             return inkling::run_http_server(engine, m.tok, mname, args.port, args.host, draft.get(),
-                                            args.prefix_cache_slots, vision.get(), args.api_key);
+                                            args.prefix_cache_slots, vision.get(), args.api_key, args.image_fetch);
         }
 
         auto prepare_prompt = [&](std::vector<int32_t>& prompt_toks,

@@ -1380,6 +1380,7 @@ struct ServerCtx {
     KVCacheType kv_type = KVCacheType::F16;
     std::string api_key;
     std::atomic<int>* active_conns = nullptr;
+    ImageFetchConfig image_fetch;
 };
 
 void record_gen_metrics(ServerCtx& ctx, const GenResult& r) {
@@ -1434,7 +1435,7 @@ std::string tool_calls_json(const std::vector<ToolCallOut>& calls) {
 
 Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive, bool& sse_started) {
     ServerMetrics::InFlightGuard inflight(ctx.metrics);
-    ChatRequest cr = parse_chat_request(req, ctx.vision != nullptr);
+    ChatRequest cr = parse_chat_request(req, ctx.vision != nullptr, &ctx.image_fetch);
     cr.gp.policy = make_token_policy(ctx.tok, cr);
     const GenParams& gp = cr.gp;
 
@@ -1843,6 +1844,8 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive, 
     if (p == "/health" || p == "/v1/health") {
         if (m != "GET" && m != "HEAD") return {405, error_json("method not allowed")};
         const char* vis_s = ctx.vision ? "true" : "false";
+        const std::string remote_s =
+            std::string(",\"remote_image_urls\":") + (ctx.vision && ctx.image_fetch.enabled ? "true" : "false");
         if (ctx.sched) {
             const BatchScheduler& b = *ctx.sched;
             return {200, std::string("{\"status\":\"ok\",\"model\":") + jstr(ctx.model) +
@@ -1852,14 +1855,14 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive, 
                              ",\"queued\":" + std::to_string(b.queued()) +
                              ",\"prefix_cache_slots\":" + std::to_string(b.prefix_slots()) +
                              ",\"kv_dtype\":" + jstr(kv_cache_type_name(ctx.kv_type)) + paged_health_json(b) +
-                             ",\"tools\":true,\"structured_outputs\":true,\"vision\":" + vis_s + "}"};
+                             ",\"tools\":true,\"structured_outputs\":true,\"vision\":" + vis_s + remote_s + "}"};
         }
         return {200, std::string("{\"status\":\"ok\",\"model\":") + jstr(ctx.model) +
                          ",\"busy\":" + (ctx.gen.busy() ? "true" : "false") +
                          ",\"speculative\":" + (ctx.gen.speculative() ? "true" : "false") +
                          ",\"prefix_cache_slots\":" + std::to_string(ctx.gen.prefix_slots()) +
                          ",\"kv_dtype\":" + jstr(kv_cache_type_name(ctx.kv_type)) +
-                         ",\"tools\":true,\"structured_outputs\":true,\"vision\":" + vis_s + "}"};
+                         ",\"tools\":true,\"structured_outputs\":true,\"vision\":" + vis_s + remote_s + "}"};
     }
     if (p == "/metrics") {
         if (m != "GET" && m != "HEAD") return {405, error_json("method not allowed")};
@@ -2084,7 +2087,8 @@ int run_http_server(InklingEngine& engine,
                     DSparkDraft* draft,
                     int prefix_cache_slots,
                     InklingVision* vision,
-                    const std::string& api_key) {
+                    const std::string& api_key,
+                    const ImageFetchConfig& image_fetch) {
     int lfd = bind_listen(host, port);
     if (lfd < 0) {
         std::fprintf(stderr, "[server] could not listen on %s:%d\n", host.c_str(), port);
@@ -2116,7 +2120,8 @@ int run_http_server(InklingEngine& engine,
         static_cast<long>(std::time(nullptr)),
         engine.kv_type(),
         api_key,
-        &active_conns
+        &active_conns,
+        image_fetch
     };
     if (engine.max_batch() > 1) {
         if (draft) {
@@ -2132,9 +2137,12 @@ int run_http_server(InklingEngine& engine,
     std::condition_variable conn_cv;
     int active = 0;
 
-    std::fprintf(stderr, "[server] %s listening on http://%s:%d (ctx=%d, max_batch=%d, kv_dtype=%s, vision=%s, auth=%s)\n",
+    std::fprintf(stderr,
+                 "[server] %s listening on http://%s:%d (ctx=%d, max_batch=%d, kv_dtype=%s, vision=%s, auth=%s, "
+                 "image_urls=%s)\n",
                  model_name.c_str(), host.c_str(), port, engine.max_context(), engine.max_batch(),
-                 kv_cache_type_name(engine.kv_type()), vision ? "on" : "off", api_key.empty() ? "off" : "on");
+                 kv_cache_type_name(engine.kv_type()), vision ? "on" : "off", api_key.empty() ? "off" : "on",
+                 vision && image_fetch.enabled ? "on" : "off");
 
     while (!g_stop.load()) {
         pollfd pfd{lfd, POLLIN, 0};

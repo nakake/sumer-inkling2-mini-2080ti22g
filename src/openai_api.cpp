@@ -1,5 +1,6 @@
 #include "inkling/openai_api.hpp"
 #include "inkling/image_decode.hpp"
+#include "inkling/image_fetch.hpp"
 #include "inkling/logprobs.hpp"
 
 #include <algorithm>
@@ -258,10 +259,11 @@ std::string extract_image_uri(const Json& part) {
         std::string uri = string_or_url(im);
         if (!uri.empty()) return uri;
     }
-    throw RequestError(400, "image content part must specify 'image_url' (data URI)", "messages");
+    throw RequestError(400, "image content part must specify 'image_url' (data URI or http(s) URL)", "messages");
 }
 
-void parse_content(const Json* c, ChatMessage& cm, std::vector<std::vector<uint8_t>>& images, bool vision_enabled) {
+void parse_content(const Json* c, ChatMessage& cm, std::vector<std::vector<uint8_t>>& images, bool vision_enabled,
+                   const ImageFetchConfig* fetch_cfg) {
     if (!c || c->is_null()) {
         cm.content_null = true;
         return;
@@ -304,9 +306,17 @@ void parse_content(const Json* c, ChatMessage& cm, std::vector<std::vector<uint8
                                    "messages");
             }
             const std::string uri = extract_image_uri(part);
+            const std::string scheme = to_lower(uri.substr(0, 8));
+            const bool remote = scheme.rfind("http://", 0) == 0 || scheme == "https://";
+            if (remote && (!fetch_cfg || !fetch_cfg->enabled)) {
+                throw RequestError(400,
+                                   "http(s) image URLs are disabled on this server; send the image inline as "
+                                   "data:image/...;base64,... (or start the server with --allow-image-urls)",
+                                   "messages");
+            }
             std::vector<uint8_t> decoded;
             try {
-                decoded = parse_image_data_uri(uri, kMaxImageBytes);
+                decoded = remote ? fetch_image_url(uri, *fetch_cfg) : parse_image_data_uri(uri, kMaxImageBytes);
             } catch (const std::runtime_error& e) {
                 throw RequestError(400, e.what(), "messages");
             }
@@ -370,7 +380,8 @@ ChatToolCall parse_tool_call(const Json& tc) {
     return out;
 }
 
-std::vector<ChatMessage> parse_messages(const Json& req, std::vector<std::vector<uint8_t>>& images, bool vision_enabled) {
+std::vector<ChatMessage> parse_messages(const Json& req, std::vector<std::vector<uint8_t>>& images, bool vision_enabled,
+                                        const ImageFetchConfig* fetch_cfg) {
     const Json* msgs = req.get("messages");
     if (!msgs || !msgs->is_arr() || msgs->arr.empty()) {
         throw RequestError(400, "'messages' must be a non-empty array", "messages");
@@ -385,7 +396,7 @@ std::vector<ChatMessage> parse_messages(const Json& req, std::vector<std::vector
         if (cm.role != "system" && cm.role != "user" && cm.role != "assistant" && cm.role != "tool") {
             throw RequestError(400, "unknown message role: " + role->str, "messages");
         }
-        parse_content(m.get("content"), cm, images, vision_enabled);
+        parse_content(m.get("content"), cm, images, vision_enabled, fetch_cfg);
         const Json* rc = m.get("reasoning_content");
         if (!rc) rc = m.get("reasoning");
         cm.reasoning_content = text_of(rc);
@@ -409,9 +420,9 @@ std::string tool_name_of(const Json& tool) {
 
 } // namespace
 
-ChatRequest parse_chat_request(const Json& req, bool vision_enabled) {
+ChatRequest parse_chat_request(const Json& req, bool vision_enabled, const ImageFetchConfig* fetch_cfg) {
     ChatRequest cr;
-    cr.messages = parse_messages(req, cr.images, vision_enabled);
+    cr.messages = parse_messages(req, cr.images, vision_enabled, fetch_cfg);
     cr.gp = parse_gen_params(req);
     parse_chat_logprobs(req, cr.gp.logprobs, cr.gp.top_logprobs);
     cr.fmt.reasoning_effort = parse_reasoning_effort(req, 0.9);
