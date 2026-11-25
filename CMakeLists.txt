@@ -12,15 +12,27 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
+# An empty build type compiles without optimization; Release (-O3) is what every benchmark in README measured.
+get_property(INKLING_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT INKLING_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Debug, Release, RelWithDebInfo or MinSizeRel" FORCE)
+endif()
+
+option(INKLING_SANITIZE "Instrument host C++ with AddressSanitizer and UndefinedBehaviorSanitizer (not CUDA)" OFF)
+
 add_compile_options(
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
     $<$<COMPILE_LANGUAGE:CXX>:-Wall>
     $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
     $<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-parameter>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3>
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wno-unused-parameter>
 )
+if(INKLING_SANITIZE)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>
+                        $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>)
+    # Every executable links the instrumented inkling_base, so all of them need the sanitizer runtimes.
+    add_link_options(-fsanitize=address,undefined)
+endif()
 
 set(INKLING_BASE_SOURCES
     src/gguf.cpp
@@ -100,3 +112,6 @@ target_link_libraries(inkling-engine PRIVATE inkling_base)
 # The speculative sampler exps the whole vocabulary per verified row; let the compiler vectorize it
 # (sampling.cpp avoids infinities, so -ffast-math is safe there).
 set_source_files_properties(src/sampling.cpp PROPERTIES COMPILE_OPTIONS "-ffast-math;-march=native")
+# stb_image checks its decoder invariants with assert() while decoding client-supplied images. Release defines
+# NDEBUG; keep those checks as the build had them before it had a build type.
+set_source_files_properties(src/stb_image_impl.cpp PROPERTIES COMPILE_OPTIONS "-UNDEBUG")

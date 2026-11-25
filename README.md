@@ -41,8 +41,12 @@ Mainline 形式（`inkling2_loop`）・Unsloth 形式（`inkling2` + `num_loops`
 > **GPU 注意事項**: RTX 2080 Ti (22GB) が GPU 1 にある環境では、すべての実行時に必ず `CUDA_VISIBLE_DEVICES=1` を指定してください。
 
 ```bash
-cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"
+cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"   # CMAKE_BUILD_TYPE 省略時は Release（-O3）
 cmake --build build -j8
+
+# Debug + AddressSanitizer / UndefinedBehaviorSanitizer（ホスト側 C++ のみ計装。CUDA コードは計装しない）
+cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DINKLING_SANITIZE=ON
+cmake --build build-asan -j8 && ctest --test-dir build-asan -L host --output-on-failure
 
 # テスト 3 本をまとめて実行（GPU は ctest に渡す CUDA_VISIBLE_DEVICES で選ぶ）
 CUDA_VISIBLE_DEVICES=1 ctest --test-dir build --output-on-failure
