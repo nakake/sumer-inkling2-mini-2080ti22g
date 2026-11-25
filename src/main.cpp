@@ -523,69 +523,306 @@ int run_bench_batch(InklingEngine& engine, const CliArgs& args) {
     return 0;
 }
 
+int run_compare_models(const CliArgs& args) {
+    if (args.model2.empty()) throw std::runtime_error("--model2 required for compare-models");
+    std::vector<int32_t> prompt_toks;
+    std::vector<float> logits1, logits1_nocg;
+    {
+        LoadedModel m1 = load_model(args.model, args);
+        prompt_toks = args.raw_tokens.empty()
+            ? m1.tok.encode(args.chat ? m1.tok.format_chat({user_message(args.prompt)}) : args.prompt)
+            : parse_csv_tokens(args.raw_tokens);
+        {
+            EngineOptions eo = make_engine_opts(args);
+            InklingEngine eng(m1.weights, eo);
+            eng.prefill(prompt_toks, &logits1);
+            if (args.max_tokens > 0) {
+                int32_t next_tok = argmax_vec(logits1);
+                eng.decode_step(next_tok, args.sampler, &logits1);
+            }
+        }
+        {
+            EngineOptions eo = make_engine_opts(args);
+            eo.use_cuda_graph = false;
+            InklingEngine eng(m1.weights, eo);
+            eng.prefill(prompt_toks, &logits1_nocg);
+            if (args.max_tokens > 0) {
+                int32_t next_tok = argmax_vec(logits1_nocg);
+                eng.decode_step(next_tok, args.sampler, &logits1_nocg);
+            }
+        }
+        std::printf("[CUDA Graph ON vs OFF] cos=%.8f top1_match=%d (%d vs %d)\n",
+                    cosine_sim(logits1, logits1_nocg),
+                    argmax_vec(logits1) == argmax_vec(logits1_nocg) ? 1 : 0,
+                    argmax_vec(logits1), argmax_vec(logits1_nocg));
+        print_top5(logits1, m1.tok);
+    } // m1 destroys and frees all 17.6 GB VRAM cleanly before loading m2
+
+    LoadedModel m2 = load_model(args.model2, args);
+    std::vector<float> logits2;
+    {
+        EngineOptions eo = make_engine_opts(args);
+        InklingEngine eng2(m2.weights, eo);
+        eng2.prefill(prompt_toks, &logits2);
+        if (args.max_tokens > 0) {
+            int32_t next_tok = argmax_vec(logits2);
+            eng2.decode_step(next_tok, args.sampler, &logits2);
+        }
+    }
+    double max_diff = 0.0;
+    for (size_t i = 0; i < logits1.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs(static_cast<double>(logits1[i]) - logits2[i]));
+    }
+    std::printf("[Model1 vs Model2] cos=%.8f max_abs=%.6f top1_match=%d (%d vs %d)\n",
+                cosine_sim(logits1, logits2), max_diff,
+                argmax_vec(logits1) == argmax_vec(logits2) ? 1 : 0,
+                argmax_vec(logits1), argmax_vec(logits2));
+    print_top5(logits2, m2.tok);
+    return 0;
+}
+
+// What main() prepares once for the modes below.
+struct ModeContext {
+    const CliArgs& args;
+    LoadedModel& m;
+    const std::unique_ptr<InklingVision>& vision;
+    InklingEngine& engine;
+};
+
+int run_serve(const ModeContext& c) {
+    const auto& [args, m, vision, engine] = c;
+    std::string mname = m.cfg.model_name.empty() ? "Inkling-2-Mini" : m.cfg.model_name;
+    std::unique_ptr<DSparkDraft> draft;
+    if (!args.draft_model.empty()) {
+        draft = std::make_unique<DSparkDraft>(args.draft_model, engine, args.dspark);
+        if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
+    }
+    if (args.image_fetch.enabled && !vision) {
+        std::fprintf(stderr, "[server] --allow-image-urls has no effect without --mmproj\n");
+    }
+    return inkling::run_http_server(engine, m.tok, mname, args.port, args.host, draft.get(),
+                                    args.prefix_cache_slots, vision.get(), args.api_key, args.image_fetch);
+}
+
+void prepare_prompt(const ModeContext& c,
+                    std::vector<int32_t>& prompt_toks,
+                    std::vector<EncodedImage>& enc_imgs,
+                    std::vector<EmbedOverride>& ovs) {
+    const auto& [args, m, vision, engine] = c;
+    if (args.images.empty()) {
+        std::string full_prompt = args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt;
+        prompt_toks = args.raw_tokens.empty() ? m.tok.encode(full_prompt) : parse_csv_tokens(args.raw_tokens);
+        return;
+    }
+    std::vector<int> counts;
+    counts.reserve(args.images.size());
+    enc_imgs.reserve(args.images.size());
+    for (size_t i = 0; i < args.images.size(); ++i) {
+        DecodedImage di = load_image_file(args.images[i]);
+        const int orig_w = di.width, orig_h = di.height;
+        if (vision->fit_image_to_limits(di) && !args.quiet) {
+            std::printf("[Vision] image #%zu resized %dx%d -> %dx%d to fit %d ViT patches\n",
+                        i, orig_w, orig_h, di.width, di.height, InklingVision::kMaxPatches);
+        }
+        auto te0 = std::chrono::steady_clock::now();
+        EncodedImage ei = vision->encode(di);
+        double ems = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+        if (!args.quiet) {
+            std::printf("[Vision] image #%zu (%dx%d -> %dx%d = %d tokens, %.1f ms)\n",
+                        i, di.width, di.height, ei.rows, ei.cols, ei.n_tokens, ems);
+        }
+        counts.push_back(ei.n_tokens);
+        enc_imgs.push_back(std::move(ei));
+    }
+    ChatMessage cm;
+    cm.role = "user";
+    cm.content_is_parts = true;
+    // Support optional `<image>` placeholders in --prompt; remaining images precede remaining text.
+    size_t img_used = 0;
+    size_t pos = 0;
+    while (img_used < args.images.size()) {
+        size_t found = args.prompt.find("<image>", pos);
+        if (found == std::string::npos) break;
+        if (found > pos) {
+            cm.parts.push_back({ChatContentPart::Type::Text, args.prompt.substr(pos, found - pos), -1});
+        }
+        cm.parts.push_back({ChatContentPart::Type::Image, "", static_cast<int>(img_used++)});
+        pos = found + 7;
+    }
+    while (img_used < args.images.size()) {
+        cm.parts.push_back({ChatContentPart::Type::Image, "", static_cast<int>(img_used++)});
+    }
+    if (pos < args.prompt.size()) {
+        cm.parts.push_back({ChatContentPart::Type::Text, args.prompt.substr(pos), -1});
+    }
+    std::vector<int> offsets;
+    m.tok.encode_chat_multimodal({cm}, ChatFormatOptions{}, counts, prompt_toks, offsets);
+    for (size_t i = 0; i < enc_imgs.size(); ++i) {
+        ovs.push_back({offsets[i], counts[i], enc_imgs[i].embeds.data()});
+    }
+}
+
+int run_verify_logits(const ModeContext& c) {
+    const auto& [args, m, vision, engine] = c;
+    std::vector<int32_t> prompt_toks;
+    std::vector<EncodedImage> enc_imgs;
+    std::vector<EmbedOverride> ovs;
+    prepare_prompt(c, prompt_toks, enc_imgs, ovs);
+    std::vector<float> logits;
+    if (ovs.empty()) engine.prefill(prompt_toks, &logits);
+    else engine.prefill_multimodal(prompt_toks, ovs, &logits);
+    std::printf("[Prefill %zu tokens] top1=%d ('%s')\n",
+                prompt_toks.size(), argmax_vec(logits), m.tok.decode_token(argmax_vec(logits)).c_str());
+    print_top5(logits, m.tok);
+    std::vector<float> all = logits;
+    for (int s = 0; s < args.verify_decode; ++s) {
+        std::vector<float> dl;
+        engine.decode_step(argmax_vec(s == 0 ? logits : std::vector<float>(all.end() - logits.size(), all.end())),
+                           args.sampler, &dl);
+        all.insert(all.end(), dl.begin(), dl.end());
+    }
+    if (!args.dump_logits.empty()) {
+        std::ofstream ofs(args.dump_logits, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(all.data()), all.size() * sizeof(float));
+        std::printf("Saved %zu float32 logits to %s\n", all.size(), args.dump_logits.c_str());
+    }
+    return 0;
+}
+
+// Teacher-forced mean NLL over the prompt: batched prefill logits, then the first -n tokens again
+// through B=1 decode_step (the decode kernels), as a quality metric independent of rounding order.
+int run_nll(const ModeContext& c) {
+    const auto& [args, m, vision, engine] = c;
+    std::vector<int32_t> toks = args.raw_tokens.empty() ? m.tok.encode(args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt)
+                                                        : parse_csv_tokens(args.raw_tokens);
+    const int nv = m.cfg.n_vocab_unpadded;
+    auto nll_of = [&](const float* lg, int target) {
+        double mx = -1e30;
+        for (int i = 0; i < nv; ++i) mx = std::max(mx, static_cast<double>(lg[i]));
+        double se = 0.0;
+        for (int i = 0; i < nv; ++i) se += std::exp(static_cast<double>(lg[i]) - mx);
+        return (mx + std::log(se)) - lg[target];
+    };
+    std::vector<float> all;
+    engine.reset();
+    engine.prefill(toks, nullptr, &all);
+    double s_pf = 0.0;
+    int top1_pf = 0;
+    for (size_t i = 0; i + 1 < toks.size(); ++i) {
+        const float* lg = all.data() + i * nv;
+        s_pf += nll_of(lg, toks[i + 1]);
+        top1_pf += (std::max_element(lg, lg + nv) - lg) == toks[i + 1];
+    }
+    const int nd = std::min<int>(args.max_tokens, static_cast<int>(toks.size()) - 1);
+    engine.reset();
+    double s_dc = 0.0;
+    std::vector<float> lg;
+    for (int i = 0; i < nd; ++i) {
+        engine.decode_step(toks[i], args.sampler, &lg);
+        s_dc += nll_of(lg.data(), toks[i + 1]);
+    }
+    std::printf("[NLL] prefill: n=%zu mean_nll=%.6f top1_acc=%.4f | decode: n=%d mean_nll=%.6f\n",
+                toks.size() - 1, s_pf / (toks.size() - 1), static_cast<double>(top1_pf) / (toks.size() - 1),
+                nd, nd ? s_dc / nd : 0.0);
+    return 0;
+}
+
+int run_bench(InklingEngine& engine, const CliArgs& args) {
+    // Warmup once
+    engine.reset();
+    engine.bench_prefill(std::min(args.n_prompt, 32));
+    engine.reset();
+
+    std::vector<double> pp_tps, tg_tps;
+    for (int r = 0; r < args.reps; ++r) {
+        engine.reset();
+        double pms = engine.bench_prefill(args.n_prompt);
+        double gms = engine.bench_decode_loop(args.max_tokens, args.sampler);
+        double pt = (pms > 0) ? (args.n_prompt * 1000.0 / pms) : 0.0;
+        double gt = (gms > 0) ? (args.max_tokens * 1000.0 / gms) : 0.0;
+        pp_tps.push_back(pt);
+        tg_tps.push_back(gt);
+        std::printf("  rep %d: pp%d = %.2f t/s (%.2f ms) | tg%d = %.2f t/s (%.2f ms)\n",
+                    r + 1, args.n_prompt, pt, pms, args.max_tokens, gt, gms);
+    }
+    auto avg = [](const std::vector<double>& v) {
+        return std::accumulate(v.begin(), v.end(), 0.0) / v.size();
+    };
+    std::printf("[Bench Avg] pp%d = %.2f t/s | tg%d = %.2f t/s (cuda_graph=%s)\n",
+                args.n_prompt, avg(pp_tps), args.max_tokens, avg(tg_tps),
+                args.use_cuda_graph ? "ON" : "OFF");
+    return 0;
+}
+
+// Default: "run" interactive generation
+int run_generate(const ModeContext& c) {
+    const auto& [args, m, vision, engine] = c;
+    std::vector<int32_t> prompt_toks;
+    std::vector<EncodedImage> enc_imgs;
+    std::vector<EmbedOverride> ovs;
+    prepare_prompt(c, prompt_toks, enc_imgs, ovs);
+
+    std::unique_ptr<DSparkDraft> draft;
+    if (!args.draft_model.empty()) {
+        draft = std::make_unique<DSparkDraft>(args.draft_model, engine, args.dspark);
+        if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
+        DSparkDraft* dp = draft.get();
+        engine.set_chunk_callback([dp](int pos0, int n) { dp->inject(pos0, 0, n); });
+    }
+    g_draft = draft.get();
+
+    std::vector<float> logits;
+    auto tp0 = std::chrono::steady_clock::now();
+    if (ovs.empty()) engine.prefill(prompt_toks, &logits);
+    else engine.prefill_multimodal(prompt_toks, ovs, &logits);
+    auto tp1 = std::chrono::steady_clock::now();
+    double pp_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+    int32_t next_tok = argmax_vec(logits);
+    std::vector<int32_t> gen_ids;
+    std::printf("\n--- Prompt (%zu tokens, prefill %.2f ms = %.2f t/s) ---\n",
+                prompt_toks.size(), pp_ms, prompt_toks.size() * 1000.0 / pp_ms);
+    std::fflush(stdout);
+
+    if (!args.draft_model.empty()) {
+        if (args.sampler.temperature > 0.0f) {
+            SparseDist p;
+            build_target_dist(logits.data(), static_cast<int>(logits.size()), args.sampler, p);
+            std::mt19937_64 rng(args.sampler.seed);
+            next_tok = p.sample(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
+        }
+        return run_speculative(m, engine, args, next_tok);
+    }
+
+    auto td0 = std::chrono::steady_clock::now();
+    for (int step = 0; step < args.max_tokens; ++step) {
+        if (next_tok == m.tok.eos_id() || next_tok == m.tok.eot_id()) break;
+        gen_ids.push_back(next_tok);
+        std::string piece = m.tok.decode_token(next_tok);
+        std::fwrite(piece.data(), 1, piece.size(), stdout);
+        std::fflush(stdout);
+
+        if (step + 1 == args.max_tokens) break;
+        SamplerParams sp = args.sampler;
+        sp.seed += static_cast<uint64_t>(step) * 1315423911ULL;
+        next_tok = engine.decode_step(next_tok, sp, nullptr);
+    }
+    auto td1 = std::chrono::steady_clock::now();
+    double tg_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    std::printf("\n\n--- Generated %zu tokens in %.2f ms (%.2f t/s) ---\n",
+                gen_ids.size(), tg_ms,
+                tg_ms > 0.0 ? (gen_ids.size() * 1000.0 / tg_ms) : 0.0);
+    print_ids_digest(gen_ids);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         CliArgs args = parse_args(argc, argv);
 
-        if (args.mode == "compare-models") {
-            if (args.model2.empty()) throw std::runtime_error("--model2 required for compare-models");
-            std::vector<int32_t> prompt_toks;
-            std::vector<float> logits1, logits1_nocg;
-            {
-                LoadedModel m1 = load_model(args.model, args);
-                prompt_toks = args.raw_tokens.empty()
-                    ? m1.tok.encode(args.chat ? m1.tok.format_chat({user_message(args.prompt)}) : args.prompt)
-                    : parse_csv_tokens(args.raw_tokens);
-                {
-                    EngineOptions eo = make_engine_opts(args);
-                    InklingEngine eng(m1.weights, eo);
-                    eng.prefill(prompt_toks, &logits1);
-                    if (args.max_tokens > 0) {
-                        int32_t next_tok = argmax_vec(logits1);
-                        eng.decode_step(next_tok, args.sampler, &logits1);
-                    }
-                }
-                {
-                    EngineOptions eo = make_engine_opts(args);
-                    eo.use_cuda_graph = false;
-                    InklingEngine eng(m1.weights, eo);
-                    eng.prefill(prompt_toks, &logits1_nocg);
-                    if (args.max_tokens > 0) {
-                        int32_t next_tok = argmax_vec(logits1_nocg);
-                        eng.decode_step(next_tok, args.sampler, &logits1_nocg);
-                    }
-                }
-                std::printf("[CUDA Graph ON vs OFF] cos=%.8f top1_match=%d (%d vs %d)\n",
-                            cosine_sim(logits1, logits1_nocg),
-                            argmax_vec(logits1) == argmax_vec(logits1_nocg) ? 1 : 0,
-                            argmax_vec(logits1), argmax_vec(logits1_nocg));
-                print_top5(logits1, m1.tok);
-            } // m1 destroys and frees all 17.6 GB VRAM cleanly before loading m2
-
-            LoadedModel m2 = load_model(args.model2, args);
-            std::vector<float> logits2;
-            {
-                EngineOptions eo = make_engine_opts(args);
-                InklingEngine eng2(m2.weights, eo);
-                eng2.prefill(prompt_toks, &logits2);
-                if (args.max_tokens > 0) {
-                    int32_t next_tok = argmax_vec(logits2);
-                    eng2.decode_step(next_tok, args.sampler, &logits2);
-                }
-            }
-            double max_diff = 0.0;
-            for (size_t i = 0; i < logits1.size(); ++i) {
-                max_diff = std::max(max_diff, std::abs(static_cast<double>(logits1[i]) - logits2[i]));
-            }
-            std::printf("[Model1 vs Model2] cos=%.8f max_abs=%.6f top1_match=%d (%d vs %d)\n",
-                        cosine_sim(logits1, logits2), max_diff,
-                        argmax_vec(logits1) == argmax_vec(logits2) ? 1 : 0,
-                        argmax_vec(logits1), argmax_vec(logits2));
-            print_top5(logits2, m2.tok);
-            return 0;
-        }
+        if (args.mode == "compare-models") return run_compare_models(args);
 
         LoadedModel m = load_model(args.model, args);
         std::unique_ptr<InklingVision> vision;
@@ -628,231 +865,19 @@ int main(int argc, char** argv) {
             }
         }
 
+        const ModeContext ctx{args, m, vision, engine};
         if (args.mode == "dspark-eval") {
             if (args.draft_model.empty()) throw std::runtime_error("--draft-model required for dspark-eval");
             return run_dspark_eval(m, engine, args);
         }
 
-        if (args.mode == "serve") {
-            std::string mname = m.cfg.model_name.empty() ? "Inkling-2-Mini" : m.cfg.model_name;
-            std::unique_ptr<DSparkDraft> draft;
-            if (!args.draft_model.empty()) {
-                draft = std::make_unique<DSparkDraft>(args.draft_model, engine, args.dspark);
-                if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
-            }
-            if (args.image_fetch.enabled && !vision) {
-                std::fprintf(stderr, "[server] --allow-image-urls has no effect without --mmproj\n");
-            }
-            return inkling::run_http_server(engine, m.tok, mname, args.port, args.host, draft.get(),
-                                            args.prefix_cache_slots, vision.get(), args.api_key, args.image_fetch);
-        }
-
-        auto prepare_prompt = [&](std::vector<int32_t>& prompt_toks,
-                                  std::vector<EncodedImage>& enc_imgs,
-                                  std::vector<EmbedOverride>& ovs) {
-            if (args.images.empty()) {
-                std::string full_prompt = args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt;
-                prompt_toks = args.raw_tokens.empty() ? m.tok.encode(full_prompt) : parse_csv_tokens(args.raw_tokens);
-                return;
-            }
-            std::vector<int> counts;
-            counts.reserve(args.images.size());
-            enc_imgs.reserve(args.images.size());
-            for (size_t i = 0; i < args.images.size(); ++i) {
-                DecodedImage di = load_image_file(args.images[i]);
-                const int orig_w = di.width, orig_h = di.height;
-                if (vision->fit_image_to_limits(di) && !args.quiet) {
-                    std::printf("[Vision] image #%zu resized %dx%d -> %dx%d to fit %d ViT patches\n",
-                                i, orig_w, orig_h, di.width, di.height, InklingVision::kMaxPatches);
-                }
-                auto te0 = std::chrono::steady_clock::now();
-                EncodedImage ei = vision->encode(di);
-                double ems = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
-                if (!args.quiet) {
-                    std::printf("[Vision] image #%zu (%dx%d -> %dx%d = %d tokens, %.1f ms)\n",
-                                i, di.width, di.height, ei.rows, ei.cols, ei.n_tokens, ems);
-                }
-                counts.push_back(ei.n_tokens);
-                enc_imgs.push_back(std::move(ei));
-            }
-            ChatMessage cm;
-            cm.role = "user";
-            cm.content_is_parts = true;
-            // Support optional `<image>` placeholders in --prompt; remaining images precede remaining text.
-            size_t img_used = 0;
-            size_t pos = 0;
-            while (img_used < args.images.size()) {
-                size_t found = args.prompt.find("<image>", pos);
-                if (found == std::string::npos) break;
-                if (found > pos) {
-                    cm.parts.push_back({ChatContentPart::Type::Text, args.prompt.substr(pos, found - pos), -1});
-                }
-                cm.parts.push_back({ChatContentPart::Type::Image, "", static_cast<int>(img_used++)});
-                pos = found + 7;
-            }
-            while (img_used < args.images.size()) {
-                cm.parts.push_back({ChatContentPart::Type::Image, "", static_cast<int>(img_used++)});
-            }
-            if (pos < args.prompt.size()) {
-                cm.parts.push_back({ChatContentPart::Type::Text, args.prompt.substr(pos), -1});
-            }
-            std::vector<int> offsets;
-            m.tok.encode_chat_multimodal({cm}, ChatFormatOptions{}, counts, prompt_toks, offsets);
-            for (size_t i = 0; i < enc_imgs.size(); ++i) {
-                ovs.push_back({offsets[i], counts[i], enc_imgs[i].embeds.data()});
-            }
-        };
-
-        if (args.mode == "verify-logits") {
-            std::vector<int32_t> prompt_toks;
-            std::vector<EncodedImage> enc_imgs;
-            std::vector<EmbedOverride> ovs;
-            prepare_prompt(prompt_toks, enc_imgs, ovs);
-            std::vector<float> logits;
-            if (ovs.empty()) engine.prefill(prompt_toks, &logits);
-            else engine.prefill_multimodal(prompt_toks, ovs, &logits);
-            std::printf("[Prefill %zu tokens] top1=%d ('%s')\n",
-                        prompt_toks.size(), argmax_vec(logits), m.tok.decode_token(argmax_vec(logits)).c_str());
-            print_top5(logits, m.tok);
-            std::vector<float> all = logits;
-            for (int s = 0; s < args.verify_decode; ++s) {
-                std::vector<float> dl;
-                engine.decode_step(argmax_vec(s == 0 ? logits : std::vector<float>(all.end() - logits.size(), all.end())),
-                                   args.sampler, &dl);
-                all.insert(all.end(), dl.begin(), dl.end());
-            }
-            if (!args.dump_logits.empty()) {
-                std::ofstream ofs(args.dump_logits, std::ios::binary);
-                ofs.write(reinterpret_cast<const char*>(all.data()), all.size() * sizeof(float));
-                std::printf("Saved %zu float32 logits to %s\n", all.size(), args.dump_logits.c_str());
-            }
-            return 0;
-        }
-
-        if (args.mode == "nll") {
-            // Teacher-forced mean NLL over the prompt: batched prefill logits, then the first -n tokens again
-            // through B=1 decode_step (the decode kernels), as a quality metric independent of rounding order.
-            std::vector<int32_t> toks = args.raw_tokens.empty() ? m.tok.encode(args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt)
-                                                                : parse_csv_tokens(args.raw_tokens);
-            const int nv = m.cfg.n_vocab_unpadded;
-            auto nll_of = [&](const float* lg, int target) {
-                double mx = -1e30;
-                for (int i = 0; i < nv; ++i) mx = std::max(mx, static_cast<double>(lg[i]));
-                double se = 0.0;
-                for (int i = 0; i < nv; ++i) se += std::exp(static_cast<double>(lg[i]) - mx);
-                return (mx + std::log(se)) - lg[target];
-            };
-            std::vector<float> all;
-            engine.reset();
-            engine.prefill(toks, nullptr, &all);
-            double s_pf = 0.0;
-            int top1_pf = 0;
-            for (size_t i = 0; i + 1 < toks.size(); ++i) {
-                const float* lg = all.data() + i * nv;
-                s_pf += nll_of(lg, toks[i + 1]);
-                top1_pf += (std::max_element(lg, lg + nv) - lg) == toks[i + 1];
-            }
-            const int nd = std::min<int>(args.max_tokens, static_cast<int>(toks.size()) - 1);
-            engine.reset();
-            double s_dc = 0.0;
-            std::vector<float> lg;
-            for (int i = 0; i < nd; ++i) {
-                engine.decode_step(toks[i], args.sampler, &lg);
-                s_dc += nll_of(lg.data(), toks[i + 1]);
-            }
-            std::printf("[NLL] prefill: n=%zu mean_nll=%.6f top1_acc=%.4f | decode: n=%d mean_nll=%.6f\n",
-                        toks.size() - 1, s_pf / (toks.size() - 1), static_cast<double>(top1_pf) / (toks.size() - 1),
-                        nd, nd ? s_dc / nd : 0.0);
-            return 0;
-        }
-
+        if (args.mode == "serve") return run_serve(ctx);
+        if (args.mode == "verify-logits") return run_verify_logits(ctx);
+        if (args.mode == "nll") return run_nll(ctx);
         if (args.mode == "bench-batch") return run_bench_batch(engine, args);
+        if (args.mode == "bench") return run_bench(engine, args);
 
-        if (args.mode == "bench") {
-            // Warmup once
-            engine.reset();
-            engine.bench_prefill(std::min(args.n_prompt, 32));
-            engine.reset();
-
-            std::vector<double> pp_tps, tg_tps;
-            for (int r = 0; r < args.reps; ++r) {
-                engine.reset();
-                double pms = engine.bench_prefill(args.n_prompt);
-                double gms = engine.bench_decode_loop(args.max_tokens, args.sampler);
-                double pt = (pms > 0) ? (args.n_prompt * 1000.0 / pms) : 0.0;
-                double gt = (gms > 0) ? (args.max_tokens * 1000.0 / gms) : 0.0;
-                pp_tps.push_back(pt);
-                tg_tps.push_back(gt);
-                std::printf("  rep %d: pp%d = %.2f t/s (%.2f ms) | tg%d = %.2f t/s (%.2f ms)\n",
-                            r + 1, args.n_prompt, pt, pms, args.max_tokens, gt, gms);
-            }
-            auto avg = [](const std::vector<double>& v) {
-                return std::accumulate(v.begin(), v.end(), 0.0) / v.size();
-            };
-            std::printf("[Bench Avg] pp%d = %.2f t/s | tg%d = %.2f t/s (cuda_graph=%s)\n",
-                        args.n_prompt, avg(pp_tps), args.max_tokens, avg(tg_tps),
-                        args.use_cuda_graph ? "ON" : "OFF");
-            return 0;
-        }
-
-        // Default: "run" interactive generation
-        std::vector<int32_t> prompt_toks;
-        std::vector<EncodedImage> enc_imgs;
-        std::vector<EmbedOverride> ovs;
-        prepare_prompt(prompt_toks, enc_imgs, ovs);
-
-        std::unique_ptr<DSparkDraft> draft;
-        if (!args.draft_model.empty()) {
-            draft = std::make_unique<DSparkDraft>(args.draft_model, engine, args.dspark);
-            if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
-            DSparkDraft* dp = draft.get();
-            engine.set_chunk_callback([dp](int pos0, int n) { dp->inject(pos0, 0, n); });
-        }
-        g_draft = draft.get();
-
-        std::vector<float> logits;
-        auto tp0 = std::chrono::steady_clock::now();
-        if (ovs.empty()) engine.prefill(prompt_toks, &logits);
-        else engine.prefill_multimodal(prompt_toks, ovs, &logits);
-        auto tp1 = std::chrono::steady_clock::now();
-        double pp_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
-
-        int32_t next_tok = argmax_vec(logits);
-        std::vector<int32_t> gen_ids;
-        std::printf("\n--- Prompt (%zu tokens, prefill %.2f ms = %.2f t/s) ---\n",
-                    prompt_toks.size(), pp_ms, prompt_toks.size() * 1000.0 / pp_ms);
-        std::fflush(stdout);
-
-        if (!args.draft_model.empty()) {
-            if (args.sampler.temperature > 0.0f) {
-                SparseDist p;
-                build_target_dist(logits.data(), static_cast<int>(logits.size()), args.sampler, p);
-                std::mt19937_64 rng(args.sampler.seed);
-                next_tok = p.sample(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
-            }
-            return run_speculative(m, engine, args, next_tok);
-        }
-
-        auto td0 = std::chrono::steady_clock::now();
-        for (int step = 0; step < args.max_tokens; ++step) {
-            if (next_tok == m.tok.eos_id() || next_tok == m.tok.eot_id()) break;
-            gen_ids.push_back(next_tok);
-            std::string piece = m.tok.decode_token(next_tok);
-            std::fwrite(piece.data(), 1, piece.size(), stdout);
-            std::fflush(stdout);
-
-            if (step + 1 == args.max_tokens) break;
-            SamplerParams sp = args.sampler;
-            sp.seed += static_cast<uint64_t>(step) * 1315423911ULL;
-            next_tok = engine.decode_step(next_tok, sp, nullptr);
-        }
-        auto td1 = std::chrono::steady_clock::now();
-        double tg_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
-        std::printf("\n\n--- Generated %zu tokens in %.2f ms (%.2f t/s) ---\n",
-                    gen_ids.size(), tg_ms,
-                    tg_ms > 0.0 ? (gen_ids.size() * 1000.0 / tg_ms) : 0.0);
-        print_ids_digest(gen_ids);
-        return 0;
+        return run_generate(ctx);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());
         return 1;
