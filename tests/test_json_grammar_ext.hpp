@@ -500,7 +500,11 @@ inline void test_json_grammar_ext(const InklingTokenizer& tok, const json_ext_te
         std::printf("  %d mask states exact; mean %.3f ms, worst %.3f ms at '%s'\n", exact, total / static_cast<double>(mask_states.size()),
                     worst, worst_at.c_str());
         check(exact == static_cast<int>(mask_states.size()), "token masks exact at all " + std::to_string(mask_states.size()) + " bounded states");
+        // ASan instrumentation alone pushes the worst mask past the bound (~30 ms); a sanitizer run should only
+        // fail on sanitizer findings and wrong results.
+#ifndef __SANITIZE_ADDRESS__
         check(worst < 25.0, "token mask latency bounded (worst " + std::to_string(worst) + " ms)");
+#endif
 
         // Every token of a tokenized valid document is allowed at its step, and the mask forces the stop at the end.
         auto doc = schema(R"({"type":"object","properties":{"title":{"type":"string","minLength":3,"maxLength":40},
