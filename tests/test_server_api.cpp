@@ -1,7 +1,7 @@
 // Host-only tests of the OpenAI API layer: chat template rendering (tools), channel splitting / tool-call parsing,
 // the JSON (Schema) grammar and its token mask, stop sequences, chunked request bodies and constrained sampling,
 // request validation (non-finite numbers, JSON string edge cases) and HTTP body framing.
-// Needs the model GGUF for the real tokenizer: argv[1] or $INKLING_MODEL (no GPU use).
+// No GPU use. The tokenizer-backed tests need the model GGUF (argv[1], else tests/test_paths.hpp); without it they SKIP.
 
 #include "inkling/gguf.hpp"
 #include "inkling/image_decode.hpp"
@@ -18,6 +18,7 @@
 #include "test_json_grammar_ext.hpp"
 #include "test_logprobs.hpp"
 #include "test_paged_kv.hpp"
+#include "test_paths.hpp"
 #include "test_prefix_plan.hpp"
 #include "test_server_auth.hpp"
 #include "test_server_metrics.hpp"
@@ -31,6 +32,7 @@
 #include <functional>
 #include <limits>
 #include <new>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -1080,37 +1082,51 @@ void test_vision_api_and_image_decode(const InklingTokenizer& tok) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* env = std::getenv("INKLING_MODEL");
-    const std::string path = argc > 1 ? argv[1] : (env ? env : "/home/ryota/models/Inkling-2-Mini/Inkling-2-Mini-UD-Q4_K_XL.gguf");
-    GGUFFile gguf(path);
-    InklingTokenizer tok = InklingTokenizer::from_gguf(gguf);
+    const std::string path = argc > 1 ? argv[1] : inkling_test::test_model_path();
+    std::optional<GGUFFile> gguf;
+    std::optional<InklingTokenizer> tokenizer;
+    if (inkling_test::test_file_exists(path)) {
+        gguf.emplace(path);
+        tokenizer.emplace(InklingTokenizer::from_gguf(*gguf));
+    } else {
+        std::printf("no model at %s: tokenizer-backed tests SKIP\n", path.c_str());
+    }
+    int skipped = 0;
+    const auto with_tok = [&](const char* name, const std::function<void(const InklingTokenizer&)>& fn) {
+        if (tokenizer) {
+            fn(*tokenizer);
+        } else {
+            ++skipped;
+            std::printf("[%s] SKIP (no tokenizer model)\n", name);
+        }
+    };
 
-    test_format_chat(tok);
-    test_splitter(tok);
-    test_grammar(tok);
-    test_policy(tok);
+    with_tok("format_chat", test_format_chat);
+    with_tok("splitter", test_splitter);
+    with_tok("grammar", test_grammar);
+    with_tok("policy", test_policy);
     test_stop();
     test_chunked();
     test_numeric_validation();
     test_json_strings();
-    test_grammar_schema_edges(tok);
-    test_json_grammar_ext(tok, check);
+    with_tok("grammar schema edges", test_grammar_schema_edges);
+    with_tok("json grammar ext", [](const InklingTokenizer& tok) { test_json_grammar_ext(tok, check); });
     test_http_framing();
     test_chunked_trailers();
-    test_vision_api_and_image_decode(tok);
+    with_tok("vision api and image decode", test_vision_api_and_image_decode);
     std::printf("[jpeg exif orientation]\n");
     test_exif_orientation(check);
     test_image_resize(check);
-    test_image_fetch(tok, check);
+    with_tok("image fetch", [](const InklingTokenizer& tok) { test_image_fetch(tok, check); });
     test_server_auth(check);
     test_server_metrics(check);
-    test_logprobs(tok, check);
+    with_tok("logprobs", [](const InklingTokenizer& tok) { test_logprobs(tok, check); });
     std::printf("[prefix checkpoint planning]\n");
     test_prefix_plan(check);
     std::printf("[paged K/V block manager]\n");
     test_paged_kv(check);
 
-    {
+    with_tok("chat logprobs & channel integration", [](const InklingTokenizer& tok) {
         std::printf("[chat logprobs & channel integration]\n");
         const ChatRequest lp_cr = parse_chat_request(parse_json(
             R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":5})"));
@@ -1135,8 +1151,8 @@ int main(int argc, char** argv) {
             const auto d3 = cs.feed(h_ids[0]);
             check(d3.in_content && !d3.is_fallback_candidate, "token in content channel sets in_content");
         }
-    }
+    });
 
-    std::printf("\ntest_server_api: %d / %d PASS\n", g_pass, g_pass + g_fail);
+    std::printf("\ntest_server_api: %d / %d PASS, %d skipped\n", g_pass, g_pass + g_fail, skipped);
     return g_fail == 0 ? 0 : 1;
 }

@@ -13,6 +13,7 @@
 #include "kernels.cuh"
 #include "kv_quant.cuh"
 #include "vision_kernels.cuh"
+#include "test_paths.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -115,6 +116,13 @@ static int g_new_fail = 0;
 static const char* pass_fail(bool ok) {
     if (!ok) ++g_new_fail;
     return ok ? "PASS" : "FAIL";
+}
+
+// Counted into the summary line so a run that skipped the model-backed tests does not read as a full pass.
+static int g_skip = 0;
+static void print_skip(const char* test, const char* what, const std::string& path) {
+    ++g_skip;
+    printf("[%s] SKIP (no %s at %s)\n", test, what, path.c_str());
 }
 
 template <typename T>
@@ -627,7 +635,7 @@ int main() {
         std::vector<float> got(M);
         CUDA_CHECK(cudaMemcpy(got.data(), d_y, M * sizeof(float), cudaMemcpyDeviceToHost));
         float err = max_abs_diff(ref, got);
-        printf("[Test SoA_Q8_0 GEMV %dx%d] max_abs_diff = %.6e %s\n", M, K, err, err < 1e-2f ? "PASS" : "FAIL");
+        printf("[Test SoA_Q8_0 GEMV %dx%d] max_abs_diff = %.6e %s\n", M, K, err, pass_fail(err < 1e-2f));
 
         // Benchmark SoA_Q8_0
         for (int i = 0; i < 20; ++i) cuda::launch_linear(pw, d_x, d_xq, d_y, 1, nullptr, nullptr, 0);
@@ -787,7 +795,7 @@ int main() {
         std::vector<float> got(M);
         CUDA_CHECK(cudaMemcpy(got.data(), d_y, M * sizeof(float), cudaMemcpyDeviceToHost));
         float err = max_abs_diff(ref, got);
-        printf("[Test SoA_NVFP4 GEMV %dx%d] max_abs_diff = %.6e %s\n", M, K, err, err < 1e-2f ? "PASS" : "FAIL");
+        printf("[Test SoA_NVFP4 GEMV %dx%d] max_abs_diff = %.6e %s\n", M, K, err, pass_fail(err < 1e-2f));
         cudaFree(d_raw); cudaFree(d_qs); cudaFree(d_sc); cudaFree(d_x); cudaFree(d_y); cudaFree(d_xq);
     }
 
@@ -1269,7 +1277,7 @@ int main() {
         std::vector<float> got_batch(n_embd);
         CUDA_CHECK(cudaMemcpy(got_batch.data(), d_out, n_embd * 4, cudaMemcpyDeviceToHost));
         float moe_err = max_abs_diff(got_fused, got_batch);
-        printf("[Test Fused MoE vs Batch] max_abs_diff = %.6e %s\n", moe_err, moe_err < 1e-3f ? "PASS" : "FAIL");
+        printf("[Test Fused MoE vs Batch] max_abs_diff = %.6e %s\n", moe_err, pass_fail(moe_err < 1e-3f));
 
         // Token-batched decode MoE (verify path) vs batch reference, 3 tokens incl. router top-k fusion
         {
@@ -1310,7 +1318,7 @@ int main() {
             float tw_err = max_abs_diff(tw_ref, tw_f);
             bool ids_ok = ids_ref == ids_f;
             printf("[Test Router TopK fused vs split] ids_match=%d max_w_diff=%.3e %s\n", (int)ids_ok, tw_err,
-                   (ids_ok && tw_err < 1e-6f) ? "PASS" : "FAIL");
+                   pass_fail(ids_ok && tw_err < 1e-6f));
 
             CUDA_CHECK(cudaMemcpy(d_cstate, h_cstate.data(), h_cstate.size() * 4, cudaMemcpyHostToDevice));
             block_q8_1* dmq_big; // batch path packs [T*top_k, nb_embd] inputs into its q8 scratch
@@ -1332,7 +1340,7 @@ int main() {
             CUDA_CHECK(cudaMemcpy(st_got.data(), d_cstate, st_got.size() * 4, cudaMemcpyDeviceToHost));
             float e3 = max_abs_diff(ref3, got3), es = max_abs_diff(st_ref, st_got);
             printf("[Test MoE decode-tokens T=%d vs Batch] out_diff=%.3e state_diff=%.3e %s\n", T, e3, es,
-                   (e3 < 1e-3f && es < 1e-3f) ? "PASS" : "FAIL");
+                   pass_fail(e3 < 1e-3f && es < 1e-3f));
 
             // Batch invariance: token 1 alone must be bitwise equal to token 1 inside the T=3 batch
             // (conv state primed with what token 0 left behind).
@@ -1347,7 +1355,7 @@ int main() {
             std::vector<float> got_t1(n_embd);
             CUDA_CHECK(cudaMemcpy(got_t1.data(), dout3 + n_embd, n_embd * 4, cudaMemcpyDeviceToHost));
             bool bitwise = std::memcmp(got_t1.data(), got3.data() + n_embd, n_embd * 4) == 0;
-            printf("[Test MoE decode-tokens batch invariance] bitwise=%d %s\n", (int)bitwise, bitwise ? "PASS" : "FAIL");
+            printf("[Test MoE decode-tokens batch invariance] bitwise=%d %s\n", (int)bitwise, pass_fail(bitwise));
             // Expert-deduplicated verify kernels must be bitwise equal to the per-token kernels.
             {
                 // make token 2 share all experts with token 0 (same input) to exercise multi-token experts
@@ -1379,7 +1387,7 @@ int main() {
                 const bool same = std::memcmp(o_ref.data(), o_dd.data(), o_ref.size() * 4) == 0 &&
                                   std::memcmp(s_ref.data(), s_dd.data(), s_ref.size() * 4) == 0;
                 printf("[Test MoE dedup verify vs per-token] unique_experts=%d/%d bitwise=%d %s\n", n_u, T * top_k, (int)same,
-                       same ? "PASS" : "FAIL");
+                       pass_fail(same));
                 cudaFree(dtable);
             }
             // Grouped tensor-core prefill MoE vs batch reference (T=40 > 16)
@@ -1534,7 +1542,7 @@ int main() {
             const float eo = max_abs_diff(down(dout_ref, hx.size()), down(dout_tp, hx.size()));
             const float es = max_abs_diff(down(ds_ref, hs.size()), down(ds_tp, hs.size()));
             printf("[Test ConvResidual token-parallel T=%d chunk=%d] out_diff=%.3e state_diff=%.3e %s\n", T, C, eo, es,
-                   (eo < 1e-5f && es < 1e-5f) ? "PASS" : "FAIL");
+                   pass_fail(eo < 1e-5f && es < 1e-5f));
             cudaFree(dx); cudaFree(dres); cudaFree(dw); cudaFree(ds_ref); cudaFree(ds_tp); cudaFree(dout_ref); cudaFree(dout_tp);
         }
 
@@ -1592,7 +1600,7 @@ int main() {
                 const float es = std::max(max_abs_diff(down(st[0][0], hks.size()), down(st[1][0], hks.size())),
                                           max_abs_diff(down(st[0][1], hvs.size()), down(st[1][1], hvs.size())));
                 printf("[Test QKV post-proj token-parallel %s T=%d chunk=%d] out_diff=%.3e state_diff=%.3e %s\n",
-                       swa ? "SWA" : "Full", T, C, e, es, (e < 1e-5f && es < 1e-5f) ? "PASS" : "FAIL");
+                       swa ? "SWA" : "Full", T, C, e, es, pass_fail(e < 1e-5f && es < 1e-5f));
                 for (float* p : {dq, dr, dk, dv, dqc, drc, dkw, dvw, dkt, dvt, st[0][0], st[0][1], st[1][0], st[1][1],
                                  qo[0], qo[1], ro[0], ro[1]}) cudaFree(p);
                 for (int i = 0; i < 2; ++i) { cudaFree(kc[i]); cudaFree(vc[i]); }
@@ -1696,7 +1704,7 @@ int main() {
                     for (size_t i = 0; i < got.size(); ++i) { md = std::max(md, std::fabs(got[i] - ref[i])); mref = std::max(mref, std::fabs(ref[i])); }
                     printf("[Test LoopCtrl %s %s T=%d] max_abs=%.3e (ref max %.2f) %s\n", f16 ? "F16" : "F32",
                            use_gemm ? "prefill-SGEMM" : (f16 && T <= 16 ? "small-batch" : "per-row"), T, md, mref,
-                           md < 2e-4 * mref ? "PASS" : "FAIL");
+                           pass_fail(md < 2e-4 * mref));
                     cudaFree(d_in); cudaFree(d_msg); cudaFree(d_down); cudaFree(d_out); cudaFree(d_pss); cudaFree(d_q8); cudaFree(d_cnt);
                 }
             }
@@ -1728,7 +1736,7 @@ int main() {
             const bool ids_ok = (i0 == i1);
             const float wd = max_abs_diff(w0, w1);
             printf("[Test Router prefill-SGEMM vs fused T=%d] ids_match=%d max_w_diff=%.3e %s\n", T, (int)ids_ok, wd,
-                   (ids_ok && wd < 1e-5f) ? "PASS" : "FAIL");
+                   pass_fail(ids_ok && wd < 1e-5f));
             cudaFree(dw); cudaFree(dx); cudaFree(db); cudaFree(dscr); cudaFree(dcnt);
             for (int i = 0; i < 2; ++i) { cudaFree(dtw[i]); cudaFree(dids[i]); }
         }
@@ -2795,24 +2803,25 @@ int main() {
     }
 
     // 5. Quick smoke check of GGUF + Config + Tokenizer on real local model
-    const char* gguf_path = "/home/ryota/.cache/huggingface/hub/models--unsloth--Inkling-2-Mini-GGUF/snapshots/ae9327c5fbc7333116ba32eee78bb5d2bbefae4f/Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file";
-    GGUFFile gf(gguf_path);
-    InklingConfig cfg = InklingConfig::from_gguf(gf);
-    printf("[Config] %s\n", cfg.summary().c_str());
-    InklingTokenizer tok = InklingTokenizer::from_gguf(gf);
-    auto ids = tok.encode("Hello! 日本語でこんにちは。1+2=345");
-    auto dec = tok.decode(ids);
-    printf("[Tokenizer] vocab=%d encoded=%zu tokens roundtrip_ok=%s\n",
-           tok.vocab_size(), ids.size(), (dec == "Hello! 日本語でこんにちは。1+2=345") ? "PASS" : "FAIL");
+    if (const std::string gguf_path = inkling_test::test_model_path(); !inkling_test::test_file_exists(gguf_path)) {
+        print_skip("Tokenizer", "model", gguf_path);
+    } else {
+        GGUFFile gf(gguf_path);
+        InklingConfig cfg = InklingConfig::from_gguf(gf);
+        printf("[Config] %s\n", cfg.summary().c_str());
+        InklingTokenizer tok = InklingTokenizer::from_gguf(gf);
+        auto ids = tok.encode("Hello! 日本語でこんにちは。1+2=345");
+        auto dec = tok.decode(ids);
+        printf("[Tokenizer] vocab=%d encoded=%zu tokens roundtrip_ok=%s\n",
+               tok.vocab_size(), ids.size(), pass_fail(dec == "Hello! 日本語でこんにちは。1+2=345"));
+    }
 
     // 7. Engine integration on the real model: multi-chunk prefill race, verify logits, DSpark graphs
     {
-        const char* mp = std::getenv("INKLING_TEST_MODEL");
-        const char* dp = std::getenv("INKLING_TEST_DRAFT");
-        const std::string model_path = mp ? mp : "/home/ryota/models/Inkling-2-Mini/Inkling-2-Mini-UD-Q4_K_XL.gguf";
-        const std::string draft_path = dp ? dp : "/home/ryota/models/Inkling-2-Mini/dspark-Inkling-2-Mini-Q8_0.gguf";
-        if (!std::ifstream(model_path).good()) {
-            printf("[Test engine integration] SKIP (no model at %s)\n", model_path.c_str());
+        const std::string model_path = inkling_test::test_model_path();
+        const std::string draft_path = inkling_test::test_draft_path();
+        if (!inkling_test::test_file_exists(model_path)) {
+            print_skip("Test engine integration", "model", model_path);
         } else {
             GGUFFile mg(model_path);
             InklingConfig mc = InklingConfig::from_gguf(mg);
@@ -3245,7 +3254,7 @@ int main() {
                        K, lt.size(), cp.draft.size() / 1048576.0, (int)(d_warm == d_split),
                        max_abs_diff(extra_split, extra_warm), (int)(d_warm == d_cold), d_warm.size(), pass_fail(ok));
             } else {
-                printf("[Test DSpark context checkpoint at arbitrary L] SKIP (no draft at %s)\n", draft_path.c_str());
+                print_skip("Test DSpark context checkpoint at arbitrary L", "draft", draft_path);
             }
             // (b) verify_tokens_logits: same argmax as verify_tokens, rows equal to decode_step logits
             {
@@ -3303,7 +3312,7 @@ int main() {
                 }
                 printf("[Test DSpark CUDA Graph ON vs OFF (D=1..3, %d blocks)] identical=%d %s\n", checked, (int)ok, pass_fail(ok));
             } else {
-                printf("[Test DSpark CUDA Graph ON vs OFF] SKIP (no draft at %s)\n", draft_path.c_str());
+                print_skip("Test DSpark CUDA Graph ON vs OFF", "draft", draft_path);
             }
 
             // (e) DSpark with host rows (server.cpp Generator::run): penalties, logprobs and a json_schema TokenPolicy
@@ -3487,7 +3496,7 @@ int main() {
                     printf("[Test DSpark json_schema+presence+logprobs temp 0.7 (3 seeds)] %s\n", pass_fail(ok));
                 }
             } else {
-                printf("[Test DSpark host-row parity] SKIP (no draft at %s)\n", draft_path.c_str());
+                print_skip("Test DSpark host-row parity", "draft", draft_path);
             }
 
             // (d) Multimodal prefill_multimodal: overriding tokens with exact tok_norm(tok_embd) matches text prefill;
@@ -4187,7 +4196,7 @@ int main() {
                            (long long)ss.stats().accepted, pass_fail(ok));
                 }
             } else {
-                printf("[Test DSpark + paged K/V / multi-slot] SKIP (no draft at %s)\n", draft_path.c_str());
+                print_skip("Test DSpark + paged K/V / multi-slot", "draft", draft_path);
             }
         }
     }
@@ -4556,10 +4565,9 @@ int main() {
 
         // 8e. Real mmproj-F16.gguf smoke encode & FP16-accum vs FP32-accum parity
         {
-            const char* vp = std::getenv("INKLING_TEST_MMPROJ");
-            const std::string mmproj_path = vp ? vp : "/home/ryota/models/Inkling-2-Mini/mmproj-F16.gguf";
-            if (!std::ifstream(mmproj_path).good()) {
-                printf("[Test mmproj smoke encode] SKIP (no file at %s)\n", mmproj_path.c_str());
+            const std::string mmproj_path = inkling_test::test_mmproj_path();
+            if (!inkling_test::test_file_exists(mmproj_path)) {
+                print_skip("Test mmproj smoke encode", "mmproj", mmproj_path);
             } else {
                 InklingVision vis(mmproj_path, 2304);
                 const bool default_fp32 = !vis.fp16_accum();
@@ -4708,10 +4716,9 @@ int main() {
 
     // 9b. Real mmproj-F16.gguf vs a Q8_0 requantized copy: VRAM, embedding parity, warm encode latency
     {
-        const char* vp = std::getenv("INKLING_TEST_MMPROJ");
-        const std::string f16_path = vp ? vp : "/home/ryota/models/Inkling-2-Mini/mmproj-F16.gguf";
-        if (!std::ifstream(f16_path).good()) {
-            printf("[Test real mmproj Q8_0 vs F16] SKIP (no file at %s)\n", f16_path.c_str());
+        const std::string f16_path = inkling_test::test_mmproj_path();
+        if (!inkling_test::test_file_exists(f16_path)) {
+            print_skip("Test real mmproj Q8_0 vs F16", "mmproj", f16_path);
         } else {
             const std::string q8_path = "/tmp/inkling_test_mmproj_real_q8_0_" + std::to_string(::getpid()) + ".gguf";
             struct Cleanup {
@@ -4749,6 +4756,6 @@ int main() {
         }
     }
 
-    printf("[Stage 3B tests] %s (%d failed)\n", g_new_fail == 0 ? "ALL PASS" : "FAILURES", g_new_fail);
+    printf("[test_kernels] %s (%d failed, %d skipped)\n", g_new_fail == 0 ? "ALL PASS" : "FAILURES", g_new_fail, g_skip);
     return g_new_fail == 0 ? 0 : 1;
 }

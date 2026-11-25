@@ -34,9 +34,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-MODELS = Path("/home/ryota/models/Inkling-2-Mini")
-LLAMA_DIR = Path("/home/ryota/project/llama.cpp")
-ENGINE = Path("/home/ryota/project/inkling-engine/build/inkling-engine")
+MODELS = Path(os.environ.get("INKLING_TEST_MODEL_DIR", Path.home() / "models" / "Inkling-2-Mini"))
+LLAMA_DIR = Path(os.environ.get("LLAMA_CPP_DIR", Path.home() / "project" / "llama.cpp"))
+ENGINE = Path(__file__).resolve().parent.parent / "build" / "inkling-engine"
 IMAGE_TOKEN = "<|unused_200054|>"
 # Mirrors render_chat_impl + encode_chat_multimodal (src/tokenizer.cpp) for one user message whose
 # parts are [image, text] with default ChatFormatOptions (effort 0.9, generation prompt on). mtmd
@@ -429,10 +429,12 @@ def exif_checks(cfg, work: Path) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", type=Path, default=ENGINE)
-    ap.add_argument("--model", type=Path, default=MODELS / "Inkling-2-Mini-UD-Q4_K_XL.gguf")
+    ap.add_argument("--model", type=Path, default=MODELS / "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+                    help="default: $INKLING_TEST_MODEL_DIR (or ~/models/Inkling-2-Mini)/Inkling-2-Mini-UD-Q4_K_XL.gguf")
     ap.add_argument("--llama-model", type=Path, default=None, help="GGUF for llama.cpp (default: --model)")
     ap.add_argument("--mmproj", type=Path, default=MODELS / "mmproj-F16.gguf")
-    ap.add_argument("--llama-dir", type=Path, default=LLAMA_DIR, help="llama.cpp checkout with build/bin libs")
+    ap.add_argument("--llama-dir", type=Path, default=LLAMA_DIR,
+                    help="llama.cpp checkout with build/bin libs (default: $LLAMA_CPP_DIR or ~/project/llama.cpp)")
     ap.add_argument("--ctrl-dtype", default="f32", choices=["f32", "fp16"])
     ap.add_argument("--n-decode", type=int, default=48,
                     help="teacher-forced decode steps; the first ~20 are the image-independent thinking preamble")

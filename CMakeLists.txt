@@ -73,6 +73,27 @@ target_link_libraries(test_kernels PRIVATE inkling_base)
 add_executable(test_server_api tests/test_server_api.cpp)
 target_link_libraries(test_server_api PRIVATE inkling_base)
 
+# Fallback for tests/test_paths.hpp when no INKLING_TEST_* / INKLING_MODEL variable is set; model-backed tests SKIP
+# when the file is missing.
+set(INKLING_TEST_MODEL_DIR "$ENV{HOME}/models/Inkling-2-Mini" CACHE PATH
+    "Directory holding the GGUF files the tests load by default")
+foreach(t test_kernels test_server_api)
+    target_compile_definitions(${t} PRIVATE "INKLING_TEST_MODEL_DIR=\"${INKLING_TEST_MODEL_DIR}\"")
+endforeach()
+
+# GPU tests pick the device from CUDA_VISIBLE_DEVICES of whoever runs ctest; nothing here pins one.
+enable_testing()
+add_test(NAME test_kernels COMMAND test_kernels)
+set_tests_properties(test_kernels PROPERTIES LABELS gpu TIMEOUT 1200)
+add_test(NAME test_server_api COMMAND test_server_api)
+set_tests_properties(test_server_api PROPERTIES LABELS host TIMEOUT 300)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_hf_to_inkling_gguf
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hf_to_inkling_gguf.py)
+    set_tests_properties(test_hf_to_inkling_gguf PROPERTIES LABELS host TIMEOUT 300)
+endif()
+
 add_executable(inkling-engine src/main.cpp)
 target_link_libraries(inkling-engine PRIVATE inkling_base)
 
