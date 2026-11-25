@@ -106,7 +106,8 @@ private:
     std::list<EncodedImage> entries_;
 };
 
-// The request's TokenPolicy as DSpark's row processor: pick() is the plain decode loop's own step (Generator::run).
+// The request's TokenPolicy as DSpark's row processor: pick() is the plain decode loop's own step
+// (Generator::decode_plain).
 class PolicyRows final : public SpecRowPolicy {
 public:
     explicit PolicyRows(const GenParams& gp) : gp_(gp) {}

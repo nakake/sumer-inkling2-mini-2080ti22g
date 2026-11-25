@@ -4,8 +4,10 @@
 #include "tokenizer.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace inkling {
@@ -31,6 +33,30 @@ public:
                   const std::function<EmitAction(int32_t, const TokenLogprob*)>& emit);
 
 private:
+    // run()'s scope guards: the engine reset around the request, and the end-of-request full-prompt checkpoint.
+    struct BusyGuard;
+    struct DeferredCapture;
+
+    // Where the prompt's prefix comes from: a checkpoint to restore, and the checkpoints to take on the way.
+    struct PrefixPlan {
+        const PrefixCheckpoint* cp = nullptr;
+        int restored = 0;       // prompt tokens cp covers
+        int split_k = 0;        // > 0: prefill stops there once to checkpoint the shared prefix
+        bool keep_full = false; // checkpoint the whole prompt
+    };
+    PrefixPlan plan_prefix(const PromptInput& pi);
+    // Restores plan.cp, encodes the images it does not cover and prefills the rest; returns the last row's logits.
+    // t0: when the request's prefill phase started (res.restore_ms counts from it).
+    std::vector<float> prefill(const PromptInput& pi, const PrefixPlan& plan, std::chrono::steady_clock::time_point t0,
+                               GenResult& res);
+    // Emit tok (sampled from the prefill logits, with first_lp) and up to max_new - 1 more tokens.
+    void decode_speculative(int32_t tok, const std::optional<TokenLogprob>& first_lp, int max_new, SamplerParams sp,
+                            const GenParams& gp, const std::function<EmitAction(int32_t, const TokenLogprob*)>& emit,
+                            GenResult& res);
+    void decode_plain(int32_t tok, std::optional<TokenLogprob> cur_lp, int max_new, SamplerParams sp, bool has_gpu_pen,
+                      const GenParams& gp, const std::function<EmitAction(int32_t, const TokenLogprob*)>& emit,
+                      GenResult& res);
+
     static std::vector<ImageSpanTag> tags_before(const std::vector<ImageSpanTag>& tags, int n);
 
     // A failed checkpoint (e.g. no pinned host memory left) only costs the reuse, never the request.

@@ -1738,21 +1738,21 @@ static void test_loop_controller_kernels(std::mt19937& rng, std::uniform_real_di
     cudaFree(d_scr); cudaFree(d_wd_f); cudaFree(d_wgf_f); cudaFree(d_wd_h); cudaFree(d_wgf_h); cudaFree(d_nw);
 }
 
-// 6. Stage 3B: d_pos fill, fused DSpark kernels, rejection sampling
-static void test_dspark_kernels_and_samplers(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
+static void test_fill_iota() {
     cudaStream_t st = 0;
-    // fill_iota
-    {
-        int32_t* d = nullptr;
-        CUDA_CHECK(cudaMalloc(&d, 1000 * 4));
-        cuda::launch_fill_iota(d, 4242, 1000, st);
-        auto h = dev_download(d, 1000);
-        bool ok = true;
-        for (int i = 0; i < 1000; ++i) ok &= h[i] == 4242 + i;
-        printf("[Test fill_iota n=1000] %s\n", pass_fail(ok));
-        cudaFree(d);
-    }
-    // head_post (Q/K norm + RoPE + KV store, device position) vs the separate kernels
+    int32_t* d = nullptr;
+    CUDA_CHECK(cudaMalloc(&d, 1000 * 4));
+    cuda::launch_fill_iota(d, 4242, 1000, st);
+    auto h = dev_download(d, 1000);
+    bool ok = true;
+    for (int i = 0; i < 1000; ++i) ok &= h[i] == 4242 + i;
+    printf("[Test fill_iota n=1000] %s\n", pass_fail(ok));
+    cudaFree(d);
+}
+
+// head_post (Q/K norm + RoPE + KV store, device position) vs the separate kernels
+static void test_dspark_head_post(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
+    cudaStream_t st = 0;
     for (int mode = 0; mode < 2; ++mode) {
         const int B = 5, nq = 24, nkv = 8, HD = 128, qd = nq * HD, kvd = nkv * HD, stride = qd + 2 * kvd;
         const int pos0 = 777, slots = 1024;
@@ -1796,8 +1796,12 @@ static void test_dspark_kernels_and_samplers(std::mt19937& rng, std::uniform_rea
                pass_fail(eq < 1e-4f && ek < 2e-3f && ev == 0.0f));
         for (void* p : std::initializer_list<void*>{din, dqn, dkn, dq, dqr, dkr, dvr, kc, vc, kc2, vc2, dctl}) cudaFree(p);
     }
-    // draft_attn_dev (GQA-shared, fixed key splits + combine, fused Q8_1) vs the per-head draft_attn reference at
-    // short and long contexts, SWA window from the device position; n_q = 3 is the last layer's D-row call.
+}
+
+// draft_attn_dev (GQA-shared, fixed key splits + combine, fused Q8_1) vs the per-head draft_attn reference at
+// short and long contexts, SWA window from the device position; n_q = 3 is the last layer's D-row call.
+static void test_dspark_draft_attn_dev(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
+    cudaStream_t st = 0;
     for (int swa = 0; swa < 2; ++swa) for (int pos0 : {5, 1300, 9000}) for (int nqr : {8, 3}) {
         const int B = 8, nq = 24, nkv = 8, HD = 128, qd = nq * HD, kvd = nkv * HD, n_swa = 1024;
         std::vector<float> hq(nqr * qd), hk((pos0 + B) * kvd), hv((pos0 + B) * kvd);
@@ -1829,418 +1833,441 @@ static void test_dspark_kernels_and_samplers(std::mt19937& rng, std::uniform_rea
                e, (int)(b1 == b2), pass_fail(e < 2e-5f && b1 == b2));
         for (void* p : std::initializer_list<void*>{dq, dk, dv, o1, o2, q1, q2, part, meta, dctl}) cudaFree(p);
     }
-    // add_rms_norm_q8_1 and swiglu_q8_1 vs the unfused kernels (bitwise)
-    {
-        const int B = 7, E = 2304, F = 9216;
-        std::vector<float> hx(B * E), ho(B * E), hw(E), hgu(B * 2 * F);
-        for (auto& v : hx) v = dist(rng);
-        for (auto& v : ho) v = dist(rng);
-        for (auto& v : hw) v = 1.0f + 0.2f * dist(rng);
-        for (auto& v : hgu) v = 3.0f * dist(rng);
-        float* x1 = dev_upload(hx); float* x2 = dev_upload(hx); float* dO = dev_upload(ho); float* dw = dev_upload(hw);
-        float *h1, *h2, *g, *u;
-        block_q8_1 *q1, *q2;
-        CUDA_CHECK(cudaMalloc(&h1, B * E * 4)); CUDA_CHECK(cudaMalloc(&h2, B * E * 4));
-        CUDA_CHECK(cudaMalloc(&q1, B * F / 32 * sizeof(block_q8_1))); CUDA_CHECK(cudaMalloc(&q2, B * F / 32 * sizeof(block_q8_1)));
-        cuda::launch_add_rms_norm_q8_1(x1, dO, dw, h1, q1, E, B, 1e-6f, st);
-        cuda::launch_add_inplace(x2, dO, B * E, st);
-        cuda::launch_rms_norm_q8_1(x2, dw, h2, q2, E, B, 1e-6f, st);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        const float ex = max_abs_diff(dev_download(x1, B * E), dev_download(x2, B * E));
-        const float eh = max_abs_diff(dev_download(h1, B * E), dev_download(h2, B * E));
-        auto b1 = dev_download(reinterpret_cast<uint8_t*>(q1), B * E / 32 * sizeof(block_q8_1));
-        auto b2 = dev_download(reinterpret_cast<uint8_t*>(q2), B * E / 32 * sizeof(block_q8_1));
-        printf("[Test DSpark add_rms_norm_q8_1] x=%.2e h=%.2e q8_bitwise=%d %s\n", ex, eh, (int)(b1 == b2),
-               pass_fail(ex == 0.0f && eh < 1e-5f));
-        float* dgu = dev_upload(hgu);
-        CUDA_CHECK(cudaMalloc(&g, B * F * 4)); CUDA_CHECK(cudaMalloc(&u, B * F * 4));
-        for (int r = 0; r < B; ++r) {
-            CUDA_CHECK(cudaMemcpy(g + r * F, dgu + r * 2 * F, F * 4, cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy(u + r * F, dgu + r * 2 * F + F, F * 4, cudaMemcpyDeviceToDevice));
-        }
-        cuda::launch_swiglu_q8_1(dgu, F, B, q1, st);
-        cuda::launch_swiglu_f32(g, u, g, static_cast<int64_t>(B) * F, st);
-        cuda::launch_quantize_q8_1(g, q2, F, B, st);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        auto s1 = dev_download(reinterpret_cast<uint8_t*>(q1), B * F / 32 * sizeof(block_q8_1));
-        auto s2 = dev_download(reinterpret_cast<uint8_t*>(q2), B * F / 32 * sizeof(block_q8_1));
-        printf("[Test DSpark swiglu_q8_1] bitwise=%d %s\n", (int)(s1 == s2), pass_fail(s1 == s2));
-        for (void* p : std::initializer_list<void*>{x1, x2, dO, dw, h1, h2, q1, q2, dgu, g, u}) cudaFree(p);
+}
+
+// add_rms_norm_q8_1 and swiglu_q8_1 vs the unfused kernels (bitwise)
+static void test_dspark_fused_norm_and_swiglu(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
+    cudaStream_t st = 0;
+    const int B = 7, E = 2304, F = 9216;
+    std::vector<float> hx(B * E), ho(B * E), hw(E), hgu(B * 2 * F);
+    for (auto& v : hx) v = dist(rng);
+    for (auto& v : ho) v = dist(rng);
+    for (auto& v : hw) v = 1.0f + 0.2f * dist(rng);
+    for (auto& v : hgu) v = 3.0f * dist(rng);
+    float* x1 = dev_upload(hx); float* x2 = dev_upload(hx); float* dO = dev_upload(ho); float* dw = dev_upload(hw);
+    float *h1, *h2, *g, *u;
+    block_q8_1 *q1, *q2;
+    CUDA_CHECK(cudaMalloc(&h1, B * E * 4)); CUDA_CHECK(cudaMalloc(&h2, B * E * 4));
+    CUDA_CHECK(cudaMalloc(&q1, B * F / 32 * sizeof(block_q8_1))); CUDA_CHECK(cudaMalloc(&q2, B * F / 32 * sizeof(block_q8_1)));
+    cuda::launch_add_rms_norm_q8_1(x1, dO, dw, h1, q1, E, B, 1e-6f, st);
+    cuda::launch_add_inplace(x2, dO, B * E, st);
+    cuda::launch_rms_norm_q8_1(x2, dw, h2, q2, E, B, 1e-6f, st);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const float ex = max_abs_diff(dev_download(x1, B * E), dev_download(x2, B * E));
+    const float eh = max_abs_diff(dev_download(h1, B * E), dev_download(h2, B * E));
+    auto b1 = dev_download(reinterpret_cast<uint8_t*>(q1), B * E / 32 * sizeof(block_q8_1));
+    auto b2 = dev_download(reinterpret_cast<uint8_t*>(q2), B * E / 32 * sizeof(block_q8_1));
+    printf("[Test DSpark add_rms_norm_q8_1] x=%.2e h=%.2e q8_bitwise=%d %s\n", ex, eh, (int)(b1 == b2),
+           pass_fail(ex == 0.0f && eh < 1e-5f));
+    float* dgu = dev_upload(hgu);
+    CUDA_CHECK(cudaMalloc(&g, B * F * 4)); CUDA_CHECK(cudaMalloc(&u, B * F * 4));
+    for (int r = 0; r < B; ++r) {
+        CUDA_CHECK(cudaMemcpy(g + r * F, dgu + r * 2 * F, F * 4, cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemcpy(u + r * F, dgu + r * 2 * F + F, F * 4, cudaMemcpyDeviceToDevice));
     }
-    // rescore_finalize: LM-row rescoring + softcap + sorted q vs CPU, greedy and sampled
-    {
-        const int V = 4096, E = 2304, nb = E / 32, K = 64;
-        std::vector<block_q8_0> hw(static_cast<size_t>(V) * nb);
-        for (auto& b : hw) {
-            b.d = f32_to_f16(0.002f * (1.0f + 0.5f * dist(rng)));
-            for (int i = 0; i < 32; ++i) b.qs[i] = static_cast<int8_t>(static_cast<int>(127 * dist(rng)));
+    cuda::launch_swiglu_q8_1(dgu, F, B, q1, st);
+    cuda::launch_swiglu_f32(g, u, g, static_cast<int64_t>(B) * F, st);
+    cuda::launch_quantize_q8_1(g, q2, F, B, st);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto s1 = dev_download(reinterpret_cast<uint8_t*>(q1), B * F / 32 * sizeof(block_q8_1));
+    auto s2 = dev_download(reinterpret_cast<uint8_t*>(q2), B * F / 32 * sizeof(block_q8_1));
+    printf("[Test DSpark swiglu_q8_1] bitwise=%d %s\n", (int)(s1 == s2), pass_fail(s1 == s2));
+    for (void* p : std::initializer_list<void*>{x1, x2, dO, dw, h1, h2, q1, q2, dgu, g, u}) cudaFree(p);
+}
+
+// rescore_finalize: LM-row rescoring + softcap + sorted q vs CPU, greedy and sampled
+static void test_dspark_rescore_finalize(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
+    cudaStream_t st = 0;
+    const int V = 4096, E = 2304, nb = E / 32, K = 64;
+    std::vector<block_q8_0> hw(static_cast<size_t>(V) * nb);
+    for (auto& b : hw) {
+        b.d = f32_to_f16(0.002f * (1.0f + 0.5f * dist(rng)));
+        for (int i = 0; i < 32; ++i) b.qs[i] = static_cast<int8_t>(static_cast<int>(127 * dist(rng)));
+    }
+    const int64_t qs_rb = align_up(E, 16), d_rb = align_up(nb * 2, 4);
+    void* draw = dev_upload(hw);
+    void *dqs, *dsc;
+    CUDA_CHECK(cudaMalloc(&dqs, V * qs_rb)); CUDA_CHECK(cudaMalloc(&dsc, V * d_rb));
+    cuda::launch_repack_q8_0_to_soa(draw, dqs, dsc, V, E, qs_rb, d_rb, st);
+    PackedWeight lm; lm.type = QuantType::SOA_Q8_0; lm.K = E; lm.M = V; lm.qs = dqs; lm.scales = dsc;
+    lm.qs_row_bytes = qs_rb; lm.d_row_bytes = d_rb;
+    std::vector<int32_t> hci(K);
+    std::vector<float> hcv(K), hwb(E), hb(E);
+    for (int c = 0; c < K; ++c) { hci[c] = (c * 61 + 7) % V; hcv[c] = 20.0f + 4.0f * dist(rng); }
+    for (auto& v : hwb) v = 2.0f * dist(rng);
+    for (auto& v : hb) v = 0.5f * dist(rng);
+    std::vector<float> hdelta(E);
+    for (int k = 0; k < E; ++k) hdelta[k] = hwb[k] + hb[k];
+    int32_t* dci = dev_upload(hci); float* dcv = dev_upload(hcv); float* dwb = dev_upload(hdelta); float* db = dev_upload(hb);
+    int32_t *dtok, *dids; float *dq, *dconf, *dsc2;
+    CUDA_CHECK(cudaMalloc(&dsc2, K * 4));
+    CUDA_CHECK(cudaMalloc(&dtok, 4)); CUDA_CHECK(cudaMalloc(&dids, K * 4)); CUDA_CHECK(cudaMalloc(&dq, K * 4)); CUDA_CHECK(cudaMalloc(&dconf, 4));
+    cuda::DraftCtl* dctl; CUDA_CHECK(cudaMalloc(&dctl, sizeof(cuda::DraftCtl)));
+    // CPU reference scores
+    std::vector<float> sc(K);
+    for (int c = 0; c < K; ++c) {
+        double acc = 0.0;
+        for (int b = 0; b < nb; ++b) {
+            const float d = host_fp16_to_fp32(hw[static_cast<size_t>(hci[c]) * nb + b].d);
+            for (int i = 0; i < 32; ++i) acc += d * hw[static_cast<size_t>(hci[c]) * nb + b].qs[i] * (hwb[b * 32 + i] + hb[b * 32 + i]);
         }
-        const int64_t qs_rb = align_up(E, 16), d_rb = align_up(nb * 2, 4);
-        void* draw = dev_upload(hw);
-        void *dqs, *dsc;
-        CUDA_CHECK(cudaMalloc(&dqs, V * qs_rb)); CUDA_CHECK(cudaMalloc(&dsc, V * d_rb));
-        cuda::launch_repack_q8_0_to_soa(draw, dqs, dsc, V, E, qs_rb, d_rb, st);
-        PackedWeight lm; lm.type = QuantType::SOA_Q8_0; lm.K = E; lm.M = V; lm.qs = dqs; lm.scales = dsc;
-        lm.qs_row_bytes = qs_rb; lm.d_row_bytes = d_rb;
-        std::vector<int32_t> hci(K);
-        std::vector<float> hcv(K), hwb(E), hb(E);
-        for (int c = 0; c < K; ++c) { hci[c] = (c * 61 + 7) % V; hcv[c] = 20.0f + 4.0f * dist(rng); }
-        for (auto& v : hwb) v = 2.0f * dist(rng);
-        for (auto& v : hb) v = 0.5f * dist(rng);
-        std::vector<float> hdelta(E);
-        for (int k = 0; k < E; ++k) hdelta[k] = hwb[k] + hb[k];
-        int32_t* dci = dev_upload(hci); float* dcv = dev_upload(hcv); float* dwb = dev_upload(hdelta); float* db = dev_upload(hb);
-        int32_t *dtok, *dids; float *dq, *dconf, *dsc2;
-        CUDA_CHECK(cudaMalloc(&dsc2, K * 4));
-        CUDA_CHECK(cudaMalloc(&dtok, 4)); CUDA_CHECK(cudaMalloc(&dids, K * 4)); CUDA_CHECK(cudaMalloc(&dq, K * 4)); CUDA_CHECK(cudaMalloc(&dconf, 4));
-        cuda::DraftCtl* dctl; CUDA_CHECK(cudaMalloc(&dctl, sizeof(cuda::DraftCtl)));
-        // CPU reference scores
-        std::vector<float> sc(K);
-        for (int c = 0; c < K; ++c) {
-            double acc = 0.0;
-            for (int b = 0; b < nb; ++b) {
-                const float d = host_fp16_to_fp32(hw[static_cast<size_t>(hci[c]) * nb + b].d);
-                for (int i = 0; i < 32; ++i) acc += d * hw[static_cast<size_t>(hci[c]) * nb + b].qs[i] * (hwb[b * 32 + i] + hb[b * 32 + i]);
-            }
-            sc[c] = 30.0f * std::tanh((hcv[c] + static_cast<float>(acc)) / 30.0f);
-        }
-        std::vector<int> order(K);
-        std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sc[a] > sc[b]; });
-        // greedy: argmax + T=1 softmax
-        cuda::DraftCtl c;
+        sc[c] = 30.0f * std::tanh((hcv[c] + static_cast<float>(acc)) / 30.0f);
+    }
+    std::vector<int> order(K);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sc[a] > sc[b]; });
+    // greedy: argmax + T=1 softmax
+    cuda::DraftCtl c;
+    cuda::launch_set_draft_ctl(dctl, c, st);
+    cuda::launch_rescore_finalize(lm, dci, dcv, K, dwb, true, 30.0f, dctl, 0, dsc2, dtok, dids, dq, dconf, st);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const int32_t tok = dev_download(dtok, 1)[0];
+    auto gids = dev_download(dids, K);
+    auto gq = dev_download(dq, K);
+    double z = 0.0;
+    for (int c2 = 0; c2 < K; ++c2) z += std::exp(sc[c2] - sc[order[0]]);
+    float qerr = 0.0f;
+    bool ids_ok = true;
+    for (int j = 0; j < K; ++j) {
+        ids_ok &= gids[j] == hci[order[j]];
+        qerr = std::max(qerr, std::fabs(gq[j] - static_cast<float>(std::exp(sc[order[j]] - sc[order[0]]) / z)));
+    }
+    printf("[Test DSpark rescore_finalize greedy] tok_ok=%d ids_sorted=%d q_err=%.2e %s\n", (int)(tok == hci[order[0]]),
+           (int)ids_ok, qerr, pass_fail(tok == hci[order[0]] && ids_ok && qerr < 1e-4f));
+    // sampled: temperature / top_k / top_p / min_p on the candidates, empirical frequencies vs q
+    c.temperature = 1.5f; c.top_k = 40; c.top_p = 0.9f; c.min_p = 0.01f;
+    std::vector<double> freq(K, 0.0);
+    const int N = 20000;
+    std::vector<float> q_ref;
+    for (int n = 0; n < N; ++n) {
+        c.seed_lo = static_cast<uint32_t>(n * 2654435761u);
+        c.seed_hi = static_cast<uint32_t>(n);
         cuda::launch_set_draft_ctl(dctl, c, st);
-        cuda::launch_rescore_finalize(lm, dci, dcv, K, dwb, true, 30.0f, dctl, 0, dsc2, dtok, dids, dq, dconf, st);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        const int32_t tok = dev_download(dtok, 1)[0];
-        auto gids = dev_download(dids, K);
-        auto gq = dev_download(dq, K);
-        double z = 0.0;
-        for (int c2 = 0; c2 < K; ++c2) z += std::exp(sc[c2] - sc[order[0]]);
-        float qerr = 0.0f;
-        bool ids_ok = true;
-        for (int j = 0; j < K; ++j) {
-            ids_ok &= gids[j] == hci[order[j]];
-            qerr = std::max(qerr, std::fabs(gq[j] - static_cast<float>(std::exp(sc[order[j]] - sc[order[0]]) / z)));
-        }
-        printf("[Test DSpark rescore_finalize greedy] tok_ok=%d ids_sorted=%d q_err=%.2e %s\n", (int)(tok == hci[order[0]]),
-               (int)ids_ok, qerr, pass_fail(tok == hci[order[0]] && ids_ok && qerr < 1e-4f));
-        // sampled: temperature / top_k / top_p / min_p on the candidates, empirical frequencies vs q
-        c.temperature = 1.5f; c.top_k = 40; c.top_p = 0.9f; c.min_p = 0.01f;
-        std::vector<double> freq(K, 0.0);
-        const int N = 20000;
-        std::vector<float> q_ref;
-        for (int n = 0; n < N; ++n) {
-            c.seed_lo = static_cast<uint32_t>(n * 2654435761u);
-            c.seed_hi = static_cast<uint32_t>(n);
-            cuda::launch_set_draft_ctl(dctl, c, st);
-            cuda::launch_rescore_finalize(lm, dci, dcv, K, dwb, true, 30.0f, dctl, 3, dsc2, dtok, dids, dq, dconf, st);
-            if (n == 0) q_ref = dev_download(dq, K);
-            const int32_t t = dev_download(dtok, 1)[0];
-            for (int j = 0; j < K; ++j) if (gids[j] == t) freq[j] += 1.0;
-        }
-        std::vector<float> lg(K);
-        for (int j = 0; j < K; ++j) lg[j] = sc[order[j]];
-        SamplerParams sp; sp.temperature = 1.5f; sp.top_k = 40; sp.top_p = 0.9f; sp.min_p = 0.01f;
+        cuda::launch_rescore_finalize(lm, dci, dcv, K, dwb, true, 30.0f, dctl, 3, dsc2, dtok, dids, dq, dconf, st);
+        if (n == 0) q_ref = dev_download(dq, K);
+        const int32_t t = dev_download(dtok, 1)[0];
+        for (int j = 0; j < K; ++j) if (gids[j] == t) freq[j] += 1.0;
+    }
+    std::vector<float> lg(K);
+    for (int j = 0; j < K; ++j) lg[j] = sc[order[j]];
+    SamplerParams sp; sp.temperature = 1.5f; sp.top_k = 40; sp.top_p = 0.9f; sp.min_p = 0.01f;
+    std::vector<int32_t> rid; std::vector<double> rpr;
+    ref_target_dist(lg, sp, rid, rpr);
+    std::vector<double> rq(K, 0.0);
+    for (size_t i = 0; i < rid.size(); ++i) rq[rid[i]] = rpr[i];
+    double tv = 0.0, qd = 0.0;
+    for (int j = 0; j < K; ++j) { tv += std::fabs(freq[j] / N - rq[j]); qd = std::max(qd, std::fabs(q_ref[j] - rq[j])); }
+    tv *= 0.5;
+    printf("[Test DSpark rescore_finalize sampled N=%d] q_vs_ref=%.2e tv=%.4f %s\n", N, qd, tv, pass_fail(qd < 1e-4 && tv < 0.02));
+    for (void* p : std::initializer_list<void*>{draw, dqs, dsc, dci, dcv, dwb, db, dtok, dids, dq, dconf, dctl, dsc2}) cudaFree(p);
+}
+
+// build_target_dist == full-sort sample_host semantics
+static void test_build_target_dist() {
+    std::mt19937_64 r64(7);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    const int V = 200058;
+    std::vector<float> lg(V);
+    for (auto& v : lg) v = nd(r64);
+    lg[123] = 25.0f; lg[456] = 24.0f; lg[789] = 23.5f;
+    const SamplerParams cases[] = {
+        {0.7f, 0, 0.9f, 0.0f, 1}, {1.0f, 40, 1.0f, 0.0f, 1}, {0.8f, 0, 1.0f, 0.05f, 1},
+        {1.2f, 100, 0.95f, 0.02f, 1}, {3.0f, 0, 0.5f, 0.0f, 1}, {0.0f, 0, 1.0f, 0.0f, 1}};
+    bool ok = true;
+    double worst = 0.0;
+    for (const auto& sp : cases) {
+        SparseDist d;
+        build_target_dist(lg.data(), V, sp, d);
+        if (sp.temperature <= 0.0f) { ok &= d.ids.size() == 1 && d.ids[0] == 123; continue; }
         std::vector<int32_t> rid; std::vector<double> rpr;
         ref_target_dist(lg, sp, rid, rpr);
-        std::vector<double> rq(K, 0.0);
-        for (size_t i = 0; i < rid.size(); ++i) rq[rid[i]] = rpr[i];
-        double tv = 0.0, qd = 0.0;
-        for (int j = 0; j < K; ++j) { tv += std::fabs(freq[j] / N - rq[j]); qd = std::max(qd, std::fabs(q_ref[j] - rq[j])); }
+        ok &= d.ids == rid;
+        for (size_t i = 0; i < std::min(rid.size(), d.ids.size()); ++i) worst = std::max(worst, std::fabs(d.probs[i] - rpr[i]));
+    }
+    printf("[Test build_target_dist vs sample_host (6 configs)] max_prob_err=%.2e %s\n", worst, pass_fail(ok && worst < 1e-6));
+}
+
+// Vectorized prefill dequant / f32 -> f16 conversion: bitwise equal to the scalar kernels
+static void test_vectorized_dequant() {
+    std::mt19937 rq(5);
+    const int64_t M = 384, K = 2304;
+    const int64_t qrb = K, drb_q8 = (K / 32) * 2;
+    std::vector<int8_t> q8(M * qrb);
+    for (auto& v : q8) v = static_cast<int8_t>(rq() & 0xFF);
+    std::vector<uint16_t> d8(M * drb_q8 / 2);
+    for (auto& v : d8) v = f32_to_f16(std::ldexp(static_cast<float>(rq() % 2000) / 1000.0f - 1.0f, -static_cast<int>(rq() % 20)));
+    const int64_t qrb4 = K / 2, drb4 = K / 16;
+    std::vector<uint8_t> q4(M * qrb4), d4(M * drb4);
+    for (auto& v : q4) v = static_cast<uint8_t>(rq() & 0xFF);
+    for (auto& v : d4) v = static_cast<uint8_t>(rq() & 0xFF);
+    auto* dq8 = dev_upload(q8);
+    auto* dd8 = dev_upload(d8);
+    auto* dq4 = dev_upload(q4);
+    auto* dd4 = dev_upload(d4);
+    half *o1 = nullptr, *o2 = nullptr;
+    CUDA_CHECK(cudaMalloc(&o1, M * K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&o2, M * K * sizeof(half)));
+    PackedWeight w;
+    w.M = M; w.K = K;
+    dim3 rg(static_cast<unsigned int>(M), static_cast<unsigned int>((K + 255) / 256));
+    bool ok8, ok4, okc = true;
+    {
+        w.type = QuantType::SOA_Q8_0; w.qs = dq8; w.scales = dd8; w.qs_row_bytes = qrb; w.d_row_bytes = drb_q8;
+        cuda::launch_dequantize_to_f16(w, 0, o1, nullptr);
+        ref_dequant_q8_0<<<rg, 256>>>(dq8, reinterpret_cast<const half*>(dd8), o2, M, K, qrb, drb_q8 / 2);
+        ok8 = dev_download(reinterpret_cast<uint16_t*>(o1), M * K) == dev_download(reinterpret_cast<uint16_t*>(o2), M * K);
+    }
+    {
+        w.type = QuantType::SOA_NVFP4; w.qs = dq4; w.scales = dd4; w.qs_row_bytes = qrb4; w.d_row_bytes = drb4;
+        cuda::launch_dequantize_to_f16(w, 0, o1, nullptr);
+        ref_dequant_nvfp4<<<rg, 256>>>(dq4, dd4, o2, M, K, qrb4, drb4);
+        ok4 = dev_download(reinterpret_cast<uint16_t*>(o1), M * K) == dev_download(reinterpret_cast<uint16_t*>(o2), M * K);
+    }
+    for (int64_t n : {M * K, int64_t(1001), int64_t(3)}) {
+        std::vector<float> xf(n);
+        std::normal_distribution<float> nd(0.0f, 30.0f);
+        for (auto& v : xf) v = nd(rq);
+        xf[0] = 70000.0f; if (n > 1) xf[1] = 1e-7f;
+        float* dx = dev_upload(xf);
+        cuda::launch_f32_to_f16(dx, o1, n, nullptr);
+        ref_f32_to_f16<<<static_cast<unsigned int>((n + 255) / 256), 256>>>(dx, o2, n);
+        okc &= dev_download(reinterpret_cast<uint16_t*>(o1), n) == dev_download(reinterpret_cast<uint16_t*>(o2), n);
+        cudaFree(dx);
+    }
+    printf("[Test vectorized dequant] q8_0_bitwise=%d nvfp4_bitwise=%d f32_to_f16_bitwise=%d %s\n", (int)ok8, (int)ok4,
+           (int)okc, pass_fail(ok8 && ok4 && okc));
+    for (void* p : std::initializer_list<void*>{dq8, dd8, dq4, dd4, o1, o2}) cudaFree(p);
+}
+
+// Multi-CTA GPU stochastic sampler vs build_target_dist (empirical TV over N draws, position-seeded RNG)
+static void test_gpu_stochastic_sampler() {
+    const int V = 200058;
+    std::mt19937_64 r64(11);
+    std::normal_distribution<float> nd(0.0f, 3.0f), nd1(0.0f, 1.0f);
+    std::vector<float> peaked(V), flat(V);
+    for (int i = 0; i < V; ++i) { peaked[i] = nd(r64); flat[i] = nd(r64); }
+    for (int j = 0; j < 60; ++j) peaked[(j * 3331 + 17) % V] = 18.0f + 1.6f * nd1(r64);
+    struct Case { const char* name; SamplerParams sp; const std::vector<float>* lg; bool binned; };
+    const Case cases[] = {
+        {"t0.7 p0.9 minp0.05", {0.7f, 0, 0.9f, 0.05f, 99}, &peaked, false},
+        {"t1.0 k40", {1.0f, 40, 1.0f, 0.0f, 99}, &peaked, false},
+        {"t0.8 full softmax", {0.8f, 0, 1.0f, 0.0f, 99}, &peaked, false},
+        {"t0.8 minp0.05", {0.8f, 0, 1.0f, 0.05f, 99}, &peaked, false},
+        {"t1.2 k100 p0.95 minp0.02", {1.2f, 100, 0.95f, 0.02f, 99}, &peaked, false},
+        {"t0.7 p0.9", {0.7f, 0, 0.9f, 0.0f, 99}, &peaked, false},
+        {"t5.0 p0.9 flat (fallback)", {5.0f, 0, 0.9f, 0.0f, 99}, &flat, true},
+        {"t2.0 k8000 p0.9 flat (fallback)", {2.0f, 8000, 0.9f, 0.0f, 99}, &flat, true},
+    };
+    float* dl = nullptr;
+    int32_t *dtok = nullptr, *dpos = nullptr;
+    void* dss = nullptr;
+    CUDA_CHECK(cudaMalloc(&dl, V * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&dtok, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&dpos, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&dss, cuda::gpu_sampler_scratch_bytes()));
+    CUDA_CHECK(cudaMemset(dss, 0, cuda::gpu_sampler_scratch_bytes()));
+    CUDA_CHECK(cudaMemset(dpos, 0, sizeof(int32_t)));
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    for (const auto& c : cases) {
+        const SamplerParams& sp = c.sp;
+        SparseDist ref;
+        build_target_dist(c.lg->data(), V, sp, ref);
+        CUDA_CHECK(cudaMemcpy(dl, c.lg->data(), V * sizeof(float), cudaMemcpyHostToDevice));
+        // bucket of each token: support index (or rank bin when binned), last bucket = outside the support
+        const int nb = c.binned ? 5 : static_cast<int>(ref.ids.size()); // 5 rank bins: binomial noise of TV ~0.006 at N=20k
+        std::vector<int> bucket(V, nb);
+        std::vector<double> pref(nb + 1, 0.0);
+        for (size_t i = 0; i < ref.ids.size(); ++i) {
+            const int b = c.binned ? static_cast<int>(i * nb / ref.ids.size()) : static_cast<int>(i);
+            bucket[ref.ids[i]] = b;
+            pref[b] += ref.probs[i];
+        }
+        const int N = c.binned ? 20000 : 100000;
+        std::vector<int32_t> toks(N);
+        cudaEventRecord(e0);
+        for (int it = 0; it < N; ++it) {
+            cuda::launch_softcap_and_sample(dl, V, 1, 0.0f, sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.seed,
+                                            dtok, dpos, true, nullptr, nullptr, dss);
+            CUDA_CHECK(cudaMemcpyAsync(&toks[it], dtok, sizeof(int32_t), cudaMemcpyDeviceToHost, nullptr));
+        }
+        cudaEventRecord(e1);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        // kernel-only time of the 4 launches
+        const int NT = 200;
+        cudaEventRecord(e0);
+        for (int it = 0; it < NT; ++it) {
+            cuda::launch_softcap_and_sample(dl, V, 1, 0.0f, sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.seed,
+                                            dtok, dpos, true, nullptr, nullptr, dss);
+        }
+        cudaEventRecord(e1);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        float ms2 = 0.0f;
+        cudaEventElapsedTime(&ms2, e0, e1);
+        const double us = 1000.0 * ms2 / NT;
+        std::vector<double> f(nb + 1, 0.0);
+        for (int32_t t : toks) f[bucket[t]] += 1.0;
+        double tv = 0.0;
+        for (int b = 0; b <= nb; ++b) tv += std::fabs(f[b] / N - pref[b]);
         tv *= 0.5;
-        printf("[Test DSpark rescore_finalize sampled N=%d] q_vs_ref=%.2e tv=%.4f %s\n", N, qd, tv, pass_fail(qd < 1e-4 && tv < 0.02));
-        for (void* p : std::initializer_list<void*>{draw, dqs, dsc, dci, dcv, dwb, db, dtok, dids, dq, dconf, dctl, dsc2}) cudaFree(p);
+        const bool fast = c.binned || us < 100.0;
+        printf("[Test GPU sampler %s] support=%zu N=%d tv=%.4f %.1f us/sample %s\n", c.name, ref.ids.size(), N, tv,
+               us, pass_fail(tv < 0.015 && fast));
     }
-    // build_target_dist == full-sort sample_host semantics
-    {
-        std::mt19937_64 r64(7);
-        std::normal_distribution<float> nd(0.0f, 3.0f);
-        const int V = 200058;
-        std::vector<float> lg(V);
-        for (auto& v : lg) v = nd(r64);
-        lg[123] = 25.0f; lg[456] = 24.0f; lg[789] = 23.5f;
-        const SamplerParams cases[] = {
-            {0.7f, 0, 0.9f, 0.0f, 1}, {1.0f, 40, 1.0f, 0.0f, 1}, {0.8f, 0, 1.0f, 0.05f, 1},
-            {1.2f, 100, 0.95f, 0.02f, 1}, {3.0f, 0, 0.5f, 0.0f, 1}, {0.0f, 0, 1.0f, 0.0f, 1}};
-        bool ok = true;
-        double worst = 0.0;
-        for (const auto& sp : cases) {
-            SparseDist d;
-            build_target_dist(lg.data(), V, sp, d);
-            if (sp.temperature <= 0.0f) { ok &= d.ids.size() == 1 && d.ids[0] == 123; continue; }
-            std::vector<int32_t> rid; std::vector<double> rpr;
-            ref_target_dist(lg, sp, rid, rpr);
-            ok &= d.ids == rid;
-            for (size_t i = 0; i < std::min(rid.size(), d.ids.size()); ++i) worst = std::max(worst, std::fabs(d.probs[i] - rpr[i]));
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    for (void* p : std::initializer_list<void*>{dl, dtok, dpos, dss}) cudaFree(p);
+}
+
+// Exact speculative sampling: x ~ q, accept/residual must reproduce p (tokens with p > 0, q = 0 and q > 0, p = 0)
+static void test_speculative_rejection_sampling() {
+    SparseDist p, q;
+    p.ids = {0, 1, 2, 3, 4, 5};
+    p.probs = {0.30f, 0.25f, 0.20f, 0.15f, 0.07f, 0.03f};   // 4, 5 never drafted
+    q.ids = {1, 0, 2, 6, 3};
+    q.probs = {0.40f, 0.10f, 0.25f, 0.15f, 0.10f};          // 6 has p = 0
+    std::mt19937_64 r(12345);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const int N = 100000;
+    std::vector<double> freq(8, 0.0);
+    int acc = 0;
+    for (int i = 0; i < N; ++i) {
+        const int32_t x = q.sample(uni(r));
+        int32_t out = -1;
+        acc += speculative_accept_token(p, q, x, r, &out);
+        freq[out] += 1.0;
+    }
+    double tv = 0.0;
+    for (int v = 0; v < 8; ++v) tv += std::fabs(freq[v] / N - p.prob_of(v));
+    tv *= 0.5;
+    double exp_acc = 0.0;
+    for (size_t i = 0; i < q.ids.size(); ++i) exp_acc += std::min(q.probs[i], p.prob_of(q.ids[i]));
+    printf("[Test speculative rejection sampling N=%d] tv=%.4f accept=%.4f (expected %.4f) %s\n", N, tv,
+           static_cast<double>(acc) / N, exp_acc, pass_fail(tv < 0.015 && std::fabs(static_cast<double>(acc) / N - exp_acc) < 0.01));
+    // block version over real-sized rows: first-token marginal must equal p_0
+    const int V = 5000, d = 2;
+    std::vector<float> rows(static_cast<size_t>(d + 1) * V);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (auto& v : rows) v = -10.0f + nd(r);
+    for (int row = 0; row <= d; ++row) {
+        for (int j = 0; j < 20; ++j) rows[static_cast<size_t>(row) * V + (j * 241 + row * 17) % V] = 4.0f + 1.5f * nd(r);
+    }
+    SamplerParams sp; sp.temperature = 0.8f; sp.top_p = 0.95f;
+    SparseDist p0;
+    build_target_dist(rows.data(), V, sp, p0);
+    SparseDist qs[2];
+    for (int i = 0; i < d; ++i) { // a deliberately different proposal: top-8 of p_i, flattened
+        SparseDist pi;
+        build_target_dist(rows.data() + static_cast<size_t>(i) * V, V, sp, pi);
+        for (int j = 0; j < 8 && j < static_cast<int>(pi.ids.size()); ++j) { qs[i].ids.push_back(pi.ids[j]); qs[i].probs.push_back(0.125f); }
+    }
+    std::vector<double> f0(V, 0.0);
+    const int NB = 40000;
+    for (int it = 0; it < NB; ++it) {
+        int32_t dr[2] = {qs[0].sample(uni(r)), qs[1].sample(uni(r))};
+        int32_t next = -1;
+        const int n = speculative_accept_block(rows.data(), V, dr, qs, d, sp, r, &next);
+        f0[n >= 1 ? dr[0] : next] += 1.0;
+    }
+    double tv0 = 0.0;
+    for (int v = 0; v < V; ++v) tv0 += std::fabs(f0[v] / NB - p0.prob_of(v));
+    tv0 *= 0.5;
+    printf("[Test speculative_accept_block first-token marginal N=%d] tv=%.4f %s\n", NB, tv0, pass_fail(tv0 < 0.03));
+}
+
+// Masked (grammar / TokenPolicy) rows: -inf ids and ids outside `allowed` get exactly 0 mass, and one-slot
+// rejection against a draft that puts most of its mass on masked ids still reproduces the masked target.
+static void test_masked_speculative_rejection() {
+    const int V = 3000;
+    std::mt19937_64 r(777);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    std::vector<float> row(V);
+    for (auto& v : row) v = -8.0f + nd(r);
+    for (int j = 0; j < 40; ++j) row[(j * 73) % V] = 3.0f + nd(r);
+    const float ninf = -std::numeric_limits<float>::infinity();
+    for (int j = 0; j < 10; ++j) row[(j * 73) % V] = ninf; // the 10 strongest-looking candidates are blocked
+    std::vector<int32_t> allowed;
+    for (int id = 0; id < V; id += 3) allowed.push_back(id); // grammar restriction: every third id
+    const int N = 50000;
+    for (int variant = 0; variant < 3; ++variant) {
+        SamplerParams sp;
+        sp.temperature = 0.7f;
+        if (variant == 1) sp.top_p = 0.9f;
+        if (variant == 2) { sp.top_k = 20; sp.min_p = 0.02f; }
+        const std::vector<int32_t>* al = variant == 0 ? nullptr : &allowed;
+        SparseDist p;
+        std::vector<float> scratch;
+        build_masked_target_dist(row.data(), V, al, sp, scratch, p);
+        // reference: the same sampler over a row with masked ids removed (finite only)
+        std::vector<float> ref_row(V, -1e30f);
+        for (int id = 0; id < V; ++id) {
+            const bool in = !al || id % 3 == 0;
+            if (in && row[id] != ninf) ref_row[id] = row[id];
         }
-        printf("[Test build_target_dist vs sample_host (6 configs)] max_prob_err=%.2e %s\n", worst, pass_fail(ok && worst < 1e-6));
-    }
-    // Vectorized prefill dequant / f32 -> f16 conversion: bitwise equal to the scalar kernels
-    {
-        std::mt19937 rq(5);
-        const int64_t M = 384, K = 2304;
-        const int64_t qrb = K, drb_q8 = (K / 32) * 2;
-        std::vector<int8_t> q8(M * qrb);
-        for (auto& v : q8) v = static_cast<int8_t>(rq() & 0xFF);
-        std::vector<uint16_t> d8(M * drb_q8 / 2);
-        for (auto& v : d8) v = f32_to_f16(std::ldexp(static_cast<float>(rq() % 2000) / 1000.0f - 1.0f, -static_cast<int>(rq() % 20)));
-        const int64_t qrb4 = K / 2, drb4 = K / 16;
-        std::vector<uint8_t> q4(M * qrb4), d4(M * drb4);
-        for (auto& v : q4) v = static_cast<uint8_t>(rq() & 0xFF);
-        for (auto& v : d4) v = static_cast<uint8_t>(rq() & 0xFF);
-        auto* dq8 = dev_upload(q8);
-        auto* dd8 = dev_upload(d8);
-        auto* dq4 = dev_upload(q4);
-        auto* dd4 = dev_upload(d4);
-        half *o1 = nullptr, *o2 = nullptr;
-        CUDA_CHECK(cudaMalloc(&o1, M * K * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&o2, M * K * sizeof(half)));
-        PackedWeight w;
-        w.M = M; w.K = K;
-        dim3 rg(static_cast<unsigned int>(M), static_cast<unsigned int>((K + 255) / 256));
-        bool ok8, ok4, okc = true;
+        std::vector<double> pref(V, 0.0);
         {
-            w.type = QuantType::SOA_Q8_0; w.qs = dq8; w.scales = dd8; w.qs_row_bytes = qrb; w.d_row_bytes = drb_q8;
-            cuda::launch_dequantize_to_f16(w, 0, o1, nullptr);
-            ref_dequant_q8_0<<<rg, 256>>>(dq8, reinterpret_cast<const half*>(dd8), o2, M, K, qrb, drb_q8 / 2);
-            ok8 = dev_download(reinterpret_cast<uint16_t*>(o1), M * K) == dev_download(reinterpret_cast<uint16_t*>(o2), M * K);
+            std::vector<int32_t> live;
+            for (int id = 0; id < V; ++id) if (ref_row[id] > -1e29f) live.push_back(id);
+            std::vector<float> sub(live.size());
+            for (size_t k = 0; k < live.size(); ++k) sub[k] = ref_row[live[k]];
+            std::vector<int32_t> rid;
+            std::vector<double> rpr;
+            ref_target_dist(sub, sp, rid, rpr);
+            for (size_t k = 0; k < rid.size(); ++k) pref[live[rid[k]]] = rpr[k];
         }
-        {
-            w.type = QuantType::SOA_NVFP4; w.qs = dq4; w.scales = dd4; w.qs_row_bytes = qrb4; w.d_row_bytes = drb4;
-            cuda::launch_dequantize_to_f16(w, 0, o1, nullptr);
-            ref_dequant_nvfp4<<<rg, 256>>>(dq4, dd4, o2, M, K, qrb4, drb4);
-            ok4 = dev_download(reinterpret_cast<uint16_t*>(o1), M * K) == dev_download(reinterpret_cast<uint16_t*>(o2), M * K);
+        bool masked_zero = true;
+        for (size_t k = 0; k < p.ids.size(); ++k) masked_zero &= pref[p.ids[k]] > 0.0 || p.probs[k] == 0.0f;
+        for (size_t k = 0; k < p.ids.size(); ++k) masked_zero &= ref_row[p.ids[k]] > -1e29f;
+        // draft: 70% on blocked / disallowed ids, 30% spread over the target's top ids
+        SparseDist q;
+        for (int j = 0; j < 10; ++j) { q.ids.push_back((j * 73) % V); q.probs.push_back(0.05f); }
+        for (int j = 0; j < 20; ++j) { q.ids.push_back(1 + 3 * j); q.probs.push_back(0.01f); }
+        for (int j = 0; j < 6 && j < static_cast<int>(p.ids.size()); ++j) {
+            if (std::find(q.ids.begin(), q.ids.end(), p.ids[j]) == q.ids.end()) { q.ids.push_back(p.ids[j]); q.probs.push_back(0.05f); }
         }
-        for (int64_t n : {M * K, int64_t(1001), int64_t(3)}) {
-            std::vector<float> xf(n);
-            std::normal_distribution<float> nd(0.0f, 30.0f);
-            for (auto& v : xf) v = nd(rq);
-            xf[0] = 70000.0f; if (n > 1) xf[1] = 1e-7f;
-            float* dx = dev_upload(xf);
-            cuda::launch_f32_to_f16(dx, o1, n, nullptr);
-            ref_f32_to_f16<<<static_cast<unsigned int>((n + 255) / 256), 256>>>(dx, o2, n);
-            okc &= dev_download(reinterpret_cast<uint16_t*>(o1), n) == dev_download(reinterpret_cast<uint16_t*>(o2), n);
-            cudaFree(dx);
-        }
-        printf("[Test vectorized dequant] q8_0_bitwise=%d nvfp4_bitwise=%d f32_to_f16_bitwise=%d %s\n", (int)ok8, (int)ok4,
-               (int)okc, pass_fail(ok8 && ok4 && okc));
-        for (void* p : std::initializer_list<void*>{dq8, dd8, dq4, dd4, o1, o2}) cudaFree(p);
-    }
-    // Multi-CTA GPU stochastic sampler vs build_target_dist (empirical TV over N draws, position-seeded RNG)
-    {
-        const int V = 200058;
-        std::mt19937_64 r64(11);
-        std::normal_distribution<float> nd(0.0f, 3.0f), nd1(0.0f, 1.0f);
-        std::vector<float> peaked(V), flat(V);
-        for (int i = 0; i < V; ++i) { peaked[i] = nd(r64); flat[i] = nd(r64); }
-        for (int j = 0; j < 60; ++j) peaked[(j * 3331 + 17) % V] = 18.0f + 1.6f * nd1(r64);
-        struct Case { const char* name; SamplerParams sp; const std::vector<float>* lg; bool binned; };
-        const Case cases[] = {
-            {"t0.7 p0.9 minp0.05", {0.7f, 0, 0.9f, 0.05f, 99}, &peaked, false},
-            {"t1.0 k40", {1.0f, 40, 1.0f, 0.0f, 99}, &peaked, false},
-            {"t0.8 full softmax", {0.8f, 0, 1.0f, 0.0f, 99}, &peaked, false},
-            {"t0.8 minp0.05", {0.8f, 0, 1.0f, 0.05f, 99}, &peaked, false},
-            {"t1.2 k100 p0.95 minp0.02", {1.2f, 100, 0.95f, 0.02f, 99}, &peaked, false},
-            {"t0.7 p0.9", {0.7f, 0, 0.9f, 0.0f, 99}, &peaked, false},
-            {"t5.0 p0.9 flat (fallback)", {5.0f, 0, 0.9f, 0.0f, 99}, &flat, true},
-            {"t2.0 k8000 p0.9 flat (fallback)", {2.0f, 8000, 0.9f, 0.0f, 99}, &flat, true},
-        };
-        float* dl = nullptr;
-        int32_t *dtok = nullptr, *dpos = nullptr;
-        void* dss = nullptr;
-        CUDA_CHECK(cudaMalloc(&dl, V * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&dtok, sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&dpos, sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&dss, cuda::gpu_sampler_scratch_bytes()));
-        CUDA_CHECK(cudaMemset(dss, 0, cuda::gpu_sampler_scratch_bytes()));
-        CUDA_CHECK(cudaMemset(dpos, 0, sizeof(int32_t)));
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0); cudaEventCreate(&e1);
-        for (const auto& c : cases) {
-            const SamplerParams& sp = c.sp;
-            SparseDist ref;
-            build_target_dist(c.lg->data(), V, sp, ref);
-            CUDA_CHECK(cudaMemcpy(dl, c.lg->data(), V * sizeof(float), cudaMemcpyHostToDevice));
-            // bucket of each token: support index (or rank bin when binned), last bucket = outside the support
-            const int nb = c.binned ? 5 : static_cast<int>(ref.ids.size()); // 5 rank bins: binomial noise of TV ~0.006 at N=20k
-            std::vector<int> bucket(V, nb);
-            std::vector<double> pref(nb + 1, 0.0);
-            for (size_t i = 0; i < ref.ids.size(); ++i) {
-                const int b = c.binned ? static_cast<int>(i * nb / ref.ids.size()) : static_cast<int>(i);
-                bucket[ref.ids[i]] = b;
-                pref[b] += ref.probs[i];
-            }
-            const int N = c.binned ? 20000 : 100000;
-            std::vector<int32_t> toks(N);
-            cudaEventRecord(e0);
-            for (int it = 0; it < N; ++it) {
-                cuda::launch_softcap_and_sample(dl, V, 1, 0.0f, sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.seed,
-                                                dtok, dpos, true, nullptr, nullptr, dss);
-                CUDA_CHECK(cudaMemcpyAsync(&toks[it], dtok, sizeof(int32_t), cudaMemcpyDeviceToHost, nullptr));
-            }
-            cudaEventRecord(e1);
-            CUDA_CHECK(cudaDeviceSynchronize());
-            float ms = 0.0f;
-            cudaEventElapsedTime(&ms, e0, e1);
-            // kernel-only time of the 4 launches
-            const int NT = 200;
-            cudaEventRecord(e0);
-            for (int it = 0; it < NT; ++it) {
-                cuda::launch_softcap_and_sample(dl, V, 1, 0.0f, sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.seed,
-                                                dtok, dpos, true, nullptr, nullptr, dss);
-            }
-            cudaEventRecord(e1);
-            CUDA_CHECK(cudaDeviceSynchronize());
-            float ms2 = 0.0f;
-            cudaEventElapsedTime(&ms2, e0, e1);
-            const double us = 1000.0 * ms2 / NT;
-            std::vector<double> f(nb + 1, 0.0);
-            for (int32_t t : toks) f[bucket[t]] += 1.0;
-            double tv = 0.0;
-            for (int b = 0; b <= nb; ++b) tv += std::fabs(f[b] / N - pref[b]);
-            tv *= 0.5;
-            const bool fast = c.binned || us < 100.0;
-            printf("[Test GPU sampler %s] support=%zu N=%d tv=%.4f %.1f us/sample %s\n", c.name, ref.ids.size(), N, tv,
-                   us, pass_fail(tv < 0.015 && fast));
-        }
-        cudaEventDestroy(e0); cudaEventDestroy(e1);
-        for (void* p : std::initializer_list<void*>{dl, dtok, dpos, dss}) cudaFree(p);
-    }
-    // Exact speculative sampling: x ~ q, accept/residual must reproduce p (tokens with p > 0, q = 0 and q > 0, p = 0)
-    {
-        SparseDist p, q;
-        p.ids = {0, 1, 2, 3, 4, 5};
-        p.probs = {0.30f, 0.25f, 0.20f, 0.15f, 0.07f, 0.03f};   // 4, 5 never drafted
-        q.ids = {1, 0, 2, 6, 3};
-        q.probs = {0.40f, 0.10f, 0.25f, 0.15f, 0.10f};          // 6 has p = 0
-        std::mt19937_64 r(12345);
-        std::uniform_real_distribution<double> uni(0.0, 1.0);
-        const int N = 100000;
-        std::vector<double> freq(8, 0.0);
-        int acc = 0;
+        double qs = 0.0;
+        for (float x : q.probs) qs += x;
+        for (float& x : q.probs) x = static_cast<float>(x / qs);
+        std::vector<double> f(V, 0.0);
+        int masked_hits = 0;
         for (int i = 0; i < N; ++i) {
             const int32_t x = q.sample(uni(r));
             int32_t out = -1;
-            acc += speculative_accept_token(p, q, x, r, &out);
-            freq[out] += 1.0;
+            speculative_accept_token(p, q, x, r, &out);
+            f[out] += 1.0;
+            masked_hits += pref[out] == 0.0;
         }
         double tv = 0.0;
-        for (int v = 0; v < 8; ++v) tv += std::fabs(freq[v] / N - p.prob_of(v));
+        for (int v = 0; v < V; ++v) tv += std::fabs(f[v] / N - pref[v]);
         tv *= 0.5;
-        double exp_acc = 0.0;
-        for (size_t i = 0; i < q.ids.size(); ++i) exp_acc += std::min(q.probs[i], p.prob_of(q.ids[i]));
-        printf("[Test speculative rejection sampling N=%d] tv=%.4f accept=%.4f (expected %.4f) %s\n", N, tv,
-               static_cast<double>(acc) / N, exp_acc, pass_fail(tv < 0.015 && std::fabs(static_cast<double>(acc) / N - exp_acc) < 0.01));
-        // block version over real-sized rows: first-token marginal must equal p_0
-        const int V = 5000, d = 2;
-        std::vector<float> rows(static_cast<size_t>(d + 1) * V);
-        std::normal_distribution<float> nd(0.0f, 1.0f);
-        for (auto& v : rows) v = -10.0f + nd(r);
-        for (int row = 0; row <= d; ++row) {
-            for (int j = 0; j < 20; ++j) rows[static_cast<size_t>(row) * V + (j * 241 + row * 17) % V] = 4.0f + 1.5f * nd(r);
-        }
-        SamplerParams sp; sp.temperature = 0.8f; sp.top_p = 0.95f;
-        SparseDist p0;
-        build_target_dist(rows.data(), V, sp, p0);
-        SparseDist qs[2];
-        for (int i = 0; i < d; ++i) { // a deliberately different proposal: top-8 of p_i, flattened
-            SparseDist pi;
-            build_target_dist(rows.data() + static_cast<size_t>(i) * V, V, sp, pi);
-            for (int j = 0; j < 8 && j < static_cast<int>(pi.ids.size()); ++j) { qs[i].ids.push_back(pi.ids[j]); qs[i].probs.push_back(0.125f); }
-        }
-        std::vector<double> f0(V, 0.0);
-        const int NB = 40000;
-        for (int it = 0; it < NB; ++it) {
-            int32_t dr[2] = {qs[0].sample(uni(r)), qs[1].sample(uni(r))};
-            int32_t next = -1;
-            const int n = speculative_accept_block(rows.data(), V, dr, qs, d, sp, r, &next);
-            f0[n >= 1 ? dr[0] : next] += 1.0;
-        }
-        double tv0 = 0.0;
-        for (int v = 0; v < V; ++v) tv0 += std::fabs(f0[v] / NB - p0.prob_of(v));
-        tv0 *= 0.5;
-        printf("[Test speculative_accept_block first-token marginal N=%d] tv=%.4f %s\n", NB, tv0, pass_fail(tv0 < 0.03));
+        printf("[Test masked speculative rejection variant=%d support=%zu N=%d] masked_hits=%d tv=%.4f %s\n", variant,
+               p.ids.size(), N, masked_hits, tv, pass_fail(masked_zero && masked_hits == 0 && tv < 0.015));
     }
-    // Masked (grammar / TokenPolicy) rows: -inf ids and ids outside `allowed` get exactly 0 mass, and one-slot
-    // rejection against a draft that puts most of its mass on masked ids still reproduces the masked target.
-    {
-        const int V = 3000;
-        std::mt19937_64 r(777);
-        std::normal_distribution<float> nd(0.0f, 1.0f);
-        std::uniform_real_distribution<double> uni(0.0, 1.0);
-        std::vector<float> row(V);
-        for (auto& v : row) v = -8.0f + nd(r);
-        for (int j = 0; j < 40; ++j) row[(j * 73) % V] = 3.0f + nd(r);
-        const float ninf = -std::numeric_limits<float>::infinity();
-        for (int j = 0; j < 10; ++j) row[(j * 73) % V] = ninf; // the 10 strongest-looking candidates are blocked
-        std::vector<int32_t> allowed;
-        for (int id = 0; id < V; id += 3) allowed.push_back(id); // grammar restriction: every third id
-        const int N = 50000;
-        for (int variant = 0; variant < 3; ++variant) {
-            SamplerParams sp;
-            sp.temperature = 0.7f;
-            if (variant == 1) sp.top_p = 0.9f;
-            if (variant == 2) { sp.top_k = 20; sp.min_p = 0.02f; }
-            const std::vector<int32_t>* al = variant == 0 ? nullptr : &allowed;
-            SparseDist p;
-            std::vector<float> scratch;
-            build_masked_target_dist(row.data(), V, al, sp, scratch, p);
-            // reference: the same sampler over a row with masked ids removed (finite only)
-            std::vector<float> ref_row(V, -1e30f);
-            for (int id = 0; id < V; ++id) {
-                const bool in = !al || id % 3 == 0;
-                if (in && row[id] != ninf) ref_row[id] = row[id];
-            }
-            std::vector<double> pref(V, 0.0);
-            {
-                std::vector<int32_t> live;
-                for (int id = 0; id < V; ++id) if (ref_row[id] > -1e29f) live.push_back(id);
-                std::vector<float> sub(live.size());
-                for (size_t k = 0; k < live.size(); ++k) sub[k] = ref_row[live[k]];
-                std::vector<int32_t> rid;
-                std::vector<double> rpr;
-                ref_target_dist(sub, sp, rid, rpr);
-                for (size_t k = 0; k < rid.size(); ++k) pref[live[rid[k]]] = rpr[k];
-            }
-            bool masked_zero = true;
-            for (size_t k = 0; k < p.ids.size(); ++k) masked_zero &= pref[p.ids[k]] > 0.0 || p.probs[k] == 0.0f;
-            for (size_t k = 0; k < p.ids.size(); ++k) masked_zero &= ref_row[p.ids[k]] > -1e29f;
-            // draft: 70% on blocked / disallowed ids, 30% spread over the target's top ids
-            SparseDist q;
-            for (int j = 0; j < 10; ++j) { q.ids.push_back((j * 73) % V); q.probs.push_back(0.05f); }
-            for (int j = 0; j < 20; ++j) { q.ids.push_back(1 + 3 * j); q.probs.push_back(0.01f); }
-            for (int j = 0; j < 6 && j < static_cast<int>(p.ids.size()); ++j) {
-                if (std::find(q.ids.begin(), q.ids.end(), p.ids[j]) == q.ids.end()) { q.ids.push_back(p.ids[j]); q.probs.push_back(0.05f); }
-            }
-            double qs = 0.0;
-            for (float x : q.probs) qs += x;
-            for (float& x : q.probs) x = static_cast<float>(x / qs);
-            std::vector<double> f(V, 0.0);
-            int masked_hits = 0;
-            for (int i = 0; i < N; ++i) {
-                const int32_t x = q.sample(uni(r));
-                int32_t out = -1;
-                speculative_accept_token(p, q, x, r, &out);
-                f[out] += 1.0;
-                masked_hits += pref[out] == 0.0;
-            }
-            double tv = 0.0;
-            for (int v = 0; v < V; ++v) tv += std::fabs(f[v] / N - pref[v]);
-            tv *= 0.5;
-            printf("[Test masked speculative rejection variant=%d support=%zu N=%d] masked_hits=%d tv=%.4f %s\n", variant,
-                   p.ids.size(), N, masked_hits, tv, pass_fail(masked_zero && masked_hits == 0 && tv < 0.015));
-        }
-        // all-masked row: point mass on allowed[0], never NaN
-        std::vector<float> dead(V, ninf);
-        SparseDist pd;
-        std::vector<float> scratch;
-        SamplerParams sp; sp.temperature = 0.9f;
-        const std::vector<int32_t> one = {42};
-        build_masked_target_dist(dead.data(), V, &one, sp, scratch, pd);
-        printf("[Test masked target dist all -inf] point_mass=%d %s\n", (int)(pd.ids.size() == 1 && pd.ids[0] == 42),
-               pass_fail(pd.ids.size() == 1 && pd.ids[0] == 42 && pd.probs[0] == 1.0f));
-    }
+    // all-masked row: point mass on allowed[0], never NaN
+    std::vector<float> dead(V, ninf);
+    SparseDist pd;
+    std::vector<float> scratch;
+    SamplerParams sp; sp.temperature = 0.9f;
+    const std::vector<int32_t> one = {42};
+    build_masked_target_dist(dead.data(), V, &one, sp, scratch, pd);
+    printf("[Test masked target dist all -inf] point_mass=%d %s\n", (int)(pd.ids.size() == 1 && pd.ids[0] == 42),
+           pass_fail(pd.ids.size() == 1 && pd.ids[0] == 42 && pd.probs[0] == 1.0f));
+}
+
+// 6. Stage 3B: d_pos fill, fused DSpark kernels, rejection sampling
+static void test_dspark_kernels_and_samplers(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
+    test_fill_iota();
+    test_dspark_head_post(rng, dist);
+    test_dspark_draft_attn_dev(rng, dist);
+    test_dspark_fused_norm_and_swiglu(rng, dist);
+    test_dspark_rescore_finalize(rng, dist);
+    test_build_target_dist();
+    test_vectorized_dequant();
+    test_gpu_stochastic_sampler();
+    test_speculative_rejection_sampling();
+    test_masked_speculative_rejection();
 }
 
 // 4b'. Presence / frequency penalties: softcap_only -> apply_penalties -> sample(softcap 0) vs an FP32 host
@@ -3353,8 +3380,8 @@ static DSparkOptions dspark_without_speed_gate() {
     return o;
 }
 
-// (e) DSpark with host rows (server_generator.cpp Generator::run): penalties, logprobs and a json_schema TokenPolicy
-//     run speculatively; greedy output must equal the plain decode loop token for token.
+// (e) DSpark with host rows (server_generator.cpp Generator::decode_speculative): penalties, logprobs and a json_schema
+//     TokenPolicy run speculatively; greedy output must equal the plain decode loop token for token.
 static void test_dspark_host_rows(const RealModel& m, InklingEngine& eng) {
     const InklingTokenizer& mt = m.mt;
     const std::string& draft_path = m.draft_path;

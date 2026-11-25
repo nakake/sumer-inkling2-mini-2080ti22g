@@ -150,12 +150,61 @@ std::string tool_calls_json(const std::vector<ToolCallOut>& calls) {
     return out + "]";
 }
 
-Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive, bool& sse_started) {
-    ServerMetrics::InFlightGuard inflight(ctx.metrics);
-    ChatRequest cr = parse_chat_request(req, ctx.vision != nullptr, &ctx.image_fetch);
-    cr.gp.policy = make_token_policy(ctx.tok, cr);
-    const GenParams& gp = cr.gp;
+// `{"id":..,"object":..,"created":..,"model":..,"choices":[` opens every chat / completion body and chunk.
+std::string choices_head(const ServerCtx& ctx, const std::string& id, const char* object, long created) {
+    return "{\"id\":" + jstr(id) + ",\"object\":\"" + object + "\",\"created\":" + std::to_string(created) +
+           ",\"model\":" + jstr(ctx.model) + ",\"choices\":[";
+}
 
+// The single-sequence Generator runs one request at a time; the batch scheduler queues requests itself.
+std::unique_lock<std::mutex> lock_generator(ServerCtx& ctx) {
+    return ctx.sched ? std::unique_lock<std::mutex>() : std::unique_lock<std::mutex>(ctx.gen.mutex());
+}
+
+// A streamed reply: `body` runs once the SSE header is out, so its failures become an error event instead of a
+// status line.
+Reply stream_reply(int fd, bool keep_alive, bool& sse_started, const std::function<void(SseWriter&, Reply&)>& body) {
+    SseWriter sse(fd);
+    Reply rep;
+    rep.streamed = true;
+    sse_started = true;
+    // A stream without its terminating chunk must not be reused.
+    if (!sse.begin(keep_alive)) {
+        rep.close_conn = !sse.ok();
+        return rep;
+    }
+    int err_status = 500;
+    const SseGuardResult guard = run_after_sse_begin(
+        sse_started,
+        [&] { body(sse, rep); },
+        [&](const std::string& msg, bool is_request_err, const std::string& param) {
+            err_status = is_request_err ? 400 : 500;
+            if (sse.ok()) {
+                sse.event(error_json(msg, is_request_err ? "invalid_request_error" : "server_error", param));
+                sse.end();
+            }
+        });
+    if (guard.close_conn) {
+        rep.status = err_status;
+        rep.close_conn = true;
+    }
+    return rep;
+}
+
+// The end of a finished generation's stream: the choice carrying finish_reason, usage when asked for, [DONE].
+void end_stream(SseWriter& sse, Reply& rep, const GenResult& r, const std::string& head, const std::string& last_choice,
+                bool include_usage) {
+    if (r.finish_reason == "abort" && !sse.ok()) {
+        rep.close_conn = true;
+        return;
+    }
+    sse.event(head + last_choice + "]}");
+    if (include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
+    sse.end();
+    rep.close_conn = !sse.ok();
+}
+
+PromptInput chat_prompt(ServerCtx& ctx, const ChatRequest& cr) {
     PromptInput pi;
     if (cr.images.empty()) {
         std::string prompt_text = ctx.tok.format_chat(cr.messages, cr.fmt);
@@ -183,118 +232,124 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive, bool
         }
     }
     validate_prompt(pi.tokens, ctx.gen.max_context());
+    return pi;
+}
 
-    const std::string id = random_id("chatcmpl-");
-    const long created = static_cast<long>(std::time(nullptr));
-    const std::string head = "{\"id\":" + jstr(id) + ",\"object\":\"chat.completion.chunk\",\"created\":" +
-                             std::to_string(created) + ",\"model\":" + jstr(ctx.model) + ",\"choices\":[";
-    ChannelSplitter splitter(ctx.tok, cr.tools_active);
-    StopFilter stop(gp.stop);
-
-    // Splitter delta -> what the client sees: `stop` applies to the content channel only.
+// Generated tokens -> what the chat client sees. The splitter routes them into reasoning / content / tool calls,
+// `stop` applies to the content channel only, and content logprobs wait for the text they belong to.
+class ChatOutput {
+public:
     struct Visible {
         std::string reasoning, content;
         std::vector<ToolCallOut> calls;
     };
-    std::vector<TokenLogprob> pending_lps;
-    std::vector<TokenLogprob> fallback_lps;
-    bool saw_explicit_channel = false;
 
-    auto on_fed_delta = [&](const ChannelSplitter::Delta& d, const TokenLogprob* lp) {
-        if (!gp.logprobs) return;
-        if (d.in_content) {
-            saw_explicit_channel = true;
-            fallback_lps.clear();
-            if (lp) pending_lps.push_back(*lp);
-        } else if (d.is_fallback_candidate) {
-            if (lp) fallback_lps.push_back(*lp);
-        } else if (!d.reasoning.empty() || !d.tool_calls.empty()) {
-            saw_explicit_channel = true;
-            fallback_lps.clear();
-        }
-    };
-    auto visible = [&](const ChannelSplitter::Delta& d, bool final, Visible& v, std::vector<TokenLogprob>* out_lps) {
+    ChatOutput(const InklingTokenizer& tok, const ChatRequest& cr)
+        : logprobs_(cr.gp.logprobs), parallel_tool_calls_(cr.parallel_tool_calls), splitter_(tok, cr.tools_active),
+          stop_(cr.gp.stop) {}
+
+    ChannelSplitter::Delta feed(int32_t id, const TokenLogprob* lp) {
+        ChannelSplitter::Delta d = splitter_.feed(id);
+        file_logprob(d, lp);
+        return d;
+    }
+    ChannelSplitter::Delta finish() { return splitter_.finish(); }
+
+    EmitAction visible(const ChannelSplitter::Delta& d, bool final, Visible& v, std::vector<TokenLogprob>* out_lps) {
         v.reasoning = d.reasoning;
-        auto f = stop.push(d.content);
+        auto f = stop_.push(d.content);
         v.content = std::move(f.text);
-        if (final && !f.matched) v.content += stop.flush();
-        if (gp.logprobs && out_lps) {
+        if (final && !f.matched) v.content += stop_.flush();
+        if (logprobs_ && out_lps) {
             out_lps->clear();
-            if (final && !saw_explicit_channel && !v.content.empty() && !fallback_lps.empty()) {
-                pending_lps.insert(pending_lps.end(), fallback_lps.begin(), fallback_lps.end());
-                fallback_lps.clear();
+            if (final && !saw_explicit_channel_ && !v.content.empty() && !fallback_lps_.empty()) {
+                pending_lps_.insert(pending_lps_.end(), fallback_lps_.begin(), fallback_lps_.end());
+                fallback_lps_.clear();
             }
             if (!v.content.empty()) {
-                out_lps->swap(pending_lps);
+                out_lps->swap(pending_lps_);
             } else if (f.matched || final) {
-                pending_lps.clear();
-                fallback_lps.clear();
+                pending_lps_.clear();
+                fallback_lps_.clear();
             }
         }
         v.calls = d.tool_calls;
         if (f.matched || d.stop) return EmitAction::Stop;
-        if (!v.calls.empty() && !cr.parallel_tool_calls) return EmitAction::Stop;
+        if (!v.calls.empty() && !parallel_tool_calls_) return EmitAction::Stop;
         return EmitAction::Continue;
-    };
-    auto finish_reason = [&](const GenResult& r) {
-        const std::string f = public_finish(r.finish_reason);
-        return splitter.tool_call_count() > 0 && f != "length" ? std::string("tool_calls") : f;
-    };
-
-    std::unique_lock<std::mutex> lk;
-    if (!ctx.sched) lk = std::unique_lock<std::mutex>(ctx.gen.mutex());
-    if (!cr.stream) {
-        std::string reasoning, content;
-        std::vector<ToolCallOut> calls;
-        std::vector<TokenLogprob> all_lps;
-        auto absorb = [&](const ChannelSplitter::Delta& d, bool final) {
-            Visible v;
-            std::vector<TokenLogprob> chunk_lps;
-            const EmitAction a = visible(d, final, v, gp.logprobs ? &chunk_lps : nullptr);
-            reasoning += v.reasoning;
-            content += v.content;
-            if (!chunk_lps.empty()) all_lps.insert(all_lps.end(), chunk_lps.begin(), chunk_lps.end());
-            calls.insert(calls.end(), v.calls.begin(), v.calls.end());
-            return a;
-        };
-        GenResult r = run_gen(ctx, pi, gp, [&](int32_t id_, const TokenLogprob* lp) {
-            ChannelSplitter::Delta d = splitter.feed(id_);
-            on_fed_delta(d, lp);
-            return absorb(d, false);
-        });
-        absorb(splitter.finish(), true);
-        log_gen("chat", r);
-        log_policy(gp);
-        record_gen_metrics(ctx, r);
-        std::string msg = "{\"role\":\"assistant\",\"content\":" +
-                          (content.empty() && !calls.empty() ? std::string("null") : jstr(content));
-        if (!reasoning.empty()) msg += ",\"reasoning_content\":" + jstr(reasoning);
-        if (!calls.empty()) msg += ",\"tool_calls\":" + tool_calls_json(calls);
-        msg += "}";
-        const std::string lp_json = gp.logprobs ? format_chat_logprobs_object(ctx.tok, all_lps) : std::string("null");
-        Reply rep;
-        rep.body = "{\"id\":" + jstr(id) + ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
-                   ",\"model\":" + jstr(ctx.model) + ",\"choices\":[{\"index\":0,\"message\":" + msg +
-                   ",\"logprobs\":" + lp_json + ",\"finish_reason\":" + jstr(finish_reason(r)) +
-                   "}],\"usage\":" + usage_json(r) + "}";
-        return rep;
     }
 
-    SseWriter sse(fd);
-    Reply rep;
-    rep.streamed = true;
-    // Every return below goes through this: a stream without its terminating chunk must not be reused.
-    auto finish_stream = [&] {
-        rep.close_conn = !sse.ok();
-        return rep;
+    std::string finish_reason(const GenResult& r) const {
+        const std::string f = public_finish(r.finish_reason);
+        return splitter_.tool_call_count() > 0 && f != "length" ? std::string("tool_calls") : f;
+    }
+
+private:
+    void file_logprob(const ChannelSplitter::Delta& d, const TokenLogprob* lp) {
+        if (!logprobs_) return;
+        if (d.in_content) {
+            saw_explicit_channel_ = true;
+            fallback_lps_.clear();
+            if (lp) pending_lps_.push_back(*lp);
+        } else if (d.is_fallback_candidate) {
+            if (lp) fallback_lps_.push_back(*lp);
+        } else if (!d.reasoning.empty() || !d.tool_calls.empty()) {
+            saw_explicit_channel_ = true;
+            fallback_lps_.clear();
+        }
+    }
+
+    bool logprobs_;
+    bool parallel_tool_calls_;
+    ChannelSplitter splitter_;
+    StopFilter stop_;
+    std::vector<TokenLogprob> pending_lps_;
+    std::vector<TokenLogprob> fallback_lps_;
+    bool saw_explicit_channel_ = false;
+};
+
+Reply chat_reply(ServerCtx& ctx, const ChatRequest& cr, const PromptInput& pi, ChatOutput& out, const std::string& id,
+                 long created) {
+    const GenParams& gp = cr.gp;
+    std::string reasoning, content;
+    std::vector<ToolCallOut> calls;
+    std::vector<TokenLogprob> all_lps;
+    auto absorb = [&](const ChannelSplitter::Delta& d, bool final) {
+        ChatOutput::Visible v;
+        std::vector<TokenLogprob> chunk_lps;
+        const EmitAction a = out.visible(d, final, v, gp.logprobs ? &chunk_lps : nullptr);
+        reasoning += v.reasoning;
+        content += v.content;
+        if (!chunk_lps.empty()) all_lps.insert(all_lps.end(), chunk_lps.begin(), chunk_lps.end());
+        calls.insert(calls.end(), v.calls.begin(), v.calls.end());
+        return a;
     };
-    sse_started = true;
-    if (!sse.begin(keep_alive)) return finish_stream();
+    GenResult r = run_gen(ctx, pi, gp, [&](int32_t id_, const TokenLogprob* lp) { return absorb(out.feed(id_, lp), false); });
+    absorb(out.finish(), true);
+    log_gen("chat", r);
+    log_policy(gp);
+    record_gen_metrics(ctx, r);
+    std::string msg = "{\"role\":\"assistant\",\"content\":" +
+                      (content.empty() && !calls.empty() ? std::string("null") : jstr(content));
+    if (!reasoning.empty()) msg += ",\"reasoning_content\":" + jstr(reasoning);
+    if (!calls.empty()) msg += ",\"tool_calls\":" + tool_calls_json(calls);
+    msg += "}";
+    const std::string lp_json = gp.logprobs ? format_chat_logprobs_object(ctx.tok, all_lps) : std::string("null");
+    Reply rep;
+    rep.body = choices_head(ctx, id, "chat.completion", created) + "{\"index\":0,\"message\":" + msg +
+               ",\"logprobs\":" + lp_json + ",\"finish_reason\":" + jstr(out.finish_reason(r)) +
+               "}],\"usage\":" + usage_json(r) + "}";
+    return rep;
+}
+
+void stream_chat(ServerCtx& ctx, const ChatRequest& cr, const PromptInput& pi, ChatOutput& out,
+                 const std::string& head, SseWriter& sse, Reply& rep) {
+    const GenParams& gp = cr.gp;
     auto send_delta = [&](const std::string& delta_body, const std::string& lp_json = "null") {
         return sse.event(head + "{\"index\":0,\"delta\":" + delta_body + ",\"logprobs\":" + lp_json +
                          ",\"finish_reason\":null}]}");
     };
-    auto send_visible = [&](const Visible& v, const std::vector<TokenLogprob>* lps) {
+    auto send_visible = [&](const ChatOutput::Visible& v, const std::vector<TokenLogprob>* lps) {
         bool ok = true;
         if (!v.reasoning.empty()) ok = send_delta("{\"reasoning_content\":" + jstr(v.reasoning) + "}") && ok;
         if (!v.content.empty()) {
@@ -313,51 +368,42 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive, bool
         return ok;
     };
 
-    int err_status = 500;
-    const SseGuardResult guard = run_after_sse_begin(
-        sse_started,
-        [&] {
-            send_delta("{\"role\":\"assistant\",\"content\":\"\"}");
-            GenResult r = run_gen(ctx, pi, gp, [&](int32_t id_, const TokenLogprob* lp) {
-                ChannelSplitter::Delta d = splitter.feed(id_);
-                on_fed_delta(d, lp);
-                Visible v;
-                std::vector<TokenLogprob> chunk_lps;
-                const EmitAction a = visible(d, false, v, gp.logprobs ? &chunk_lps : nullptr);
-                if (!send_visible(v, &chunk_lps)) return EmitAction::Abort;
-                return a;
-            });
-            {
-                Visible v;
-                std::vector<TokenLogprob> tail_lps;
-                visible(splitter.finish(), true, v, gp.logprobs ? &tail_lps : nullptr);
-                send_visible(v, &tail_lps);
-            }
-            log_gen("chat(stream)", r);
-            log_policy(gp);
-            record_gen_metrics(ctx, r);
-            if (r.finish_reason == "abort" && !sse.ok()) {
-                rep.close_conn = true;
-                return;
-            }
-            sse.event(head + "{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":" +
-                      jstr(finish_reason(r)) + "}]}");
-            if (cr.include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
-            sse.end();
-            rep.close_conn = !sse.ok();
-        },
-        [&](const std::string& msg, bool is_request_err, const std::string& param) {
-            err_status = is_request_err ? 400 : 500;
-            if (sse.ok()) {
-                sse.event(error_json(msg, is_request_err ? "invalid_request_error" : "server_error", param));
-                sse.end();
-            }
-        });
-    if (guard.close_conn) {
-        rep.status = err_status;
-        rep.close_conn = true;
+    send_delta("{\"role\":\"assistant\",\"content\":\"\"}");
+    GenResult r = run_gen(ctx, pi, gp, [&](int32_t id_, const TokenLogprob* lp) {
+        const ChannelSplitter::Delta d = out.feed(id_, lp);
+        ChatOutput::Visible v;
+        std::vector<TokenLogprob> chunk_lps;
+        const EmitAction a = out.visible(d, false, v, gp.logprobs ? &chunk_lps : nullptr);
+        if (!send_visible(v, &chunk_lps)) return EmitAction::Abort;
+        return a;
+    });
+    {
+        ChatOutput::Visible v;
+        std::vector<TokenLogprob> tail_lps;
+        out.visible(out.finish(), true, v, gp.logprobs ? &tail_lps : nullptr);
+        send_visible(v, &tail_lps);
     }
-    return rep;
+    log_gen("chat(stream)", r);
+    log_policy(gp);
+    record_gen_metrics(ctx, r);
+    end_stream(sse, rep, r, head,
+               "{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":" + jstr(out.finish_reason(r)) + "}",
+               cr.include_usage);
+}
+
+Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive, bool& sse_started) {
+    ServerMetrics::InFlightGuard inflight(ctx.metrics);
+    ChatRequest cr = parse_chat_request(req, ctx.vision != nullptr, &ctx.image_fetch);
+    cr.gp.policy = make_token_policy(ctx.tok, cr);
+    const PromptInput pi = chat_prompt(ctx, cr);
+    const std::string id = random_id("chatcmpl-");
+    const long created = static_cast<long>(std::time(nullptr));
+    ChatOutput out(ctx.tok, cr);
+    const std::unique_lock<std::mutex> lk = lock_generator(ctx);
+    if (!cr.stream) return chat_reply(ctx, cr, pi, out, id, created);
+    const std::string head = choices_head(ctx, id, "chat.completion.chunk", created);
+    return stream_reply(fd, keep_alive, sse_started,
+                        [&](SseWriter& sse, Reply& rep) { stream_chat(ctx, cr, pi, out, head, sse, rep); });
 }
 
 std::vector<int32_t> parse_completion_prompt(const ServerCtx& ctx, const Json& req) {
@@ -379,103 +425,107 @@ std::vector<int32_t> parse_completion_prompt(const ServerCtx& ctx, const Json& r
     throw RequestError(400, "'prompt' must be a string, [string] or an array of token ids", "prompt");
 }
 
-Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_alive, bool& sse_started) {
-    ServerMetrics::InFlightGuard inflight(ctx.metrics);
-    std::vector<int32_t> prompt = parse_completion_prompt(ctx, req);
-    validate_prompt(prompt, ctx.gen.max_context());
-    GenParams gp = parse_gen_params(req);
-    parse_completion_logprobs(req, gp.logprobs, gp.top_logprobs);
-    if (gp.max_tokens < 0) gp.max_tokens = 16; // OpenAI /v1/completions default
-    StopFilter stop(gp.stop);
-    bool stream = bool_field(req, "stream", false);
+struct CompletionRequest {
+    PromptInput pi;
+    GenParams gp;
+    bool stream = false;
     bool include_usage = false;
+};
+
+CompletionRequest parse_completion_request(const ServerCtx& ctx, const Json& req) {
+    CompletionRequest c;
+    c.pi.tokens = parse_completion_prompt(ctx, req);
+    validate_prompt(c.pi.tokens, ctx.gen.max_context());
+    c.gp = parse_gen_params(req);
+    parse_completion_logprobs(req, c.gp.logprobs, c.gp.top_logprobs);
+    if (c.gp.max_tokens < 0) c.gp.max_tokens = 16; // OpenAI /v1/completions default
+    c.stream = bool_field(req, "stream", false);
     if (const Json* so = req.get("stream_options"); so && so->is_obj()) {
-        include_usage = bool_field(*so, "include_usage", false);
+        c.include_usage = bool_field(*so, "include_usage", false);
+    }
+    return c;
+}
+
+// Completion logprobs wait with their token until the stop filter releases the token's text; text_offset counts
+// the bytes released before them.
+class HeldLogprobs {
+public:
+    explicit HeldLogprobs(bool enabled) : enabled_(enabled) {}
+
+    void hold(const TokenLogprob* lp, size_t byte_len) {
+        if (enabled_ && lp) held_.push_back({*lp, byte_len});
     }
 
-    const std::string id = random_id("cmpl-");
-    const long created = static_cast<long>(std::time(nullptr));
-    const std::string head = "{\"id\":" + jstr(id) + ",\"object\":\"text_completion\",\"created\":" +
-                             std::to_string(created) + ",\"model\":" + jstr(ctx.model) + ",\"choices\":[";
-    // Raw completions keep special tokens verbatim; only EOS/EOT (handled by Generator) ends the text.
-    Utf8Stream utf8;
-    struct HeldToken {
-        TokenLogprob lp;
-        size_t byte_len = 0;
-    };
-    std::vector<HeldToken> held_tokens;
-    size_t emitted_bytes = 0;
-
-    auto release_logprobs = [&](const std::string& emitted_text,
-                                bool stop_matched,
-                                std::vector<TokenLogprob>& out_lps,
-                                std::vector<size_t>& out_offsets) {
+    void release(const std::string& emitted_text, bool stop_matched, std::vector<TokenLogprob>& out_lps,
+                 std::vector<size_t>& out_offsets) {
         out_lps.clear();
         out_offsets.clear();
-        if (!gp.logprobs) return;
+        if (!enabled_) return;
         if (!emitted_text.empty()) {
-            const size_t base = emitted_bytes;
+            const size_t base = emitted_bytes_;
             size_t cur = base;
-            for (auto& ht : held_tokens) {
+            for (auto& ht : held_) {
                 out_lps.push_back(std::move(ht.lp));
                 out_offsets.push_back(cur);
                 cur += ht.byte_len;
             }
-            held_tokens.clear();
-            emitted_bytes = base + emitted_text.size();
+            held_.clear();
+            emitted_bytes_ = base + emitted_text.size();
         } else if (stop_matched) {
-            held_tokens.clear();
+            held_.clear();
         }
-    };
-
-    std::unique_lock<std::mutex> lk;
-    if (!ctx.sched) lk = std::unique_lock<std::mutex>(ctx.gen.mutex());
-    if (!stream) {
-        std::string text;
-        std::vector<TokenLogprob> all_lps;
-        std::vector<size_t> all_offsets;
-        PromptInput pi;
-        pi.tokens = prompt;
-        GenResult r = run_gen(ctx, pi, gp, [&](int32_t t, const TokenLogprob* lp) {
-            const std::string piece = ctx.tok.decode_token(t);
-            if (gp.logprobs && lp) held_tokens.push_back({*lp, piece.size()});
-            auto f = stop.push(piece);
-            text += f.text;
-            std::vector<TokenLogprob> step_lps;
-            std::vector<size_t> step_offs;
-            release_logprobs(f.text, f.matched, step_lps, step_offs);
-            all_lps.insert(all_lps.end(), step_lps.begin(), step_lps.end());
-            all_offsets.insert(all_offsets.end(), step_offs.begin(), step_offs.end());
-            return f.matched ? EmitAction::Stop : EmitAction::Continue;
-        });
-        const std::string tail = stop.flush();
-        text += tail;
-        std::vector<TokenLogprob> tail_lps;
-        std::vector<size_t> tail_offs;
-        release_logprobs(tail, stop.matched(), tail_lps, tail_offs);
-        all_lps.insert(all_lps.end(), tail_lps.begin(), tail_lps.end());
-        all_offsets.insert(all_offsets.end(), tail_offs.begin(), tail_offs.end());
-        log_gen("completion", r);
-        record_gen_metrics(ctx, r);
-        const std::string lp_json = gp.logprobs
-                                        ? format_completion_logprobs(ctx.tok, all_lps, all_offsets, gp.top_logprobs)
-                                        : std::string("null");
-        Reply rep;
-        rep.body = head + "{\"text\":" + jstr(text) + ",\"index\":0,\"logprobs\":" + lp_json +
-                   ",\"finish_reason\":" + jstr(public_finish(r.finish_reason)) + "}],\"usage\":" + usage_json(r) + "}";
-        return rep;
     }
 
-    SseWriter sse(fd);
-    Reply rep;
-    rep.streamed = true;
-    // Every return below goes through this: a stream without its terminating chunk must not be reused.
-    auto finish_stream = [&] {
-        rep.close_conn = !sse.ok();
-        return rep;
+private:
+    struct HeldToken {
+        TokenLogprob lp;
+        size_t byte_len = 0;
     };
-    sse_started = true;
-    if (!sse.begin(keep_alive)) return finish_stream();
+    bool enabled_;
+    std::vector<HeldToken> held_;
+    size_t emitted_bytes_ = 0;
+};
+
+Reply completion_reply(ServerCtx& ctx, const CompletionRequest& c, StopFilter& stop, HeldLogprobs& held,
+                       const std::string& head) {
+    const GenParams& gp = c.gp;
+    std::string text;
+    std::vector<TokenLogprob> all_lps;
+    std::vector<size_t> all_offsets;
+    GenResult r = run_gen(ctx, c.pi, gp, [&](int32_t t, const TokenLogprob* lp) {
+        const std::string piece = ctx.tok.decode_token(t);
+        held.hold(lp, piece.size());
+        auto f = stop.push(piece);
+        text += f.text;
+        std::vector<TokenLogprob> step_lps;
+        std::vector<size_t> step_offs;
+        held.release(f.text, f.matched, step_lps, step_offs);
+        all_lps.insert(all_lps.end(), step_lps.begin(), step_lps.end());
+        all_offsets.insert(all_offsets.end(), step_offs.begin(), step_offs.end());
+        return f.matched ? EmitAction::Stop : EmitAction::Continue;
+    });
+    const std::string tail = stop.flush();
+    text += tail;
+    std::vector<TokenLogprob> tail_lps;
+    std::vector<size_t> tail_offs;
+    held.release(tail, stop.matched(), tail_lps, tail_offs);
+    all_lps.insert(all_lps.end(), tail_lps.begin(), tail_lps.end());
+    all_offsets.insert(all_offsets.end(), tail_offs.begin(), tail_offs.end());
+    log_gen("completion", r);
+    record_gen_metrics(ctx, r);
+    const std::string lp_json = gp.logprobs
+                                    ? format_completion_logprobs(ctx.tok, all_lps, all_offsets, gp.top_logprobs)
+                                    : std::string("null");
+    Reply rep;
+    rep.body = head + "{\"text\":" + jstr(text) + ",\"index\":0,\"logprobs\":" + lp_json +
+               ",\"finish_reason\":" + jstr(public_finish(r.finish_reason)) + "}],\"usage\":" + usage_json(r) + "}";
+    return rep;
+}
+
+void stream_completion(ServerCtx& ctx, const CompletionRequest& c, StopFilter& stop, HeldLogprobs& held,
+                       const std::string& head, SseWriter& sse, Reply& rep) {
+    const GenParams& gp = c.gp;
+    Utf8Stream utf8;
     auto send_text = [&](const std::string& t,
                          const std::vector<TokenLogprob>& lps,
                          const std::vector<size_t>& offs) {
@@ -486,55 +536,42 @@ Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_aliv
         return sse.event(head + "{\"text\":" + jstr(t) + ",\"index\":0,\"logprobs\":" + lp_json +
                          ",\"finish_reason\":null}]}");
     };
-    PromptInput pi;
-    pi.tokens = std::move(prompt);
-
-    int err_status = 500;
-    const SseGuardResult guard = run_after_sse_begin(
-        sse_started,
-        [&] {
-            GenResult r = run_gen(ctx, pi, gp, [&](int32_t t, const TokenLogprob* lp) {
-                const std::string raw_piece = ctx.tok.decode_token(t);
-                const std::string u8 = utf8.push(raw_piece);
-                if (gp.logprobs && lp) held_tokens.push_back({*lp, raw_piece.size()});
-                auto f = stop.push(u8);
-                std::vector<TokenLogprob> chunk_lps;
-                std::vector<size_t> chunk_offs;
-                release_logprobs(f.text, f.matched, chunk_lps, chunk_offs);
-                if (!send_text(f.text, chunk_lps, chunk_offs)) return EmitAction::Abort;
-                return f.matched ? EmitAction::Stop : EmitAction::Continue;
-            });
-            if (!stop.matched()) {
-                const std::string tail = stop.push(utf8.flush()).text + stop.flush();
-                std::vector<TokenLogprob> tail_lps;
-                std::vector<size_t> tail_offs;
-                release_logprobs(tail, false, tail_lps, tail_offs);
-                send_text(tail, tail_lps, tail_offs);
-            }
-            log_gen("completion(stream)", r);
-            record_gen_metrics(ctx, r);
-            if (r.finish_reason == "abort" && !sse.ok()) {
-                rep.close_conn = true;
-                return;
-            }
-            sse.event(head + "{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":" +
-                      jstr(public_finish(r.finish_reason)) + "}]}");
-            if (include_usage) sse.event(head + "],\"usage\":" + usage_json(r) + "}");
-            sse.end();
-            rep.close_conn = !sse.ok();
-        },
-        [&](const std::string& msg, bool is_request_err, const std::string& param) {
-            err_status = is_request_err ? 400 : 500;
-            if (sse.ok()) {
-                sse.event(error_json(msg, is_request_err ? "invalid_request_error" : "server_error", param));
-                sse.end();
-            }
-        });
-    if (guard.close_conn) {
-        rep.status = err_status;
-        rep.close_conn = true;
+    GenResult r = run_gen(ctx, c.pi, gp, [&](int32_t t, const TokenLogprob* lp) {
+        const std::string raw_piece = ctx.tok.decode_token(t);
+        const std::string u8 = utf8.push(raw_piece);
+        held.hold(lp, raw_piece.size());
+        auto f = stop.push(u8);
+        std::vector<TokenLogprob> chunk_lps;
+        std::vector<size_t> chunk_offs;
+        held.release(f.text, f.matched, chunk_lps, chunk_offs);
+        if (!send_text(f.text, chunk_lps, chunk_offs)) return EmitAction::Abort;
+        return f.matched ? EmitAction::Stop : EmitAction::Continue;
+    });
+    if (!stop.matched()) {
+        const std::string tail = stop.push(utf8.flush()).text + stop.flush();
+        std::vector<TokenLogprob> tail_lps;
+        std::vector<size_t> tail_offs;
+        held.release(tail, false, tail_lps, tail_offs);
+        send_text(tail, tail_lps, tail_offs);
     }
-    return rep;
+    log_gen("completion(stream)", r);
+    record_gen_metrics(ctx, r);
+    end_stream(sse, rep, r, head,
+               "{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":" + jstr(public_finish(r.finish_reason)) + "}",
+               c.include_usage);
+}
+
+Reply handle_completions(ServerCtx& ctx, const Json& req, int fd, bool keep_alive, bool& sse_started) {
+    ServerMetrics::InFlightGuard inflight(ctx.metrics);
+    const CompletionRequest c = parse_completion_request(ctx, req);
+    // Raw completions keep special tokens verbatim; only EOS/EOT (handled by Generator) ends the text.
+    StopFilter stop(c.gp.stop);
+    HeldLogprobs held(c.gp.logprobs);
+    const std::string head = choices_head(ctx, random_id("cmpl-"), "text_completion", static_cast<long>(std::time(nullptr)));
+    const std::unique_lock<std::mutex> lk = lock_generator(ctx);
+    if (!c.stream) return completion_reply(ctx, c, stop, held, head);
+    return stream_reply(fd, keep_alive, sse_started,
+                        [&](SseWriter& sse, Reply& rep) { stream_completion(ctx, c, stop, held, head, sse, rep); });
 }
 
 std::string paged_health_json(const BatchScheduler& b) {
