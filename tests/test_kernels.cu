@@ -1738,6 +1738,7 @@ static void test_loop_controller_kernels(std::mt19937& rng, std::uniform_real_di
     cudaFree(d_scr); cudaFree(d_wd_f); cudaFree(d_wgf_f); cudaFree(d_wd_h); cudaFree(d_wgf_h); cudaFree(d_nw);
 }
 
+// 6. Stage 3B: d_pos fill, fused DSpark kernels, rejection sampling
 static void test_fill_iota() {
     cudaStream_t st = 0;
     int32_t* d = nullptr;
@@ -2254,20 +2255,6 @@ static void test_masked_speculative_rejection() {
     build_masked_target_dist(dead.data(), V, &one, sp, scratch, pd);
     printf("[Test masked target dist all -inf] point_mass=%d %s\n", (int)(pd.ids.size() == 1 && pd.ids[0] == 42),
            pass_fail(pd.ids.size() == 1 && pd.ids[0] == 42 && pd.probs[0] == 1.0f));
-}
-
-// 6. Stage 3B: d_pos fill, fused DSpark kernels, rejection sampling
-static void test_dspark_kernels_and_samplers(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
-    test_fill_iota();
-    test_dspark_head_post(rng, dist);
-    test_dspark_draft_attn_dev(rng, dist);
-    test_dspark_fused_norm_and_swiglu(rng, dist);
-    test_dspark_rescore_finalize(rng, dist);
-    test_build_target_dist();
-    test_vectorized_dequant();
-    test_gpu_stochastic_sampler();
-    test_speculative_rejection_sampling();
-    test_masked_speculative_rejection();
 }
 
 // 4b'. Presence / frequency penalties: softcap_only -> apply_penalties -> sample(softcap 0) vs an FP32 host
@@ -2838,7 +2825,8 @@ static void test_gguf_config_tokenizer() {
     }
 }
 
-// Block 7 loads the real model once; every engine integration test below reads it from here.
+// 7. Engine integration on the real model: multi-chunk prefill race, verify logits, DSpark graphs.
+// RealModelFixture loads the model once per run; every engine integration test below reads it from here.
 struct RealModel {
     GGUFFile mg;
     InklingConfig mc;
@@ -4283,34 +4271,6 @@ static void test_dspark_paged_multislot(const RealModel& m) {
     }
 }
 
-// 7. Engine integration on the real model: multi-chunk prefill race, verify logits, DSpark graphs
-static void test_engine_integration() {
-    const std::string model_path = inkling_test::test_model_path();
-    const std::string draft_path = inkling_test::test_draft_path();
-    if (!inkling_test::test_file_exists(model_path)) {
-        print_skip("Test engine integration", "model", model_path);
-    } else {
-        const RealModel m(model_path, draft_path);
-        test_multi_chunk_prefill(m);
-        test_continuous_batching_vs_solo(m);
-        test_real_model_penalties(m);
-        test_quantized_kv_real_model(m);
-        EngineOptions eo;
-        eo.max_context = 4096;
-        InklingEngine eng(m.mw, eo);
-        test_prefix_checkpoint_at_chunk_boundary(m, eng);
-        test_prefix_checkpoint_at_arbitrary_position(m, eng);
-        test_dspark_context_checkpoint(m, eng);
-        test_verify_tokens_logits(m, eng);
-        test_dspark_graph_on_off(m, eng);
-        test_dspark_host_rows(m, eng);
-        test_multimodal_prefill(m);
-        test_packed_prefill(m);
-        test_paged_kv(m);
-        test_dspark_paged_multislot(m);
-    }
-}
-
 // Host-side guards: shapes the kernels' fixed register arrays / launch shapes cannot take must throw before launch.
 static void test_host_side_guards() {
     auto throws = [](auto&& f) {
@@ -4868,33 +4828,156 @@ static void test_real_mmproj_q8_0() {
     }
 }
 
-int main() {
+// The real model, loaded by the first selected test that needs it and kept for the rest of the run (one load per
+// run), and the engine the checkpoint / DSpark tests share, created by the first of those.
+class RealModelFixture {
+public:
+    const RealModel& model() {
+        if (!model_) model_.emplace(inkling_test::test_model_path(), inkling_test::test_draft_path());
+        return *model_;
+    }
+    InklingEngine& engine() {
+        if (!eng_) {
+            EngineOptions eo;
+            eo.max_context = 4096;
+            eng_.emplace(model().mw, eo);
+        }
+        return *eng_;
+    }
+    // The tests after the real-model ones get the GPU memory without the weights and the engine in it.
+    void release() {
+        eng_.reset();
+        model_.reset();
+    }
+
+private:
+    std::optional<RealModel> model_;
+    std::optional<InklingEngine> eng_;
+};
+
+// Each test that draws from rng / dist gets its own stream with the same seed, so a test run alone sees the inputs
+// it sees in a full run.
+struct Seeded {
+    std::mt19937 rng{42};
+    std::uniform_real_distribution<float> dist{-1.0f, 1.0f};
+};
+
+struct TestCase {
+    const char* name;
+    void (*run)(RealModelFixture&);
+    bool real_model; // SKIP without the model file instead of running
+};
+
+static const TestCase kTests[] = {
+    {"soa_q8_0_gemv", [](RealModelFixture&) { Seeded s; test_soa_q8_0_gemv(s.rng, s.dist); }, false},
+    {"k_tiled_soa_q8_0_gemv", [](RealModelFixture&) { test_k_tiled_soa_q8_0_gemv(); }, false},
+    {"soa_nvfp4_gemv", [](RealModelFixture&) { Seeded s; test_soa_nvfp4_gemv(s.rng, s.dist); }, false},
+    {"flash_attention_vs_cpu", [](RealModelFixture&) { Seeded s; test_flash_attention_vs_cpu(s.rng, s.dist); }, false},
+    {"kv_row_readers", [](RealModelFixture&) { test_kv_row_readers(); }, false},
+    {"gqa_shared_fused_attention",
+     [](RealModelFixture&) { Seeded s; test_gqa_shared_fused_attention(s.rng, s.dist); }, false},
+    {"tiled_prefill_attention", [](RealModelFixture&) { test_tiled_prefill_attention(); }, false},
+    {"fused_moe", [](RealModelFixture&) { Seeded s; test_fused_moe(s.rng, s.dist); }, false},
+    {"prefill_conv_kernels", [](RealModelFixture&) { Seeded s; test_prefill_conv_kernels(s.rng, s.dist); }, false},
+    {"loop_controller_kernels",
+     [](RealModelFixture&) { Seeded s; test_loop_controller_kernels(s.rng, s.dist); }, false},
+    {"fill_iota", [](RealModelFixture&) { test_fill_iota(); }, false},
+    {"dspark_head_post", [](RealModelFixture&) { Seeded s; test_dspark_head_post(s.rng, s.dist); }, false},
+    {"dspark_draft_attn_dev", [](RealModelFixture&) { Seeded s; test_dspark_draft_attn_dev(s.rng, s.dist); }, false},
+    {"dspark_fused_norm_and_swiglu",
+     [](RealModelFixture&) { Seeded s; test_dspark_fused_norm_and_swiglu(s.rng, s.dist); }, false},
+    {"dspark_rescore_finalize",
+     [](RealModelFixture&) { Seeded s; test_dspark_rescore_finalize(s.rng, s.dist); }, false},
+    {"build_target_dist", [](RealModelFixture&) { test_build_target_dist(); }, false},
+    {"vectorized_dequant", [](RealModelFixture&) { test_vectorized_dequant(); }, false},
+    {"gpu_stochastic_sampler", [](RealModelFixture&) { test_gpu_stochastic_sampler(); }, false},
+    {"speculative_rejection_sampling", [](RealModelFixture&) { test_speculative_rejection_sampling(); }, false},
+    {"masked_speculative_rejection", [](RealModelFixture&) { test_masked_speculative_rejection(); }, false},
+    {"penalty_kernels", [](RealModelFixture&) { test_penalty_kernels(); }, false},
+    {"multi_sequence_kernels", [](RealModelFixture&) { test_multi_sequence_kernels(); }, false},
+    {"quantized_kv_caches", [](RealModelFixture&) { test_quantized_kv_caches(); }, false},
+    {"gguf_config_tokenizer", [](RealModelFixture&) { test_gguf_config_tokenizer(); }, false},
+    {"multi_chunk_prefill", [](RealModelFixture& f) { test_multi_chunk_prefill(f.model()); }, true},
+    {"continuous_batching_vs_solo", [](RealModelFixture& f) { test_continuous_batching_vs_solo(f.model()); }, true},
+    {"real_model_penalties", [](RealModelFixture& f) { test_real_model_penalties(f.model()); }, true},
+    {"quantized_kv_real_model", [](RealModelFixture& f) { test_quantized_kv_real_model(f.model()); }, true},
+    {"prefix_checkpoint_at_chunk_boundary",
+     [](RealModelFixture& f) { test_prefix_checkpoint_at_chunk_boundary(f.model(), f.engine()); }, true},
+    {"prefix_checkpoint_at_arbitrary_position",
+     [](RealModelFixture& f) { test_prefix_checkpoint_at_arbitrary_position(f.model(), f.engine()); }, true},
+    {"dspark_context_checkpoint",
+     [](RealModelFixture& f) { test_dspark_context_checkpoint(f.model(), f.engine()); }, true},
+    {"verify_tokens_logits", [](RealModelFixture& f) { test_verify_tokens_logits(f.model(), f.engine()); }, true},
+    {"dspark_graph_on_off", [](RealModelFixture& f) { test_dspark_graph_on_off(f.model(), f.engine()); }, true},
+    {"dspark_host_rows", [](RealModelFixture& f) { test_dspark_host_rows(f.model(), f.engine()); }, true},
+    {"multimodal_prefill", [](RealModelFixture& f) { test_multimodal_prefill(f.model()); }, true},
+    {"packed_prefill", [](RealModelFixture& f) { test_packed_prefill(f.model()); }, true},
+    {"paged_kv", [](RealModelFixture& f) { test_paged_kv(f.model()); }, true},
+    {"dspark_paged_multislot", [](RealModelFixture& f) { test_dspark_paged_multislot(f.model()); }, true},
+    {"host_side_guards", [](RealModelFixture&) { test_host_side_guards(); }, false},
+    {"vision_kernels", [](RealModelFixture&) { test_vision_kernels(); }, false},
+    {"quantized_mmproj", [](RealModelFixture&) { test_quantized_mmproj(); }, false},
+    {"real_mmproj_q8_0", [](RealModelFixture&) { test_real_mmproj_q8_0(); }, false},
+};
+
+int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    std::vector<std::string> filters;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--list") {
+            for (const TestCase& t : kTests) printf("%s\n", t.name);
+            return 0;
+        }
+        if (a.rfind("--", 0) == 0) {
+            fprintf(stderr, "usage: %s [--list] [name substring ...]   (no substring: every test)\n", argv[0]);
+            return 2;
+        }
+        filters.push_back(a);
+    }
+    auto selected = [&](const TestCase& t) {
+        if (filters.empty()) return true;
+        for (const std::string& f : filters) {
+            if (std::string(t.name).find(f) != std::string::npos) return true;
+        }
+        return false;
+    };
+
     cuda::init_device_constants();
-    std::mt19937 rng(42);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const bool have_model = inkling_test::test_file_exists(inkling_test::test_model_path());
+    RealModelFixture fixture;
+    int run = 0, skipped = 0;
+    std::vector<const char*> failed;
+    for (const TestCase& t : kTests) {
+        if (!selected(t)) continue;
+        if (!t.real_model) fixture.release();
+        ++run;
+        if (t.real_model && !have_model) {
+            print_skip(t.name, "model", inkling_test::test_model_path());
+            ++skipped;
+            continue;
+        }
+        const int fail0 = g_new_fail, skip0 = g_skip;
+        t.run(fixture);
+        if (g_new_fail > fail0) {
+            failed.push_back(t.name);
+        } else if (g_skip > skip0) {
+            ++skipped;
+        }
+    }
+    fixture.release();
 
-    test_soa_q8_0_gemv(rng, dist);
-    test_k_tiled_soa_q8_0_gemv();
-    test_soa_nvfp4_gemv(rng, dist);
-    test_flash_attention_vs_cpu(rng, dist);
-    test_kv_row_readers();
-    test_gqa_shared_fused_attention(rng, dist);
-    test_tiled_prefill_attention();
-    test_fused_moe(rng, dist);
-    test_prefill_conv_kernels(rng, dist);
-    test_loop_controller_kernels(rng, dist);
-    test_dspark_kernels_and_samplers(rng, dist);
-    test_penalty_kernels();
-    test_multi_sequence_kernels();
-    test_quantized_kv_caches();
-    test_gguf_config_tokenizer();
-    test_engine_integration();
-    test_host_side_guards();
-    test_vision_kernels();
-    test_quantized_mmproj();
-    test_real_mmproj_q8_0();
-
-    printf("[test_kernels] %s (%d failed, %d skipped)\n", g_new_fail == 0 ? "ALL PASS" : "FAILURES", g_new_fail, g_skip);
-    return g_new_fail == 0 ? 0 : 1;
+    if (run == 0) {
+        printf("[test_kernels] no test name contains any of the given substrings (see --list)\n");
+        return 2;
+    }
+    if (!failed.empty()) {
+        printf("[test_kernels] failed:");
+        for (const char* n : failed) printf(" %s", n);
+        printf("\n");
+    }
+    // A test counts as skipped when it skipped any part (no model, draft or mmproj file).
+    printf("[test_kernels] %s (%d tests run: %d passed, %d failed, %d skipped)\n", failed.empty() ? "ALL PASS" : "FAILURES",
+           run, run - static_cast<int>(failed.size()) - skipped, static_cast<int>(failed.size()), skipped);
+    return failed.empty() ? 0 : 1;
 }
