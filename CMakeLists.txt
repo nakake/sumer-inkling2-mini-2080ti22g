@@ -101,6 +101,13 @@ endforeach()
 enable_testing()
 add_test(NAME test_kernels COMMAND test_kernels)
 set_tests_properties(test_kernels PROPERTIES LABELS gpu TIMEOUT 1200)
+if(INKLING_SANITIZE)
+    # With ASan's shadow gap protected, the CUDA driver cannot map device memory and the first cudaMalloc fails with
+    # "out of memory". The driver's never-freed allocations are suppressed in tests/lsan_cuda.supp. A full run took
+    # 648 s (Release: about 400 s).
+    set_tests_properties(test_kernels PROPERTIES TIMEOUT 2000 ENVIRONMENT
+        "ASAN_OPTIONS=protect_shadow_gap=0;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_cuda.supp")
+endif()
 add_test(NAME test_server_api COMMAND test_server_api)
 set_tests_properties(test_server_api PROPERTIES LABELS host TIMEOUT 300)
 find_package(Python3 COMPONENTS Interpreter)

@@ -1,0 +1,5 @@
+# LeakSanitizer suppressions for the INKLING_SANITIZE build of test_kernels (CMakeLists.txt sets LSAN_OPTIONS).
+# The NVIDIA driver keeps allocations it never frees for the life of the process. A pattern matches the module of
+# any frame in the allocating stack, and no CUDA callback re-enters this project's code, so these match only blocks
+# the driver itself allocated.
+leak:libcuda.so
