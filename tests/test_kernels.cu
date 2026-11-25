@@ -20,12 +20,15 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace inkling;
 
@@ -205,6 +208,347 @@ __global__ void test_kv_readers(const uint8_t* rows, int n_rows, int n, half* ou
                 cuda::kv_load16_codes<KV_T>(rows + r * row_b, db, c8, codes16 + static_cast<int64_t>(r) * n + c8);
         }
     }
+}
+
+// Minimal GGUF v3 writer for synthetic / requantized mmproj files in the vision tests.
+struct GgufOut {
+    struct Tensor {
+        std::string name;
+        std::vector<int64_t> dims;
+        QuantType type;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<uint8_t> kv;
+    uint64_t n_kv = 0;
+    std::vector<Tensor> tensors;
+
+    template <typename T> void put(std::vector<uint8_t>& o, T v) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+        o.insert(o.end(), p, p + sizeof(T));
+    }
+    void put_str(std::vector<uint8_t>& o, const std::string& s) {
+        put<uint64_t>(o, s.size());
+        o.insert(o.end(), s.begin(), s.end());
+    }
+    void key(const std::string& k, GGUFMetaType t) { put_str(kv, k); put<uint32_t>(kv, static_cast<uint32_t>(t)); ++n_kv; }
+    void kv_str(const std::string& k, const std::string& v) { key(k, GGUFMetaType::STRING); put_str(kv, v); }
+    void kv_u32(const std::string& k, uint32_t v) { key(k, GGUFMetaType::UINT32); put(kv, v); }
+    void kv_f32(const std::string& k, float v) { key(k, GGUFMetaType::FLOAT32); put(kv, v); }
+    void kv_bool(const std::string& k, bool v) { key(k, GGUFMetaType::BOOL); put<uint8_t>(kv, v ? 1 : 0); }
+    void kv_f32_arr(const std::string& k, const std::vector<float>& v) {
+        key(k, GGUFMetaType::ARRAY);
+        put<uint32_t>(kv, static_cast<uint32_t>(GGUFMetaType::FLOAT32));
+        put<uint64_t>(kv, v.size());
+        for (float x : v) put(kv, x);
+    }
+    void add(const std::string& name, std::vector<int64_t> dims, QuantType type, std::vector<uint8_t> bytes) {
+        tensors.push_back({name, std::move(dims), type, std::move(bytes)});
+    }
+    void write(const std::string& path) {
+        std::vector<uint8_t> o;
+        o.insert(o.end(), {'G', 'G', 'U', 'F'});
+        put<uint32_t>(o, 3);
+        put<uint64_t>(o, tensors.size());
+        put<uint64_t>(o, n_kv);
+        o.insert(o.end(), kv.begin(), kv.end());
+        uint64_t off = 0;
+        for (const Tensor& t : tensors) {
+            put_str(o, t.name);
+            put<uint32_t>(o, static_cast<uint32_t>(t.dims.size()));
+            for (int64_t d : t.dims) put<uint64_t>(o, static_cast<uint64_t>(d));
+            put<uint32_t>(o, static_cast<uint32_t>(t.type));
+            put<uint64_t>(o, off);
+            off = align_up(off + t.bytes.size(), 32);
+        }
+        o.resize(align_up(o.size(), 32), 0);
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(o.data()), static_cast<std::streamsize>(o.size()));
+        for (const Tensor& t : tensors) {
+            f.write(reinterpret_cast<const char*>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+            const size_t pad = align_up(t.bytes.size(), 32) - t.bytes.size();
+            const char zeros[32] = {};
+            f.write(zeros, static_cast<std::streamsize>(pad));
+        }
+        if (!f) throw std::runtime_error("failed to write " + path);
+    }
+};
+
+static uint16_t h16(float x) { return __half_as_ushort(__float2half(x)); }
+static float f16f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+
+template <typename T> static std::vector<uint8_t> as_bytes(const std::vector<T>& v) {
+    std::vector<uint8_t> b(v.size() * sizeof(T));
+    std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+
+// ggml quantize_row_q8_0_ref: d = amax / 127 (stored as half), q = round(x / d) with the float d.
+static std::vector<uint8_t> quant_q8_0(const float* x, int64_t n) {
+    std::vector<block_q8_0> b(static_cast<size_t>(n / 32));
+    for (size_t i = 0; i < b.size(); ++i) {
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[i * 32 + j]));
+        const float d = amax / 127.0f, id = d ? 1.0f / d : 0.0f;
+        b[i].d = h16(d);
+        for (int j = 0; j < 32; ++j) b[i].qs[j] = static_cast<int8_t>(std::lround(x[i * 32 + j] * id));
+    }
+    return as_bytes(b);
+}
+
+static std::vector<uint8_t> quant_q4_0(const float* x, int64_t n) {
+    std::vector<block_q4_0> b(static_cast<size_t>(n / 32));
+    for (size_t i = 0; i < b.size(); ++i) {
+        float amax = 0.0f, mx = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            if (std::fabs(x[i * 32 + j]) > amax) { amax = std::fabs(x[i * 32 + j]); mx = x[i * 32 + j]; }
+        }
+        const float d = mx / -8.0f, id = d ? 1.0f / d : 0.0f;
+        b[i].d = h16(d);
+        for (int j = 0; j < 16; ++j) {
+            const int q0 = std::min(15, static_cast<int>(x[i * 32 + j] * id + 8.5f));
+            const int q1 = std::min(15, static_cast<int>(x[i * 32 + 16 + j] * id + 8.5f));
+            b[i].qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+        }
+    }
+    return as_bytes(b);
+}
+
+// Simple (not RMSE-optimal) Q4_K: per 32-value sub-block x ~ q * sc * d - m * dmin with 6-bit sc / m.
+static std::vector<uint8_t> quant_q4_k(const float* x, int64_t n) {
+    std::vector<block_q4_K> b(static_cast<size_t>(n / 256));
+    for (size_t i = 0; i < b.size(); ++i) {
+        const float* xb = x + i * 256;
+        float scale[8], mn[8], max_scale = 0.0f, max_min = 0.0f;
+        for (int s = 0; s < 8; ++s) {
+            float lo = xb[s * 32], hi = xb[s * 32];
+            for (int j = 0; j < 32; ++j) { lo = std::min(lo, xb[s * 32 + j]); hi = std::max(hi, xb[s * 32 + j]); }
+            lo = std::min(lo, 0.0f);
+            scale[s] = (hi - lo) / 15.0f;
+            mn[s] = -lo;
+            max_scale = std::max(max_scale, scale[s]);
+            max_min = std::max(max_min, mn[s]);
+        }
+        const float d = max_scale / 63.0f, dmin = max_min / 63.0f;
+        b[i].d = h16(d);
+        b[i].dmin = h16(dmin);
+        const float dh = f16f(b[i].d), dmh = f16f(b[i].dmin);
+        uint8_t sc[8], m[8];
+        for (int s = 0; s < 8; ++s) {
+            sc[s] = static_cast<uint8_t>(std::min(63L, dh > 0 ? std::lround(scale[s] / dh) : 0L));
+            m[s] = static_cast<uint8_t>(std::min(63L, dmh > 0 ? std::lround(mn[s] / dmh) : 0L));
+        }
+        for (int j = 0; j < 4; ++j) {
+            b[i].scales[j] = static_cast<uint8_t>(sc[j] | ((sc[j + 4] >> 4) << 6));
+            b[i].scales[j + 4] = static_cast<uint8_t>(m[j] | ((m[j + 4] >> 4) << 6));
+            b[i].scales[j + 8] = static_cast<uint8_t>((sc[j + 4] & 0xF) | ((m[j + 4] & 0xF) << 4));
+        }
+        for (int j = 0; j < 4; ++j) {
+            for (int l = 0; l < 32; ++l) {
+                int q[2];
+                for (int h = 0; h < 2; ++h) {
+                    const int s = j * 2 + h;
+                    const float step = dh * sc[s];
+                    const float v = xb[j * 64 + h * 32 + l] + dmh * m[s];
+                    q[h] = step > 0 ? std::max(0, std::min(15, static_cast<int>(std::lround(v / step)))) : 0;
+                }
+                b[i].qs[j * 32 + l] = static_cast<uint8_t>(q[0] | (q[1] << 4));
+            }
+        }
+    }
+    return as_bytes(b);
+}
+
+// Host decoders mirroring k_dequant_generic_to_f16 (src/kernels/gemm_prefill.cu), rounded to half like it.
+static std::vector<float> dequant_host_f16(QuantType t, const std::vector<uint8_t>& bytes, int64_t n) {
+    std::vector<float> out(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        float v = 0.0f;
+        if (t == QuantType::Q8_0) {
+            const auto& b = reinterpret_cast<const block_q8_0*>(bytes.data())[i / 32];
+            v = f16f(b.d) * static_cast<float>(b.qs[i % 32]);
+        } else if (t == QuantType::Q4_0) {
+            const auto& b = reinterpret_cast<const block_q4_0*>(bytes.data())[i / 32];
+            const int p = static_cast<int>(i % 32);
+            const int q = p < 16 ? (b.qs[p] & 0xF) : (b.qs[p - 16] >> 4);
+            v = f16f(b.d) * static_cast<float>(q - 8);
+        } else if (t == QuantType::Q4_K) {
+            const auto& b = reinterpret_cast<const block_q4_K*>(bytes.data())[i / 256];
+            const int k = static_cast<int>(i % 256), j = k / 64, l = k % 64, sb = j * 2 + (l >= 32);
+            int sc, m;
+            if (sb < 4) { sc = b.scales[sb] & 63; m = b.scales[sb + 4] & 63; }
+            else { sc = (b.scales[sb + 4] & 0xF) | ((b.scales[sb - 4] >> 6) << 4); m = (b.scales[sb + 4] >> 4) | ((b.scales[sb] >> 6) << 4); }
+            const uint8_t qb = b.qs[j * 32 + (l & 31)];
+            const int q = l < 32 ? (qb & 0xF) : (qb >> 4);
+            v = f16f(b.d) * sc * q - f16f(b.dmin) * m;
+        } else {
+            throw std::runtime_error("dequant_host_f16: unsupported type");
+        }
+        out[static_cast<size_t>(i)] = f16f(h16(v));
+    }
+    return out;
+}
+
+static double cosine(const std::vector<float>& a, const std::vector<float>& b, float* max_abs = nullptr) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float mabs = 0.0f;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        dot += double(a[i]) * b[i];
+        na += double(a[i]) * a[i];
+        nb += double(b[i]) * b[i];
+        mabs = std::max(mabs, std::fabs(a[i] - b[i]));
+    }
+    if (max_abs) *max_abs = mabs;
+    return a.size() == b.size() ? dot / (std::sqrt(na * nb) + 1e-30) : 0.0;
+}
+
+// Synthetic inkling2v mmproj (D=256, 2 layers, patch 8, 8x8 posemb grid). `type_of(name)` picks each
+// tensor's GGUF dtype; with `dequant_twin` quantized tensors are written as their own host-dequantized
+// values (F16 matrices / F32 vectors), i.e. the FP16 file a correct quantized load must reproduce.
+static void write_synth_mmproj(const std::string& path, const std::function<QuantType(const std::string&)>& type_of,
+                               bool dequant_twin, const std::vector<int64_t>& patch_dims = {192, 256}) {
+    constexpr int D = 256, H = 4, I = 512, L = 2, P = 8, MRG = 2, G = 8, PH = 512, PD = 256;
+    std::mt19937 rng(77);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    GgufOut g;
+    g.kv_str("general.type", "mmproj");
+    g.kv_bool("clip.has_vision_encoder", true);
+    g.kv_str("clip.vision.projector_type", "inkling2v");
+    g.kv_u32("clip.vision.embedding_length", D);
+    g.kv_u32("clip.vision.feed_forward_length", I);
+    g.kv_u32("clip.vision.block_count", L);
+    g.kv_u32("clip.vision.attention.head_count", H);
+    g.kv_u32("clip.vision.patch_size", P);
+    g.kv_u32("clip.vision.spatial_merge_size", MRG);
+    g.kv_u32("clip.vision.projection_dim", PD);
+    g.kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    g.kv_f32("clip.vision.rope_freq_base", 10000.0f);
+    g.kv_f32_arr("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
+    g.kv_f32_arr("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+
+    // init: 0 = matrix N(0, 1/K), 1 = N(0, 0.02^2) bias, 2 = 1 + N(0, 0.1^2) norm weight, 3 = N(0, 0.5^2)
+    auto add = [&](const std::string& name, std::vector<int64_t> dims, int init) {
+        int64_t n = 1;
+        for (int64_t d : dims) n *= d;
+        const float sd = init == 0 ? 1.0f / std::sqrt(static_cast<float>(n / dims.back()))
+                       : init == 1 ? 0.02f : init == 2 ? 0.1f : 0.5f;
+        std::vector<float> x(static_cast<size_t>(n));
+        for (auto& v : x) v = (init == 2 ? 1.0f : 0.0f) + sd * nd(rng);
+        const QuantType t = type_of(name);
+        std::vector<uint8_t> q;
+        if (t == QuantType::F32) {
+            g.add(name, dims, t, as_bytes(x));
+            return;
+        } else if (t == QuantType::F16) {
+            std::vector<uint16_t> h(x.size());
+            for (size_t i = 0; i < x.size(); ++i) h[i] = h16(x[i]);
+            g.add(name, dims, t, as_bytes(h));
+            return;
+        } else if (t == QuantType::Q8_0) {
+            q = quant_q8_0(x.data(), n);
+        } else if (t == QuantType::Q4_0) {
+            q = quant_q4_0(x.data(), n);
+        } else if (t == QuantType::Q4_K) {
+            q = quant_q4_k(x.data(), n);
+        } else {
+            q.assign(static_cast<size_t>(n / quant_block_size(t) * quant_type_bytes(t)), 0);
+        }
+        if (!dequant_twin) {
+            g.add(name, dims, t, std::move(q));
+            return;
+        }
+        const std::vector<float> dq = dequant_host_f16(t, q, n);
+        if (init == 0) {
+            std::vector<uint16_t> h(dq.size());
+            for (size_t i = 0; i < dq.size(); ++i) h[i] = h16(dq[i]);
+            g.add(name, dims, QuantType::F16, as_bytes(h));
+        } else {
+            g.add(name, dims, QuantType::F32, as_bytes(dq));
+        }
+    };
+    add("v.patch_embd.weight", patch_dims, 0);
+    add("v.class_embd", {D}, 3);
+    add("v.class_position_embd.weight", {D}, 3);
+    add("v.position_embd.weight", {D, G * G}, 3);
+    add("v.pre_ln.weight", {D}, 2);
+    add("v.pre_ln.bias", {D}, 1);
+    for (int il = 0; il < L; ++il) {
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        add(p + "ln1.weight", {D}, 2);
+        add(p + "ln1.bias", {D}, 1);
+        for (const char* m : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+            add(p + m + ".weight", {D, D}, 0);
+            add(p + m + ".bias", {D}, 1);
+        }
+        add(p + "ls1.weight", {D}, 3);
+        add(p + "ln2.weight", {D}, 2);
+        add(p + "ln2.bias", {D}, 1);
+        add(p + "ffn_up.weight", {D, I}, 0);
+        add(p + "ffn_up.bias", {I}, 1);
+        add(p + "ffn_down.weight", {I, D}, 0);
+        add(p + "ffn_down.bias", {D}, 1);
+        add(p + "ls2.weight", {D}, 3);
+    }
+    add("mm.1.weight", {D * MRG * MRG, PH}, 0);
+    add("mm.1.bias", {PH}, 1);
+    add("mm.2.weight", {PH, PD}, 0);
+    add("mm.2.bias", {PD}, 1);
+    g.write(path);
+}
+
+static DecodedImage synth_test_image(int w, int h) {
+    DecodedImage di;
+    di.width = w;
+    di.height = h;
+    di.rgb.resize(static_cast<size_t>(w) * h * 3);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint8_t* px = &di.rgb[(static_cast<size_t>(y) * w + x) * 3];
+            px[0] = static_cast<uint8_t>((x * 255) / std::max(1, w - 1));
+            px[1] = static_cast<uint8_t>((y * 255) / std::max(1, h - 1));
+            px[2] = static_cast<uint8_t>(((x / 7 + y / 5) % 2) ? 230 : 25);
+        }
+    }
+    return di;
+}
+
+// Copy of an F16 mmproj with every 2D `.weight` matrix whose row length is a multiple of 32 requantized to
+// Q8_0, i.e. what `llama-quantize mmproj-F16.gguf out.gguf Q8_0` produces (position_embd stays F32 there too).
+static void requantize_mmproj_q8_0(const std::string& src, const std::string& dst) {
+    GGUFFile in(src);
+    GgufOut g;
+    g.kv_str("general.type", in.get_str("general.type", "mmproj"));
+    g.kv_bool("clip.has_vision_encoder", true);
+    g.kv_str("clip.vision.projector_type", in.get_str("clip.vision.projector_type"));
+    for (const char* k : {"clip.vision.embedding_length", "clip.vision.feed_forward_length", "clip.vision.block_count",
+                          "clip.vision.attention.head_count", "clip.vision.patch_size", "clip.vision.spatial_merge_size",
+                          "clip.vision.projection_dim"}) {
+        g.kv_u32(k, static_cast<uint32_t>(in.get_i64(k)));
+    }
+    g.kv_f32("clip.vision.attention.layer_norm_epsilon", static_cast<float>(in.get_f64("clip.vision.attention.layer_norm_epsilon", 1e-5)));
+    g.kv_f32("clip.vision.rope_freq_base", static_cast<float>(in.get_f64("clip.vision.rope_freq_base", 10000.0)));
+    for (const char* k : {"clip.vision.image_mean", "clip.vision.image_std"}) {
+        const auto a = in.get_f64_arr(k);
+        g.kv_f32_arr(k, std::vector<float>(a.begin(), a.end()));
+    }
+    for (const GGUFTensorInfo& t : in.tensors()) {
+        std::vector<int64_t> dims(t.dims, t.dims + t.n_dims);
+        const bool mat = t.n_dims == 2 && t.dims[0] % 32 == 0 && t.name != "v.position_embd.weight" &&
+                         t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".weight") == 0 &&
+                         (t.type == QuantType::F16 || t.type == QuantType::F32);
+        const uint8_t* raw = static_cast<const uint8_t*>(t.data);
+        if (!mat) {
+            g.add(t.name, dims, t.type, std::vector<uint8_t>(raw, raw + t.n_bytes));
+            continue;
+        }
+        const int64_t n = dims[0] * dims[1];
+        std::vector<float> x(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) {
+            x[i] = t.type == QuantType::F32 ? reinterpret_cast<const float*>(raw)[i]
+                                             : f16f(reinterpret_cast<const uint16_t*>(raw)[i]);
+        }
+        g.add(t.name, dims, QuantType::Q8_0, quant_q8_0(x.data(), n));
+    }
+    g.write(dst);
 }
 
 int main() {
@@ -3814,6 +4158,160 @@ int main() {
                 printf("[Test mmproj 640x640 -> 256x2304 fp16_accum vs fp32_accum] default_fp32=%d finite=%d cos=%.6f max_abs=%.4f %s\n",
                        (int)default_fp32, (int)finite, cosv, mabs, pass_fail(default_fp32 && finite && sq16 > 1.0 && cosv > 0.999));
             }
+        }
+    }
+
+    // 9. Quantized mmproj: synthetic Q8_0 / mixed Q4_K files vs FP16 twins, rejection of unsupported layouts
+    {
+        // Vision Q8_0 block-per-thread dequant must be bit-identical to the generic prefill kernel.
+        {
+            const int64_t M = 96, K = 512;
+            std::mt19937 rq(9);
+            std::normal_distribution<float> nq(0.0f, 0.3f);
+            std::vector<float> x(static_cast<size_t>(M * K));
+            for (auto& v : x) v = nq(rq);
+            const std::vector<uint8_t> q = quant_q8_0(x.data(), M * K);
+            uint8_t* dq = dev_upload(q);
+            half *d_fast = nullptr, *d_gen = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_fast, M * K * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&d_gen, M * K * sizeof(half)));
+            PackedWeight pw;
+            pw.type = QuantType::Q8_0;
+            pw.M = M;
+            pw.K = K;
+            pw.data = dq;
+            pw.slice_bytes = q.size();
+            cuda::launch_vision_dequant_q8_0_f16(dq, d_fast, M * K / 32, 0);
+            cuda::launch_dequantize_to_f16(pw, 0, d_gen, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const auto a16 = dev_download(reinterpret_cast<uint16_t*>(d_fast), M * K);
+            const auto b16 = dev_download(reinterpret_cast<uint16_t*>(d_gen), M * K);
+            const auto ref = dequant_host_f16(QuantType::Q8_0, q, M * K);
+            bool same = a16 == b16;
+            for (size_t i = 0; i < ref.size(); ++i) same &= f16f(a16[i]) == ref[i];
+            printf("[Test vision Q8_0 dequant fast vs generic vs host] bit_identical=%d %s\n", (int)same, pass_fail(same));
+            cudaFree(dq); cudaFree(d_fast); cudaFree(d_gen);
+        }
+
+        const std::string dir = "/tmp/inkling_test_mmproj_" + std::to_string(::getpid());
+        const std::string f16_path = dir + "_f16.gguf", q8_path = dir + "_q8_0.gguf", q8_twin = dir + "_q8_0_twin.gguf";
+        const std::string q4_path = dir + "_q4k.gguf", q4_twin = dir + "_q4k_twin.gguf", bad_path = dir + "_bad.gguf";
+        struct Cleanup {
+            std::vector<std::string> paths;
+            ~Cleanup() { for (const auto& p : paths) std::remove(p.c_str()); }
+        } cleanup{{f16_path, q8_path, q8_twin, q4_path, q4_twin, bad_path}};
+        auto is_mat = [](const std::string& n) {
+            return n.find("attn_") != std::string::npos ? n.find(".weight") != std::string::npos
+                 : n.find("ffn_") != std::string::npos ? n.find(".weight") != std::string::npos
+                 : n == "v.patch_embd.weight" || n == "mm.1.weight" || n == "mm.2.weight";
+        };
+        // Q8_0: every matrix (patch_embd too, 192 = 6 blocks) plus position_embd (host Q8_0 decode).
+        auto q8_type = [&](const std::string& n) {
+            return is_mat(n) || n == "v.position_embd.weight" ? QuantType::Q8_0 : QuantType::F32;
+        };
+        // Mixed: Q4_K matrices, Q8_0 attn_k (Q/K/V stored as separate parts), Q4_0 mm.2, F16 patch_embd
+        // (192 is not a multiple of 256), Q4_K position_embd (GPU decode) and a Q8_0 bias.
+        auto q4_type = [&](const std::string& n) {
+            if (n == "v.patch_embd.weight") return QuantType::F16;
+            if (n.find("attn_k.weight") != std::string::npos) return QuantType::Q8_0;
+            if (n == "mm.2.weight") return QuantType::Q4_0;
+            if (n == "v.blk.0.ffn_up.bias") return QuantType::Q8_0;
+            if (is_mat(n) || n == "v.position_embd.weight") return QuantType::Q4_K;
+            return QuantType::F32;
+        };
+        auto f16_type = [&](const std::string& n) { return is_mat(n) ? QuantType::F16 : QuantType::F32; };
+        write_synth_mmproj(f16_path, f16_type, false);
+        write_synth_mmproj(q8_path, q8_type, false);
+        write_synth_mmproj(q8_twin, q8_type, true);
+        write_synth_mmproj(q4_path, q4_type, false);
+        write_synth_mmproj(q4_twin, q4_type, true);
+
+        const DecodedImage img = synth_test_image(96, 64);
+        auto run = [&](const std::string& path, size_t* vram, std::string* summary) {
+            InklingVision v(path, 256);
+            if (vram) *vram = v.vram_bytes();
+            if (summary) *summary = v.config().summary();
+            return v.encode(img).embeds;
+        };
+        size_t vr_f16 = 0, vr_q8 = 0, vr_q4 = 0, vr_q8t = 0;
+        std::string s_f16, s_q8, s_q4;
+        const auto e_f16 = run(f16_path, &vr_f16, &s_f16);
+        const auto e_q8 = run(q8_path, &vr_q8, &s_q8);
+        const auto e_q8t = run(q8_twin, &vr_q8t, nullptr);
+        const auto e_q4 = run(q4_path, &vr_q4, &s_q4);
+        const auto e_q4t = run(q4_twin, nullptr, nullptr);
+        float ma_q8t = 0, ma_q4t = 0, ma_q8 = 0, ma_q4 = 0;
+        const double c_q8t = cosine(e_q8, e_q8t, &ma_q8t), c_q4t = cosine(e_q4, e_q4t, &ma_q4t);
+        const double c_q8 = cosine(e_q8, e_f16, &ma_q8), c_q4 = cosine(e_q4, e_f16, &ma_q4);
+        const bool sizes_ok = e_f16.size() == 24ULL * 256 && e_q8.size() == e_f16.size();
+        printf("[Test quant mmproj synth Q8_0 vs dequant twin] cos=%.7f max_abs=%.2e | vs F16 cos=%.6f | VRAM f16=%zu q8_0=%zu (%s) %s\n",
+               c_q8t, ma_q8t, c_q8, vr_f16, vr_q8, s_q8.c_str(),
+               pass_fail(sizes_ok && c_q8t > 0.99999 && c_q8 > 0.999 && vr_q8 < vr_f16 * 6 / 10 &&
+                         vr_q8t == vr_f16 && s_f16.find("weights=F16") != std::string::npos &&
+                         s_q8.find("weights=Q8_0") != std::string::npos));
+        printf("[Test quant mmproj synth mixed Q4_K/Q8_0/Q4_0/F16 vs dequant twin] cos=%.7f max_abs=%.2e | vs F16 cos=%.5f | VRAM q4=%zu (%s) %s\n",
+               c_q4t, ma_q4t, c_q4, vr_q4, s_q4.c_str(),
+               pass_fail(e_q4.size() == e_f16.size() && c_q4t > 0.99999 && c_q4 > 0.95 && vr_q4 < vr_q8 &&
+                         s_q4.find("weights=Q4_K/") != std::string::npos));
+
+        auto load_error = [&](const std::string& path) -> std::string {
+            try {
+                InklingVision v(path, 256);
+            } catch (const std::exception& ex) {
+                return ex.what();
+            }
+            return "";
+        };
+        write_synth_mmproj(bad_path, [&](const std::string& n) { return n == "mm.1.weight" ? QuantType::Q5_0 : f16_type(n); }, false);
+        const std::string err_q5 = load_error(bad_path);
+        write_synth_mmproj(bad_path, [&](const std::string& n) { return n == "v.patch_embd.weight" ? QuantType::Q8_0 : f16_type(n); },
+                           false, {8, 8, 3, 256});
+        const std::string err_blk = load_error(bad_path);
+        printf("[Test quant mmproj rejects Q5_0 / ne0=8 Q8_0 patch_embd] q5='%s' blk='%s' %s\n", err_q5.c_str(), err_blk.c_str(),
+               pass_fail(err_q5.find("Q5_0") != std::string::npos && err_q5.find("supported") != std::string::npos &&
+                         err_blk.find("block size") != std::string::npos));
+    }
+
+    // 9b. Real mmproj-F16.gguf vs a Q8_0 requantized copy: VRAM, embedding parity, warm encode latency
+    {
+        const char* vp = std::getenv("INKLING_TEST_MMPROJ");
+        const std::string f16_path = vp ? vp : "/home/ryota/models/Inkling-2-Mini/mmproj-F16.gguf";
+        if (!std::ifstream(f16_path).good()) {
+            printf("[Test real mmproj Q8_0 vs F16] SKIP (no file at %s)\n", f16_path.c_str());
+        } else {
+            const std::string q8_path = "/tmp/inkling_test_mmproj_real_q8_0_" + std::to_string(::getpid()) + ".gguf";
+            struct Cleanup {
+                std::string path;
+                ~Cleanup() { std::remove(path.c_str()); }
+            } cleanup{q8_path};
+            requantize_mmproj_q8_0(f16_path, q8_path);
+            InklingVision vf(f16_path, 2304);
+            InklingVision vq(q8_path, 2304);
+            const DecodedImage i640 = synth_test_image(640, 640), i1600 = synth_test_image(1600, 1200);
+            auto warm_ms = [](InklingVision& v, const DecodedImage& im) {
+                v.encode(im);
+                std::vector<double> t;
+                for (int r = 0; r < 5; ++r) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    v.encode(im);
+                    t.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                }
+                std::sort(t.begin(), t.end());
+                return t[2];
+            };
+            const auto ef = vf.encode(i640).embeds, eq = vq.encode(i640).embeds;
+            float mabs = 0.0f;
+            const double c = cosine(ef, eq, &mabs);
+            bool finite = ef.size() == 256ULL * 2304 && eq.size() == ef.size();
+            for (float x : eq) finite &= std::isfinite(x);
+            const double f640 = warm_ms(vf, i640), q640 = warm_ms(vq, i640);
+            const double f1600 = warm_ms(vf, i1600), q1600 = warm_ms(vq, i1600);
+            printf("[Test real mmproj Q8_0 vs F16] VRAM %.1f -> %.1f MiB (%s) | 640x640 cos=%.6f max_abs=%.4f | "
+                   "warm encode 640x640 f16=%.1fms q8_0=%.1fms, 1600x1200 f16=%.1fms q8_0=%.1fms %s\n",
+                   vf.vram_bytes() / 1048576.0, vq.vram_bytes() / 1048576.0, vq.config().summary().c_str(), c, mabs,
+                   f640, q640, f1600, q1600,
+                   pass_fail(finite && c > 0.999 && vq.vram_bytes() < vf.vram_bytes() * 6 / 10 && q640 < 2.0 * f640 + 5.0 &&
+                             q1600 < 2.0 * f1600 + 5.0));
         }
     }
 

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -34,9 +36,92 @@ uint16_t bf16_to_f16_bits(uint16_t b) {
     return __half_as_ushort(__float2half(f));
 }
 
-std::vector<float> tensor_to_f32(const GGUFTensorInfo* t) {
+int64_t tensor_ne(const GGUFTensorInfo* t) {
     int64_t ne = 1;
     for (uint32_t d = 0; d < t->n_dims; ++d) ne *= t->dims[d];
+    return ne;
+}
+
+bool is_float_type(QuantType t) {
+    return t == QuantType::F32 || t == QuantType::F16 || t == QuantType::BF16;
+}
+
+// Block formats that k_dequant_generic_to_f16 (src/kernels/gemm_prefill.cu) decodes. Any other type
+// (Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ2/IQ3, ...) falls through that kernel as all-zero weights, so it
+// has to be rejected at load instead of silently producing garbage embeddings.
+bool is_gpu_dequant_type(QuantType t) {
+    switch (t) {
+        case QuantType::Q8_0:
+        case QuantType::Q6_K:
+        case QuantType::Q5_K:
+        case QuantType::Q4_K:
+        case QuantType::Q4_0:
+        case QuantType::IQ4_NL:
+        case QuantType::IQ4_XS:
+        case QuantType::MXFP4:
+        case QuantType::NVFP4: return true;
+        default: return false;
+    }
+}
+
+constexpr const char* kSupportedTypes = "F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0, IQ4_NL, IQ4_XS, MXFP4, NVFP4";
+
+// Validates a quantized tensor viewed as rows of K elements and returns its byte size. Blocks run
+// along ne0, so a [ne0, ...] tensor is a valid [*, K] block matrix iff block | ne0 and ne0 | K.
+size_t check_quant_tensor(const GGUFTensorInfo* t, int64_t K) {
+    if (!is_gpu_dequant_type(t->type)) {
+        throw std::runtime_error("Unsupported mmproj tensor dtype for " + t->name + ": " +
+                                 quant_type_name(t->type) + " (supported: " + kSupportedTypes + ")");
+    }
+    const int64_t blk = static_cast<int64_t>(quant_block_size(t->type));
+    if (t->dims[0] % blk != 0 || K % t->dims[0] != 0) {
+        throw std::runtime_error("mmproj tensor " + t->name + " (" + quant_type_name(t->type) + ") row length " +
+                                 std::to_string(t->dims[0]) + " is not a multiple of its block size " +
+                                 std::to_string(blk));
+    }
+    const size_t bytes = static_cast<size_t>(tensor_ne(t) / blk) * quant_type_bytes(t->type);
+    if (t->n_bytes != 0 && t->n_bytes != bytes) {
+        throw std::runtime_error("mmproj tensor " + t->name + " byte size mismatch");
+    }
+    return bytes;
+}
+
+struct CudaFree {
+    void operator()(void* p) const { cudaFree(p); }
+};
+using DevPtr = std::unique_ptr<void, CudaFree>;
+
+DevPtr dev_alloc(size_t bytes) {
+    void* p = nullptr;
+    CUDA_CHECK(cudaMalloc(&p, bytes));
+    return DevPtr(p);
+}
+
+// Norm / bias / position tensors are tiny, so non-Q8_0 block types reuse the GPU dequant kernel rather
+// than a second host decoder per format.
+std::vector<float> dequant_tensor_on_gpu(const GGUFTensorInfo* t, cudaStream_t stream) {
+    const int64_t ne = tensor_ne(t);
+    const size_t bytes = check_quant_tensor(t, t->dims[0]);
+    DevPtr src = dev_alloc(bytes);
+    DevPtr dst = dev_alloc(static_cast<size_t>(ne) * sizeof(half));
+    CUDA_CHECK(cudaMemcpy(src.get(), t->data, bytes, cudaMemcpyHostToDevice));
+    PackedWeight w;
+    w.type = t->type;
+    w.K = t->dims[0];
+    w.M = ne / w.K;
+    w.data = src.get();
+    w.slice_bytes = bytes;
+    cuda::launch_dequantize_to_f16(w, 0, static_cast<half*>(dst.get()), stream);
+    std::vector<uint16_t> h(static_cast<size_t>(ne));
+    CUDA_CHECK(cudaMemcpyAsync(h.data(), dst.get(), h.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<float> out(h.size());
+    for (size_t i = 0; i < h.size(); ++i) out[i] = host_fp16_to_fp32(h[i]);
+    return out;
+}
+
+std::vector<float> tensor_to_f32(const GGUFTensorInfo* t, cudaStream_t stream) {
+    const int64_t ne = tensor_ne(t);
     std::vector<float> out(static_cast<size_t>(ne));
     if (t->type == QuantType::F32) {
         std::memcpy(out.data(), t->data, static_cast<size_t>(ne) * sizeof(float));
@@ -49,9 +134,14 @@ std::vector<float> tensor_to_f32(const GGUFTensorInfo* t) {
             uint32_t u = static_cast<uint32_t>(s[i]) << 16;
             std::memcpy(&out[i], &u, sizeof(float));
         }
+    } else if (t->type == QuantType::Q8_0) {
+        check_quant_tensor(t, t->dims[0]);
+        const block_q8_0* b = reinterpret_cast<const block_q8_0*>(t->data);
+        for (int64_t i = 0; i < ne; ++i) {
+            out[i] = host_fp16_to_fp32(b[i / 32].d) * static_cast<float>(b[i / 32].qs[i % 32]);
+        }
     } else {
-        throw std::runtime_error("Unsupported mmproj tensor dtype for " + t->name + ": " +
-                                 quant_type_name(t->type));
+        return dequant_tensor_on_gpu(t, stream);
     }
     return out;
 }
@@ -79,12 +169,6 @@ const GGUFTensorInfo* require_tensor(const GGUFFile& gguf, const std::string& na
     const GGUFTensorInfo* t = gguf.get_tensor(name);
     if (!t) throw std::runtime_error("mmproj missing required tensor: " + name);
     return t;
-}
-
-int64_t tensor_ne(const GGUFTensorInfo* t) {
-    int64_t ne = 1;
-    for (uint32_t d = 0; d < t->n_dims; ++d) ne *= t->dims[d];
-    return ne;
 }
 
 void gemm_f16_f32(cublasHandle_t handle,
@@ -155,7 +239,7 @@ std::string VisionConfig::summary() const {
     os << projector_type << " D=" << hidden_size << " L=" << num_layers
        << " H=" << num_heads << " patch=" << patch_size
        << " merge=" << spatial_merge_size << " grid=" << posemb_grid_size
-       << " -> proj=" << projection_dim;
+       << " -> proj=" << projection_dim << " weights=" << weight_types;
     return os.str();
 }
 
@@ -179,6 +263,21 @@ void InklingVision::ensure_scratch(size_t bytes) {
     }
     CUDA_CHECK(cudaMalloc(&d_scratch_, bytes));
     scratch_cap_ = bytes;
+}
+
+const half* InklingVision::matrix_f16(const VisionMatrix& w, half* dequant_f16) {
+    if (!w.quantized()) return w.f16;
+    int64_t row = 0;
+    for (const PackedWeight& part : w.parts) {
+        half* dst = dequant_f16 + row * w.K;
+        if (part.type == QuantType::Q8_0) {
+            cuda::launch_vision_dequant_q8_0_f16(part.data, dst, part.M * part.K / 32, stream_);
+        } else {
+            cuda::launch_dequantize_to_f16(part, 0, dst, stream_);
+        }
+        row += part.M;
+    }
+    return dequant_f16;
 }
 
 void InklingVision::release_oversized_scratch() {
@@ -271,20 +370,78 @@ InklingVision::InklingVision(const std::string& mmproj_path, int expected_text_d
             if (tensor_ne(t) != expect_ne) {
                 throw std::runtime_error("Unexpected element count for " + t->name);
             }
-            auto v = tensor_to_f32(t);
+            auto v = tensor_to_f32(t, stream_);
             float* d = reinterpret_cast<float*>(alloc_weight(v.size() * sizeof(float)));
             CUDA_CHECK(cudaMemcpy(d, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice));
             return d;
         };
 
-        auto upload_f16_mat = [&](const GGUFTensorInfo* t, int64_t expect_ne) -> half* {
-            if (tensor_ne(t) != expect_ne) {
-                throw std::runtime_error("Unexpected element count for " + t->name);
+        std::map<QuantType, int64_t> type_elems;
+
+        // Uploads tensors `ts` (each [M_each, K]) as one row-concatenated matrix [ts.size() * M_each, K].
+        // All-float inputs keep the plain FP16 path; a single shared block type is stored as one raw
+        // buffer; otherwise (e.g. Q/K/V quantized differently) each tensor becomes its own part.
+        auto upload_matrix = [&](const std::vector<const GGUFTensorInfo*>& ts, int64_t M_each, int64_t K) {
+            VisionMatrix w;
+            w.M = M_each * static_cast<int64_t>(ts.size());
+            w.K = K;
+            bool all_float = true, same_type = true;
+            for (const GGUFTensorInfo* t : ts) {
+                if (tensor_ne(t) != M_each * K) {
+                    throw std::runtime_error("Unexpected element count for " + t->name);
+                }
+                all_float &= is_float_type(t->type);
+                same_type &= t->type == ts[0]->type;
+                type_elems[t->type] += M_each * K;
             }
-            auto v = tensor_to_f16(t);
-            half* d = reinterpret_cast<half*>(alloc_weight(v.size() * sizeof(half)));
-            CUDA_CHECK(cudaMemcpy(d, v.data(), v.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
-            return d;
+            const int64_t mat_elems = M_each * K;
+            if (all_float) {
+                std::vector<uint16_t> h;
+                h.reserve(static_cast<size_t>(w.M * K));
+                for (const GGUFTensorInfo* t : ts) {
+                    auto v = tensor_to_f16(t);
+                    h.insert(h.end(), v.begin(), v.end());
+                }
+                half* d = reinterpret_cast<half*>(alloc_weight(h.size() * sizeof(half)));
+                CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                w.f16 = d;
+                return w;
+            }
+            auto upload_part = [&](QuantType type, int64_t rows, const std::vector<const GGUFTensorInfo*>& src) {
+                std::vector<size_t> sizes;
+                size_t total = 0;
+                for (const GGUFTensorInfo* t : src) {
+                    sizes.push_back(is_float_type(type) ? static_cast<size_t>(mat_elems) * sizeof(uint16_t)
+                                                        : check_quant_tensor(t, K));
+                    total += sizes.back();
+                }
+                void* d = alloc_weight(total);
+                size_t off = 0;
+                for (size_t i = 0; i < src.size(); ++i) {
+                    uint8_t* dst = static_cast<uint8_t*>(d) + off;
+                    if (is_float_type(type)) {
+                        auto v = tensor_to_f16(src[i]);
+                        CUDA_CHECK(cudaMemcpy(dst, v.data(), sizes[i], cudaMemcpyHostToDevice));
+                    } else {
+                        CUDA_CHECK(cudaMemcpy(dst, src[i]->data, sizes[i], cudaMemcpyHostToDevice));
+                    }
+                    off += sizes[i];
+                }
+                PackedWeight p;
+                p.type = is_float_type(type) ? QuantType::F16 : type;
+                p.K = K;
+                p.M = rows;
+                p.data = d;
+                p.slice_bytes = total;
+                w.parts.push_back(p);
+            };
+            if (same_type) {
+                upload_part(ts[0]->type, w.M, ts);
+            } else {
+                for (const GGUFTensorInfo* t : ts) upload_part(t->type, M_each, {t});
+            }
+            max_dequant_elems_ = std::max(max_dequant_elems_, w.M * K);
+            return w;
         };
 
         const int D = cfg_.hidden_size;
@@ -293,14 +450,14 @@ InklingVision::InklingVision(const std::string& mmproj_path, int expected_text_d
 
         // Patch embedding
         const GGUFTensorInfo* pe_t = require_tensor(gguf, "v.patch_embd.weight");
-        d_patch_embd_w_ = upload_f16_mat(pe_t, static_cast<int64_t>(D) * patch_elems);
+        patch_embd_w_ = upload_matrix({pe_t}, D, patch_elems);
 
         // Sum class_embd + class_position_embd once on host
         {
             const GGUFTensorInfo* ce = require_tensor(gguf, "v.class_embd");
             const GGUFTensorInfo* cpe = require_tensor(gguf, "v.class_position_embd.weight");
-            auto h_ce = tensor_to_f32(ce);
-            auto h_cpe = tensor_to_f32(cpe);
+            auto h_ce = tensor_to_f32(ce, stream_);
+            auto h_cpe = tensor_to_f32(cpe, stream_);
             if (static_cast<int>(h_ce.size()) != D || static_cast<int>(h_cpe.size()) != D) {
                 throw std::runtime_error("Unexpected class embedding dimensions");
             }
@@ -328,21 +485,9 @@ InklingVision::InklingVision(const std::string& mmproj_path, int expected_text_d
             if (auto* t = gguf.get_tensor(p + "ls2.weight")) lw.ls2 = upload_f32_vec(t, D);
 
             // Fuse Q, K, V matrices [3 * D, D] and biases [3 * D]
-            const int64_t qkv_mat_elems = static_cast<int64_t>(D) * D;
-            auto hq = tensor_to_f16(require_tensor(gguf, p + "attn_q.weight"));
-            auto hk = tensor_to_f16(require_tensor(gguf, p + "attn_k.weight"));
-            auto hv = tensor_to_f16(require_tensor(gguf, p + "attn_v.weight"));
-            if (static_cast<int64_t>(hq.size()) != qkv_mat_elems ||
-                static_cast<int64_t>(hk.size()) != qkv_mat_elems ||
-                static_cast<int64_t>(hv.size()) != qkv_mat_elems) {
-                throw std::runtime_error("Unexpected Q/K/V weight size at vision layer " + std::to_string(il));
-            }
-            std::vector<uint16_t> hqkv(3 * qkv_mat_elems);
-            std::memcpy(hqkv.data() + 0 * qkv_mat_elems, hq.data(), qkv_mat_elems * sizeof(uint16_t));
-            std::memcpy(hqkv.data() + 1 * qkv_mat_elems, hk.data(), qkv_mat_elems * sizeof(uint16_t));
-            std::memcpy(hqkv.data() + 2 * qkv_mat_elems, hv.data(), qkv_mat_elems * sizeof(uint16_t));
-            lw.wqkv = reinterpret_cast<half*>(alloc_weight(hqkv.size() * sizeof(half)));
-            CUDA_CHECK(cudaMemcpy(lw.wqkv, hqkv.data(), hqkv.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            lw.wqkv = upload_matrix({require_tensor(gguf, p + "attn_q.weight"),
+                                     require_tensor(gguf, p + "attn_k.weight"),
+                                     require_tensor(gguf, p + "attn_v.weight")}, D, D);
 
             auto* qb = gguf.get_tensor(p + "attn_q.bias");
             auto* kb = gguf.get_tensor(p + "attn_k.bias");
@@ -350,17 +495,17 @@ InklingVision::InklingVision(const std::string& mmproj_path, int expected_text_d
             if (qb || kb || vb) {
                 std::vector<float> bqkv(static_cast<size_t>(3) * D, 0.0f);
                 if (qb) {
-                    auto v = tensor_to_f32(qb);
+                    auto v = tensor_to_f32(qb, stream_);
                     if (static_cast<int>(v.size()) != D) throw std::runtime_error("bad attn_q.bias");
                     std::memcpy(bqkv.data() + 0 * D, v.data(), D * sizeof(float));
                 }
                 if (kb) {
-                    auto v = tensor_to_f32(kb);
+                    auto v = tensor_to_f32(kb, stream_);
                     if (static_cast<int>(v.size()) != D) throw std::runtime_error("bad attn_k.bias");
                     std::memcpy(bqkv.data() + 1 * D, v.data(), D * sizeof(float));
                 }
                 if (vb) {
-                    auto v = tensor_to_f32(vb);
+                    auto v = tensor_to_f32(vb, stream_);
                     if (static_cast<int>(v.size()) != D) throw std::runtime_error("bad attn_v.bias");
                     std::memcpy(bqkv.data() + 2 * D, v.data(), D * sizeof(float));
                 }
@@ -368,21 +513,30 @@ InklingVision::InklingVision(const std::string& mmproj_path, int expected_text_d
                 CUDA_CHECK(cudaMemcpy(lw.bqkv, bqkv.data(), bqkv.size() * sizeof(float), cudaMemcpyHostToDevice));
             }
 
-            lw.wout = upload_f16_mat(require_tensor(gguf, p + "attn_out.weight"), qkv_mat_elems);
+            lw.wout = upload_matrix({require_tensor(gguf, p + "attn_out.weight")}, D, D);
             if (auto* t = gguf.get_tensor(p + "attn_out.bias")) lw.bout = upload_f32_vec(t, D);
 
-            lw.w_up = upload_f16_mat(require_tensor(gguf, p + "ffn_up.weight"), static_cast<int64_t>(I) * D);
+            lw.w_up = upload_matrix({require_tensor(gguf, p + "ffn_up.weight")}, I, D);
             if (auto* t = gguf.get_tensor(p + "ffn_up.bias")) lw.b_up = upload_f32_vec(t, I);
 
-            lw.w_down = upload_f16_mat(require_tensor(gguf, p + "ffn_down.weight"), static_cast<int64_t>(D) * I);
+            lw.w_down = upload_matrix({require_tensor(gguf, p + "ffn_down.weight")}, D, I);
             if (auto* t = gguf.get_tensor(p + "ffn_down.bias")) lw.b_down = upload_f32_vec(t, D);
         }
 
-        d_mm1_w_ = upload_f16_mat(mm1_w, static_cast<int64_t>(cfg_.projection_hidden_dim) * merged_dim);
+        mm1_w_ = upload_matrix({mm1_w}, cfg_.projection_hidden_dim, merged_dim);
         if (auto* t = gguf.get_tensor("mm.1.bias")) d_mm1_b_ = upload_f32_vec(t, cfg_.projection_hidden_dim);
 
-        d_mm2_w_ = upload_f16_mat(mm2_w, static_cast<int64_t>(cfg_.projection_dim) * cfg_.projection_hidden_dim);
+        mm2_w_ = upload_matrix({mm2_w}, cfg_.projection_dim, cfg_.projection_hidden_dim);
         if (auto* t = gguf.get_tensor("mm.2.bias")) d_mm2_b_ = upload_f32_vec(t, cfg_.projection_dim);
+
+        std::vector<std::pair<int64_t, QuantType>> by_share;
+        for (const auto& [type, n] : type_elems) by_share.emplace_back(-n, type);
+        std::sort(by_share.begin(), by_share.end());
+        cfg_.weight_types.clear();
+        for (const auto& [neg_n, type] : by_share) {
+            if (!cfg_.weight_types.empty()) cfg_.weight_types += "/";
+            cfg_.weight_types += quant_type_name(type);
+        }
     } catch (...) {
         if (d_scratch_) cudaFree(d_scratch_);
         for (void* p : weight_allocs_) cudaFree(p);
@@ -459,6 +613,7 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
     const size_t off_ffn_act = reserve(static_cast<size_t>(std::max(n_seq * I, g.n_tokens * proj_hid)) * sizeof(half));
     const size_t off_merged = reserve(static_cast<size_t>(g.n_tokens) * merged_dim * sizeof(half));
     const size_t off_gemm_f16 = fp16_accum_ ? reserve(max_gemm_elems * sizeof(half)) : 0;
+    const size_t off_wdeq = max_dequant_elems_ > 0 ? reserve(static_cast<size_t>(max_dequant_elems_) * sizeof(half)) : 0;
 
     ensure_scratch(off);
     uint8_t* base = reinterpret_cast<uint8_t*>(d_scratch_);
@@ -476,6 +631,8 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
     half* d_ffn_act = reinterpret_cast<half*>(base + off_ffn_act);
     half* d_merged = reinterpret_cast<half*>(base + off_merged);
     half* d_gemm_f16 = fp16_accum_ ? reinterpret_cast<half*>(base + off_gemm_f16) : nullptr;
+    half* d_wdeq = max_dequant_elems_ > 0 ? reinterpret_cast<half*>(base + off_wdeq) : nullptr;
+    auto W = [&](const VisionMatrix& w) { return matrix_f16(w, d_wdeq); };
 
     EncodedImage out;
     out.rows = g.rows;
@@ -491,7 +648,7 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
                                    cudaMemcpyHostToDevice, stream_));
 
         // 1. Patch embedding into rows [1..n_patches] (keep FP32 accum for input projection precision)
-        gemm_f16_f32(cublas_, stream_, g.n_patches, D, patch_elems, d_patches, d_patch_embd_w_, d_hidden + D, nullptr);
+        gemm_f16_f32(cublas_, stream_, g.n_patches, D, patch_elems, d_patches, W(patch_embd_w_), d_hidden + D, nullptr);
 
         // 2. Write CLS token into row 0 & add bilinearly interpolated 2D position embeddings to patch rows
         cuda::launch_vision_add_pos_and_cls(d_hidden, d_cls_embd_, d_pos_embd_, cfg_.posemb_grid_size,
@@ -507,19 +664,19 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
 
             cuda::launch_vision_layernorm_f16(d_hidden, lw.ln1_w, lw.ln1_b, d_x_f16, n_seq, D,
                                               cfg_.layer_norm_eps, stream_);
-            gemm_f16_f32(cublas_, stream_, n_seq, 3 * D, D, d_x_f16, lw.wqkv, d_qkv, d_gemm_f16);
+            gemm_f16_f32(cublas_, stream_, n_seq, 3 * D, D, d_x_f16, W(lw.wqkv), d_qkv, d_gemm_f16);
             cuda::launch_vision_qkv_bias_rope2d_split(d_qkv, lw.bqkv, d_q, d_k, d_v, n_seq, g.wp,
                                                       cfg_.num_heads, cfg_.head_dim, cfg_.rope_theta, stream_);
             cuda::launch_vision_flash_attn_f16(d_q, d_k, d_v, d_attn_out, n_seq,
                                                cfg_.num_heads, cfg_.head_dim, stream_);
-            gemm_f16_f32(cublas_, stream_, n_seq, D, D, d_attn_out, lw.wout, d_proj, d_gemm_f16);
+            gemm_f16_f32(cublas_, stream_, n_seq, D, D, d_attn_out, W(lw.wout), d_proj, d_gemm_f16);
             cuda::launch_vision_residual_bias_layerscale(d_hidden, d_proj, lw.bout, lw.ls1, n_seq, D, stream_);
 
             cuda::launch_vision_layernorm_f16(d_hidden, lw.ln2_w, lw.ln2_b, d_x_f16, n_seq, D,
                                               cfg_.layer_norm_eps, stream_);
-            gemm_f16_f32(cublas_, stream_, n_seq, I, D, d_x_f16, lw.w_up, d_ffn_mid, d_gemm_f16);
+            gemm_f16_f32(cublas_, stream_, n_seq, I, D, d_x_f16, W(lw.w_up), d_ffn_mid, d_gemm_f16);
             cuda::launch_vision_bias_gelu_f16(d_ffn_mid, lw.b_up, d_ffn_act, n_seq, I, stream_);
-            gemm_f16_f32(cublas_, stream_, n_seq, D, I, d_ffn_act, lw.w_down, d_proj, d_gemm_f16);
+            gemm_f16_f32(cublas_, stream_, n_seq, D, I, d_ffn_act, W(lw.w_down), d_proj, d_gemm_f16);
             cuda::launch_vision_residual_bias_layerscale(d_hidden, d_proj, lw.b_down, lw.ls2, n_seq, D, stream_);
         }
 
@@ -528,9 +685,9 @@ EncodedImage InklingVision::encode(const DecodedImage& img) {
                                               cfg_.spatial_merge_size, D, stream_);
 
         // 6. Projector MLP: mm.1 -> GELU -> mm.2 -> [n_tokens, proj_dim] (keep FP32 accum for output precision)
-        gemm_f16_f32(cublas_, stream_, g.n_tokens, proj_hid, merged_dim, d_merged, d_mm1_w_, d_ffn_mid, nullptr);
+        gemm_f16_f32(cublas_, stream_, g.n_tokens, proj_hid, merged_dim, d_merged, W(mm1_w_), d_ffn_mid, nullptr);
         cuda::launch_vision_bias_gelu_f16(d_ffn_mid, d_mm1_b_, d_ffn_act, g.n_tokens, proj_hid, stream_);
-        gemm_f16_f32(cublas_, stream_, g.n_tokens, proj_dim, proj_hid, d_ffn_act, d_mm2_w_, d_proj, nullptr);
+        gemm_f16_f32(cublas_, stream_, g.n_tokens, proj_dim, proj_hid, d_ffn_act, W(mm2_w_), d_proj, nullptr);
         if (d_mm2_b_) {
             cuda::launch_vision_add_bias_f32(d_proj, d_mm2_b_, g.n_tokens, proj_dim, stream_);
         }

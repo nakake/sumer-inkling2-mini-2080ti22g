@@ -724,5 +724,35 @@ void launch_vision_add_bias_f32(float* y,
     CUDA_CHECK(cudaGetLastError());
 }
 
+// k_dequant_generic_to_f16 spends one thread (and one block lookup) per weight; the vision encoder
+// dequantizes every matrix on every encode, so Q8_0 gets a block-per-thread path with 16-byte stores.
+__global__ void k_vision_dequant_q8_0_f16(const uint16_t* __restrict__ src, half* __restrict__ dst, int64_t n_blocks) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_blocks) return;
+    const uint16_t* b = src + i * 17; // 34-byte block = 17 halfwords: d, then 32 int8 quants
+    const float d = __half2float(__ushort_as_half(__ldg(b)));
+    half2 o[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const uint16_t q = __ldg(b + 1 + j);
+        o[j] = __floats2half2_rn(d * static_cast<float>(static_cast<int8_t>(q & 0xFF)),
+                                 d * static_cast<float>(static_cast<int8_t>(q >> 8)));
+    }
+    int4* out = reinterpret_cast<int4*>(dst + i * 32);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[j] = reinterpret_cast<const int4*>(o)[j];
+}
+
+void launch_vision_dequant_q8_0_f16(const void* src, half* dst_f16, int64_t n_blocks, cudaStream_t stream) {
+    if (n_blocks <= 0) return;
+    if ((reinterpret_cast<uintptr_t>(src) & 1) != 0 || (reinterpret_cast<uintptr_t>(dst_f16) & 15) != 0) {
+        throw std::runtime_error("launch_vision_dequant_q8_0_f16: misaligned src/dst");
+    }
+    const int threads = 256;
+    k_vision_dequant_q8_0_f16<<<static_cast<unsigned int>((n_blocks + threads - 1) / threads), threads, 0, stream>>>(
+        static_cast<const uint16_t*>(src), dst_f16, n_blocks);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace cuda
 } // namespace inkling

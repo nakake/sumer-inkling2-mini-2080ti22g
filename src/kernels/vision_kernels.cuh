@@ -97,5 +97,9 @@ void launch_vision_add_bias_f32(float* y,
                                 int cols,
                                 cudaStream_t stream);
 
+// dst_f16[n_blocks * 32] = dequantized GGUF Q8_0 blocks (34-byte AoS, src 2-byte aligned, dst 16-byte
+// aligned). Bit-identical to the Q8_0 branch of launch_dequantize_to_f16, at one block per thread.
+void launch_vision_dequant_q8_0_f16(const void* src, half* dst_f16, int64_t n_blocks, cudaStream_t stream);
+
 } // namespace cuda
 } // namespace inkling

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "image_decode.hpp"
+#include "types.hpp"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -28,6 +29,9 @@ struct VisionConfig {
     float image_mean[3] = {0.5f, 0.5f, 0.5f};
     float image_std[3] = {0.5f, 0.5f, 0.5f};
     std::string projector_type = "inkling2v";
+    // GGUF dtypes of the GEMM matrices, largest element share first (e.g. "Q8_0/F16" when the
+    // quantizer left v.patch_embd.weight in F16 because its row length is not a block multiple).
+    std::string weight_types = "F16";
     std::string summary() const;
 };
 
@@ -41,7 +45,21 @@ struct EncodedImage {
     uint64_t hash1 = 0;
 };
 
-// Loads an Inkling 2 vision projector (`mmproj-F16.gguf`) onto the GPU and encodes RGB images
+// A vision GEMM weight W[M, K] (row-major, y = x W^T). F16 / F32 / BF16 GGUF tensors are uploaded
+// as FP16 into `f16` and fed to cuBLAS directly. Quantized tensors stay in their GGUF block layout
+// in `parts` (row-concatenated slices, each M_i x K) and are dequantized into a shared FP16 scratch
+// right before their GEMM, so VRAM holds only the quantized bytes.
+struct VisionMatrix {
+    int64_t M = 0;
+    int64_t K = 0;
+    const half* f16 = nullptr;
+    std::vector<PackedWeight> parts;
+
+    bool quantized() const { return f16 == nullptr; }
+};
+
+// Loads an Inkling 2 vision projector (`mmproj-*.gguf`: F16 / F32 / BF16, or quantized matrices such
+// as Q8_0 / Q6_K / Q5_K / Q4_K / Q4_0 / IQ4_NL / IQ4_XS / MXFP4 / NVFP4) onto the GPU and encodes RGB images
 // into text-model hidden embeddings (`[rows * cols, projection_dim]`). Thread-safe via internal mutex.
 class InklingVision {
 public:
@@ -72,16 +90,16 @@ private:
     struct Layer {
         float* ln1_w = nullptr;
         float* ln1_b = nullptr;
-        half* wqkv = nullptr;      // [3 * D, D] (Q, K, V concatenated)
+        VisionMatrix wqkv;         // [3 * D, D] (Q, K, V concatenated)
         float* bqkv = nullptr;     // [3 * D]
-        half* wout = nullptr;      // [D, D]
+        VisionMatrix wout;         // [D, D]
         float* bout = nullptr;     // [D]
         float* ls1 = nullptr;      // [D]
         float* ln2_w = nullptr;
         float* ln2_b = nullptr;
-        half* w_up = nullptr;      // [I, D]
+        VisionMatrix w_up;         // [I, D]
         float* b_up = nullptr;     // [I]
-        half* w_down = nullptr;    // [D, I]
+        VisionMatrix w_down;       // [D, I]
         float* b_down = nullptr;   // [D]
         float* ls2 = nullptr;      // [D]
     };
@@ -92,19 +110,21 @@ private:
     std::mutex mu_;
 
     // Uploaded weights
-    half* d_patch_embd_w_ = nullptr;  // [D, 3 * patch_size * patch_size]
+    VisionMatrix patch_embd_w_;       // [D, 3 * patch_size * patch_size]
     float* d_cls_embd_ = nullptr;     // class_embd + class_position_embd [D]
     float* d_pos_embd_ = nullptr;     // [grid * grid, D]
     float* d_pre_ln_w_ = nullptr;     // [D]
     float* d_pre_ln_b_ = nullptr;     // [D]
     std::vector<Layer> layers_;
-    half* d_mm1_w_ = nullptr;         // [proj_hidden, D * merge^2]
+    VisionMatrix mm1_w_;              // [proj_hidden, D * merge^2]
     float* d_mm1_b_ = nullptr;        // optional
-    half* d_mm2_w_ = nullptr;         // [proj_dim, proj_hidden]
+    VisionMatrix mm2_w_;              // [proj_dim, proj_hidden]
     float* d_mm2_b_ = nullptr;        // optional
 
     std::vector<void*> weight_allocs_;
     size_t weights_vram_bytes_ = 0;
+    // Largest quantized matrix (elements): size of the FP16 dequant slice in the encode scratch; 0 if none.
+    int64_t max_dequant_elems_ = 0;
 
     // Dynamic workspace (retained up to kRetainedScratchBytes)
     static constexpr size_t kRetainedScratchBytes = 64ULL * 1024 * 1024;
@@ -115,6 +135,8 @@ private:
     void* alloc_weight(size_t bytes);
     void ensure_scratch(size_t bytes);
     void release_oversized_scratch();
+    // Returns W as FP16 for cuBLAS: `f16` directly, or quantized parts dequantized into `dequant_f16`.
+    const half* matrix_f16(const VisionMatrix& w, half* dequant_f16);
 };
 
 } // namespace inkling
