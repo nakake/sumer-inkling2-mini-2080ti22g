@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <mutex>
 #include <string>
@@ -127,7 +128,20 @@ public:
     explicit PrefixCheckpointCache(int slots, ServerMetrics* metrics = nullptr)
         : slots_(std::max(0, slots)), metrics_(metrics) {}
     int slots() const { return slots_; }
-    size_t size() const { return entries_.size(); }
+
+    // Prompt prefixes to checkpoint once prefilled (increasing; empty without slots), then records the prompt so a
+    // later request sharing its prefix places a checkpoint there. has_checkpoint is the owner's own lookup: the
+    // batch scheduler's paged prefixes live on the GPU, not in this cache.
+    std::vector<int> plan_checkpoints(const PromptInput& pi, int restored_len,
+                                      const std::function<bool(int)>& has_checkpoint) {
+        if (slots_ <= 0) return {};
+        std::vector<int> targets =
+            plan_prefix_checkpoints(static_cast<int>(pi.tokens.size()), restored_len, longest_recent_match(pi),
+                                    kMinCheckpointTokens, pi.image_tags, has_checkpoint);
+        limit_checkpoints_to_slots(targets, slots_);
+        record_recent(pi);
+        return targets;
+    }
 
     // Longest checkpoint that is a strict prefix of the prompt (at least one token is always prefilled, which
     // yields the first-token logits). Moves it to the front (most recently used).
@@ -176,6 +190,7 @@ public:
     void record_recent(const PromptInput& pi) { recent_.record(pi.tokens, pi.image_tags); }
 
 private:
+    static constexpr int kMinCheckpointTokens = 16;
     // Host RAM bound across all checkpoints (a 16k-token checkpoint is ~0.7 GB: full layers keep every position).
     static constexpr size_t kMaxBytes = size_t(3) << 30;
     int slots_;

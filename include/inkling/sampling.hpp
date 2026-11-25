@@ -15,7 +15,7 @@ struct SparseDist {
     int32_t sample(double u) const; // u in [0, 1)
 };
 
-// Target distribution of one logits row with sample_host semantics (server.cpp): top_k -> tempered softmax ->
+// Target distribution of one logits row with sample_host semantics (openai_api.cpp): top_k -> tempered softmax ->
 // min_p (relative to the top token) -> top_p (cumulative over the score-sorted list, mass relative to the top_k
 // set) -> renormalize. temperature <= 0 gives the argmax as a point mass.
 void build_target_dist(const float* logits, int n_vocab, const SamplerParams& sp, SparseDist& out);

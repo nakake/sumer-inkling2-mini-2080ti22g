@@ -31,8 +31,6 @@ public:
                   const std::function<EmitAction(int32_t, const TokenLogprob*)>& emit);
 
 private:
-    static constexpr int kMinCheckpointTokens = 16;
-
     static std::vector<ImageSpanTag> tags_before(const std::vector<ImageSpanTag>& tags, int n);
 
     // A failed checkpoint (e.g. no pinned host memory left) only costs the reuse, never the request.

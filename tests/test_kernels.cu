@@ -140,7 +140,7 @@ static std::vector<T> dev_download(const T* d, size_t n) {
     return h;
 }
 
-// sample_host (server.cpp) reference with a full sort, for build_target_dist
+// sample_host (openai_api.cpp) reference with a full sort, for build_target_dist
 static void ref_target_dist(const std::vector<float>& logits, const SamplerParams& p, std::vector<int32_t>& ids,
                             std::vector<double>& probs) {
     const int32_t n = static_cast<int32_t>(logits.size());

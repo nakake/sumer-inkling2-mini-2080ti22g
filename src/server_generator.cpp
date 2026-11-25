@@ -58,13 +58,7 @@ GenResult Generator::run(const PromptInput& pi, const GenParams& gp,
     const int L = static_cast<int>(prompt.size());
     const PrefixCheckpoint* cp = cache_.find(pi);
     const int restored = cp ? static_cast<int>(cp->tokens.size()) : 0;
-    std::vector<int> targets;
-    if (cache_.slots() > 0) {
-        targets = plan_prefix_checkpoints(L, restored, cache_.longest_recent_match(pi), kMinCheckpointTokens,
-                                          pi.image_tags, [&](int n) { return cache_.has(pi, n); });
-        limit_checkpoints_to_slots(targets, cache_.slots());
-        cache_.record_recent(pi);
-    }
+    const std::vector<int> targets = cache_.plan_checkpoints(pi, restored, [&](int n) { return cache_.has(pi, n); });
     const int split_k = !targets.empty() && targets.front() < L ? targets.front() : 0;
     const bool keep_full = !targets.empty() && targets.back() == L;
     std::vector<float> draft_extra;

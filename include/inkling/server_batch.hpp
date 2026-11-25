@@ -81,7 +81,6 @@ private:
         std::atomic<bool> cancel{false};
     };
     using JobPtr = std::shared_ptr<Job>;
-    static constexpr int kMinCheckpointTokens = 16;
     static constexpr uint64_t kSeedStride = 1315423911ULL; // same per-step seed schedule as Generator / CLI
 
     void push_token(Job& j, int32_t t, std::optional<TokenLogprob> lp);

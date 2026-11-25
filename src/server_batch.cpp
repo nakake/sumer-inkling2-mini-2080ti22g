@@ -206,13 +206,7 @@ void BatchScheduler::admit(const JobPtr& j) {
         j->restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     j->prefilled = j->cached;
-    if (cache_.slots() > 0) {
-        j->keep_lens = plan_prefix_checkpoints(static_cast<int>(j->pi.tokens.size()), j->cached,
-                                               cache_.longest_recent_match(j->pi), kMinCheckpointTokens,
-                                               j->pi.image_tags, [&](int n) { return has_prefix(j->pi, n); });
-        limit_checkpoints_to_slots(j->keep_lens, cache_.slots());
-        cache_.record_recent(j->pi);
-    }
+    j->keep_lens = cache_.plan_checkpoints(j->pi, j->cached, [&](int n) { return has_prefix(j->pi, n); });
     if (!j->pi.images.empty()) {
         if (!vision_) throw std::runtime_error("vision encoder is not loaded");
         j->encoded_images.resize(j->pi.images.size());
