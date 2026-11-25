@@ -97,7 +97,7 @@ DSpark 関連オプション:
 | `--draft-n <int>` | 3 | 1 ブロックの最大ドラフト数 |
 | `--draft-adaptive` / `--no-draft-adaptive` | on | 確信度による打ち切り＋通常デコードへの退避 |
 | `--draft-conf <float>` | 0.45 | 確信度の累積積がこの値以上のスロットまで検証 |
-| `--draft-probe <int>` | 8 | 退避中、何ステップ毎に投機を試すか（0 で退避しない） |
+| `--draft-probe <int>` | 8 | 退避中、何ステップ毎に投機を試すか（0 で退避しない。退避は実測速度で決まるので、同じ `--seed` の出力を実行ごとに揃えたいときは 0） |
 | `--dspark-rescore <int>` | 0 | `>0`: Markov 補正を基底ロジット上位 K 候補だけで評価（近似。D≥2 で受理率が約 9 割に低下） |
 | `--dspark-no-lowrank` | — | rescore 0 時、低ランク `P` ではなく LM ヘッドをスロット毎に再計算 |
 | `--dspark-rows <block\|d1>` | block | ノイズブロック行数（`d1` = D+1 行。EN で受理率 −5% のため既定は学習時の 8 行） |

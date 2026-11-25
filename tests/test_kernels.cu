@@ -3345,13 +3345,21 @@ static void test_dspark_graph_on_off(const RealModel& m, InklingEngine& eng) {
     }
 }
 
+// The speed gate falls back on wall-clock rates, so with it on the step counts (and, at temp > 0, the sampled
+// tokens) change from run to run. Only the json_schema greedy parity test keeps it on, to cover the fallback.
+static DSparkOptions dspark_without_speed_gate() {
+    DSparkOptions o;
+    o.probe_interval = 0;
+    return o;
+}
+
 // (e) DSpark with host rows (server_generator.cpp Generator::run): penalties, logprobs and a json_schema TokenPolicy
 //     run speculatively; greedy output must equal the plain decode loop token for token.
 static void test_dspark_host_rows(const RealModel& m, InklingEngine& eng) {
     const InklingTokenizer& mt = m.mt;
     const std::string& draft_path = m.draft_path;
     if (std::ifstream(draft_path).good()) {
-        DSparkDraft dsp(draft_path, eng, DSparkOptions{});
+        DSparkDraft dsp(draft_path, eng, dspark_without_speed_gate());
         const ChatTokenIds cids = ChatTokenIds::from(mt);
         struct PolicyRowsT final : SpecRowPolicy { // = server_common.hpp PolicyRows
             const GenParams& gp;
@@ -3487,22 +3495,23 @@ static void test_dspark_host_rows(const RealModel& m, InklingEngine& eng) {
                    "steps=%lld accepted=%lld/%lld %s\n", ref.toks.size(), (int)(ref.toks == sp.toks), (int)ids_ok, d,
                    (long long)sp.st.steps, (long long)sp.st.accepted, (long long)sp.st.drafted, pass_fail(ok));
         }
-        // json_schema TokenPolicy (thinking + JSON content), greedy
+        // json_schema TokenPolicy (thinking + JSON content), greedy, with the speed gate on
         const int n_json = 384;
         {
+            dsp.set_options(DSparkOptions{});
             const std::string body = "{" + user + R"(,"temperature":0,"reasoning_effort":0.5,)" + kSchema + "}";
             ChatRequest a = chat(body), b = chat(body);
             const auto pr = prompt_of(a);
             const Run ref = run(pr, a.gp, false, n_json), sp = run(pr, b.gp, true, n_json);
+            dsp.set_options(dspark_without_speed_gate());
             const std::string ca = json_content(ref.toks), cb = json_content(sp.toks);
             const bool va = json_ok(a, ca), vb = json_ok(b, cb);
             const bool thought = std::find(sp.toks.begin(), sp.toks.end(), cids.thinking) != sp.toks.end();
             const bool ok = ref.toks == sp.toks && va && vb && sp.st.accepted > 0;
             printf("[Test DSpark json_schema greedy parity (effort 0.5, %zu/%zu tokens, thinking=%d)] identical=%d "
-                   "(prefix %zu) valid_json plain=%d spec=%d masked_steps=%d steps=%lld accepted=%lld/%lld %s\n  %s\n",
+                   "(prefix %zu) valid_json plain=%d spec=%d masked_steps=%d %s\n  %s\n",
                    ref.toks.size(), sp.toks.size(), (int)thought, (int)(ref.toks == sp.toks), same_prefix(ref.toks, sp.toks),
-                   (int)va, (int)vb, b.gp.policy->masked_steps(), (long long)sp.st.steps, (long long)sp.st.accepted,
-                   (long long)sp.st.drafted, pass_fail(ok), cb.c_str());
+                   (int)va, (int)vb, b.gp.policy->masked_steps(), pass_fail(ok), cb.c_str());
         }
         // combined: json_schema + presence penalty + logprobs, temperature 0.7
         {
@@ -4113,7 +4122,7 @@ static void test_dspark_paged_multislot(const RealModel& m) {
             eo.paged_kv = true;
             eo.kv_pool_mb = 384;
             InklingEngine e(mw, eo);
-            DSparkDraft dsp(draft_path, e, DSparkOptions{});
+            DSparkDraft dsp(draft_path, e, dspark_without_speed_gate());
             e.set_chunk_callback([&](int pos0, int n) { dsp.inject(pos0, 0, n); });
             std::vector<float> lg;
             e.prefill(pa, &lg);
@@ -4155,7 +4164,7 @@ static void test_dspark_paged_multislot(const RealModel& m) {
             eo.kv_pool_mb = 512;
             eo.enable_speculative = true;
             InklingEngine e(mw, eo);
-            DSparkDraft dsp(draft_path, e, DSparkOptions{});
+            DSparkDraft dsp(draft_path, e, dspark_without_speed_gate());
             std::vector<float> lg;
             e.prefill_slot(0, pb, &lg);
             std::vector<int32_t> got_b{argmax(lg)};
@@ -4218,7 +4227,7 @@ static void test_dspark_paged_multislot(const RealModel& m) {
             eo.max_batch = 4;
             eo.enable_speculative = true;
             InklingEngine e(mw, eo);
-            DSparkDraft dsp(draft_path, e, DSparkOptions{});
+            DSparkDraft dsp(draft_path, e, dspark_without_speed_gate());
             std::vector<float> lg;
             e.prefill_slot(0, pb, nullptr);
             for (int p = 0; p < static_cast<int>(pa.size());) {

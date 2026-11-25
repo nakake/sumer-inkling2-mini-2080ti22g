@@ -49,7 +49,8 @@ struct DSparkOptions {
     bool use_graph = true;    // CUDA Graphs for draft() and small inject()
     bool adaptive = true;     // verify only the confident prefix; fall back to plain decode when drafting loses
     float conf_threshold = 0.45f; // keep slot i while prod_{j<=i} conf_j >= threshold
-    int probe_interval = 8;   // plain-decode steps between drafting probes while drafting is not paying off
+    int probe_interval = 8;   // plain-decode steps between drafting probes while drafting is not paying off; 0 never
+                              // falls back (the fallback reads wall-clock rates; 0 keeps timing out of the token stream)
 };
 
 // Draft output for one block: tokens[i] (argmax, or a sample from q_i when temperature > 0), conf[i] = max q_i,
