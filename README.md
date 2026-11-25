@@ -273,3 +273,11 @@ python3 tools/hf_to_inkling_gguf.py /path/to/hf_checkpoint \
 - `tests/`: `test_kernels.cu`, `test_server_api.cpp`, `test_paths.hpp`（テストが読むモデルのパス）, `test_paged_kv.hpp`, `test_server_auth.hpp`, `test_server_metrics.hpp`, `test_logprobs.hpp`, `test_prefix_plan.hpp`, `test_exif_orientation.hpp`, `test_image_resize.hpp`, `test_image_fetch.hpp`, `test_json_grammar_ext.hpp`, `test_stbi_guard.hpp`, `test_hf_to_inkling_gguf.py`, `lsan_cuda.supp`（ASan ビルドで NVIDIA ドライバ内部のリーク報告を抑制）
 - `third_party/`: `stb_image.h`
 - `tools/`: `hf_to_inkling_gguf.py`, `verify_multimodal_llama_cpp.py`
+
+---
+
+## ライセンス
+
+Copyright 2026 nakake
+
+[Apache License 2.0](LICENSE) で提供します。同梱の `third_party/stb_image.h` は MIT License とパブリックドメインのデュアルライセンスで、条文は同ファイルの末尾にあります。
