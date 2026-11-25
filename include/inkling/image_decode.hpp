@@ -56,6 +56,12 @@ DecodedImage load_image_file(const std::string& path);
 
 VisionGrid compute_vision_grid(int width, int height, int patch_size = 20, int merge_size = 2);
 
+// Shrinks img in place to the largest aspect-preserving size whose ViT grid fits max_patches, using an exact
+// area-average (box) filter, and recomputes hash0/hash1. Returns false without touching img when it already fits.
+// Throws std::runtime_error on a non-positive size/patch/merge, an rgb buffer that is not width*height*3, or
+// max_patches < merge_size^2 (no image could fit).
+bool downscale_image_to_max_patches(DecodedImage& img, int max_patches, int patch_size = 20, int merge_size = 2);
+
 // Implements Inkling2ImageProcessor preprocessing on the decoded RGB image:
 //   - Pads right and bottom to (hp * patch_size, wp * patch_size) with -1.0 on the [0, 255] scale
 //   - Rescales by 1/255 and normalizes (x - mean[c]) / std[c]

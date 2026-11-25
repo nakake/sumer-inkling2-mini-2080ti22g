@@ -1449,6 +1449,7 @@ Reply handle_chat(ServerCtx& ctx, const Json& req, int fd, bool keep_alive, bool
         try {
             for (const auto& bytes : cr.images) {
                 DecodedImage img = decode_image_bytes(bytes.data(), bytes.size());
+                ctx.vision->fit_image_to_limits(img);
                 ctx.vision->validate_image_size(img.width, img.height);
                 counts.push_back(ctx.vision->estimate_tokens(img.width, img.height));
                 pi.images.push_back(std::move(img));

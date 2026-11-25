@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace inkling {
@@ -476,6 +477,124 @@ VisionGrid compute_vision_grid(int width, int height, int patch_size, int merge_
     g.wp = g.cols * merge_size;
     g.n_patches = g.hp * g.wp;
     return g;
+}
+
+namespace {
+
+// Pixel i of an n-pixel axis covers [i * m, (i + 1) * m) and pixel o of the m-pixel axis covers [o * n, (o + 1) * n)
+// in units of 1 / (n * m), so overlaps are exact integers and the area filter has no floating boundary drift.
+struct AxisTaps {
+    std::vector<int> begin; // [dst + 1] offsets into src / weight
+    std::vector<int> src;
+    std::vector<float> weight;
+};
+
+AxisTaps make_area_taps(int src_n, int dst_n) {
+    AxisTaps t;
+    t.begin.reserve(static_cast<size_t>(dst_n) + 1);
+    const int64_t n = src_n;
+    const int64_t m = dst_n;
+    for (int64_t o = 0; o < m; ++o) {
+        t.begin.push_back(static_cast<int>(t.src.size()));
+        const int64_t lo = o * n;
+        const int64_t hi = (o + 1) * n;
+        for (int64_t i = lo / m; i * m < hi; ++i) {
+            const int64_t ov = std::min(hi, (i + 1) * m) - std::max(lo, i * m);
+            if (ov <= 0) continue;
+            t.src.push_back(static_cast<int>(i));
+            t.weight.push_back(static_cast<float>(static_cast<double>(ov) / static_cast<double>(n)));
+        }
+    }
+    t.begin.push_back(static_cast<int>(t.src.size()));
+    return t;
+}
+
+// Separable area-average resample (PIL BOX / OpenCV INTER_AREA). Horizontal-filtered source rows are produced on
+// demand and the last one is cached, because a source row straddling two output rows is read by both.
+std::vector<uint8_t> resample_area(const std::vector<uint8_t>& src, int sw, int sh, int dw, int dh) {
+    const AxisTaps tx = make_area_taps(sw, dw);
+    const AxisTaps ty = make_area_taps(sh, dh);
+    std::vector<uint8_t> dst(static_cast<size_t>(dw) * dh * 3);
+    std::vector<float> hrow(static_cast<size_t>(dw) * 3);
+    std::vector<float> acc(static_cast<size_t>(dw) * 3);
+    int cached = -1;
+    auto filter_row = [&](int sy) {
+        if (sy == cached) return;
+        const uint8_t* row = src.data() + static_cast<size_t>(sy) * sw * 3;
+        for (int dx = 0; dx < dw; ++dx) {
+            float r = 0.f, g = 0.f, b = 0.f;
+            for (int k = tx.begin[dx]; k < tx.begin[dx + 1]; ++k) {
+                const uint8_t* p = row + static_cast<size_t>(tx.src[k]) * 3;
+                const float w = tx.weight[k];
+                r += w * p[0];
+                g += w * p[1];
+                b += w * p[2];
+            }
+            hrow[dx * 3 + 0] = r;
+            hrow[dx * 3 + 1] = g;
+            hrow[dx * 3 + 2] = b;
+        }
+        cached = sy;
+    };
+    for (int dy = 0; dy < dh; ++dy) {
+        std::fill(acc.begin(), acc.end(), 0.f);
+        for (int k = ty.begin[dy]; k < ty.begin[dy + 1]; ++k) {
+            filter_row(ty.src[k]);
+            const float w = ty.weight[k];
+            for (size_t i = 0; i < acc.size(); ++i) acc[i] += w * hrow[i];
+        }
+        uint8_t* out = dst.data() + static_cast<size_t>(dy) * dw * 3;
+        for (size_t i = 0; i < acc.size(); ++i) {
+            out[i] = static_cast<uint8_t>(std::clamp(std::lround(acc[i]), 0L, 255L));
+        }
+    }
+    return dst;
+}
+
+} // namespace
+
+bool downscale_image_to_max_patches(DecodedImage& img, int max_patches, int patch_size, int merge_size) {
+    if (img.width <= 0 || img.height <= 0 || patch_size <= 0 || merge_size <= 0) {
+        throw std::runtime_error("downscale_image_to_max_patches: invalid non-positive parameter");
+    }
+    if (img.rgb.size() != static_cast<size_t>(img.width) * img.height * 3) {
+        throw std::runtime_error("downscale_image_to_max_patches: rgb buffer size does not match width x height x 3");
+    }
+    if (max_patches < merge_size * merge_size) {
+        throw std::runtime_error("downscale_image_to_max_patches: max_patches is below one merged token (merge_size^2)");
+    }
+    if (compute_vision_grid(img.width, img.height, patch_size, merge_size).n_patches <= max_patches) return false;
+
+    // n_patches is monotone in s (lround and ceil both are), so bisection converges on the largest valid scale;
+    // per-axis ceil() jumps make a closed-form sqrt(max / n) estimate overshoot or leave a whole row of tokens unused.
+    auto dims_at = [&](double s) {
+        return std::pair<int, int>{std::max(1, static_cast<int>(std::lround(img.width * s))),
+                                   std::max(1, static_cast<int>(std::lround(img.height * s)))};
+    };
+    auto fits = [&](const std::pair<int, int>& d) {
+        return compute_vision_grid(d.first, d.second, patch_size, merge_size).n_patches <= max_patches;
+    };
+    double lo = 0.0, hi = 1.0;
+    for (int it = 0; it < 48; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (fits(dims_at(mid))) lo = mid;
+        else hi = mid;
+    }
+    std::pair<int, int> d = dims_at(lo);
+    // 1x1 is always one merged token <= max_patches, so this terminates; it only fires if lo landed on a
+    // rounding edge that does not fit.
+    while (!fits(d)) {
+        d.first = std::max(1, d.first - 1);
+        d.second = std::max(1, d.second - 1);
+    }
+    d.first = std::min(d.first, img.width);
+    d.second = std::min(d.second, img.height);
+
+    img.rgb = resample_area(img.rgb, img.width, img.height, d.first, d.second);
+    img.width = d.first;
+    img.height = d.second;
+    compute_image_hash(img);
+    return true;
 }
 
 std::vector<uint16_t> extract_vision_patches_f16(const DecodedImage& img,

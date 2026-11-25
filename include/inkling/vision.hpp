@@ -62,6 +62,8 @@ public:
     // Throws std::runtime_error if width/height produces more than kMaxPatches ViT patches.
     void validate_image_size(int width, int height) const;
     int estimate_tokens(int width, int height) const;
+    // Downscales img (aspect-preserving, area filter) so it fits kMaxPatches; returns whether it was resized.
+    bool fit_image_to_limits(DecodedImage& img) const;
 
     // Runs image patchification, ViT + 2D RoPE + 2x2 merge + MLP projector on GPU.
     EncodedImage encode(const DecodedImage& img);

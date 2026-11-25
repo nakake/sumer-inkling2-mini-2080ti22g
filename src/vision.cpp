@@ -410,6 +410,10 @@ void InklingVision::validate_image_size(int width, int height) const {
     }
 }
 
+bool InklingVision::fit_image_to_limits(DecodedImage& img) const {
+    return downscale_image_to_max_patches(img, kMaxPatches, cfg_.patch_size, cfg_.spatial_merge_size);
+}
+
 int InklingVision::estimate_tokens(int width, int height) const {
     return compute_vision_grid(width, height, cfg_.patch_size, cfg_.spatial_merge_size).n_tokens;
 }

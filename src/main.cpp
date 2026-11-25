@@ -646,6 +646,11 @@ int main(int argc, char** argv) {
             enc_imgs.reserve(args.images.size());
             for (size_t i = 0; i < args.images.size(); ++i) {
                 DecodedImage di = load_image_file(args.images[i]);
+                const int orig_w = di.width, orig_h = di.height;
+                if (vision->fit_image_to_limits(di) && !args.quiet) {
+                    std::printf("[Vision] image #%zu resized %dx%d -> %dx%d to fit %d ViT patches\n",
+                                i, orig_w, orig_h, di.width, di.height, InklingVision::kMaxPatches);
+                }
                 auto te0 = std::chrono::steady_clock::now();
                 EncodedImage ei = vision->encode(di);
                 double ems = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();

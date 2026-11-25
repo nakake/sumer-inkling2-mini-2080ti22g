@@ -13,6 +13,7 @@
 #include "inkling/server_metrics.hpp"
 #include "inkling/tokenizer.hpp"
 #include "test_exif_orientation.hpp"
+#include "test_image_resize.hpp"
 #include "test_logprobs.hpp"
 #include "test_paged_kv.hpp"
 #include "test_prefix_plan.hpp"
@@ -1049,6 +1050,7 @@ int main(int argc, char** argv) {
     test_vision_api_and_image_decode(tok);
     std::printf("[jpeg exif orientation]\n");
     test_exif_orientation(check);
+    test_image_resize(check);
     test_server_auth(check);
     test_server_metrics(check);
     test_logprobs(tok, check);
