@@ -14,6 +14,7 @@
 #include "inkling/tokenizer.hpp"
 #include "test_exif_orientation.hpp"
 #include "test_image_resize.hpp"
+#include "test_json_grammar_ext.hpp"
 #include "test_logprobs.hpp"
 #include "test_paged_kv.hpp"
 #include "test_prefix_plan.hpp"
@@ -1045,6 +1046,7 @@ int main(int argc, char** argv) {
     test_numeric_validation();
     test_json_strings();
     test_grammar_schema_edges(tok);
+    test_json_grammar_ext(tok, check);
     test_http_framing();
     test_chunked_trailers();
     test_vision_api_and_image_decode(tok);
