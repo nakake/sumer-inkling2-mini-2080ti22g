@@ -116,6 +116,3 @@ target_link_libraries(inkling-engine PRIVATE inkling_base)
 # The speculative sampler exps the whole vocabulary per verified row; let the compiler vectorize it
 # (sampling.cpp avoids infinities, so -ffast-math is safe there).
 set_source_files_properties(src/sampling.cpp PROPERTIES COMPILE_OPTIONS "-ffast-math;-march=native")
-# stb_image checks its decoder invariants with assert() while decoding client-supplied images. Release defines
-# NDEBUG; keep those checks as the build had them before it had a build type.
-set_source_files_properties(src/stb_image_impl.cpp PROPERTIES COMPILE_OPTIONS "-UNDEBUG")

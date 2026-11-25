@@ -22,6 +22,7 @@
 #include "test_prefix_plan.hpp"
 #include "test_server_auth.hpp"
 #include "test_server_metrics.hpp"
+#include "test_stbi_guard.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -1119,6 +1120,7 @@ int main(int argc, char** argv) {
     std::printf("[jpeg exif orientation]\n");
     test_exif_orientation(check);
     test_image_resize(check);
+    test_stbi_guard(check);
     with_tok("image fetch", [](const InklingTokenizer& tok) { test_image_fetch(tok, check); });
     test_server_auth(check);
     test_server_metrics(check);

@@ -1,4 +1,5 @@
 #include "inkling/image_decode.hpp"
+#include "inkling/stb_image_guard.hpp"
 
 #include "stb_image.h"
 
@@ -419,14 +420,17 @@ DecodedImage decode_image_bytes(const uint8_t* data, size_t size) {
     }
 
     int w = 0, h = 0, comp = 0;
-    if (!stbi_info_from_memory(data, static_cast<int>(size), &w, &h, &comp)) {
+    int info_ok = 0;
+    run_stbi_call([&] { info_ok = stbi_info_from_memory(data, static_cast<int>(size), &w, &h, &comp); });
+    if (!info_ok) {
         const char* reason = stbi_failure_reason();
         throw std::runtime_error(std::string("unsupported or corrupt image: ") + (reason ? reason : "unknown error"));
     }
     validate_dimensions(w, h);
 
     int lw = 0, lh = 0, lcomp = 0;
-    unsigned char* rgba = stbi_load_from_memory(data, static_cast<int>(size), &lw, &lh, &lcomp, 4);
+    unsigned char* rgba = nullptr;
+    run_stbi_call([&] { rgba = stbi_load_from_memory(data, static_cast<int>(size), &lw, &lh, &lcomp, 4); });
     if (!rgba) {
         const char* reason = stbi_failure_reason();
         throw std::runtime_error(std::string("failed to decode image: ") + (reason ? reason : "unknown error"));
