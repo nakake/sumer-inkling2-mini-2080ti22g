@@ -614,22 +614,236 @@ const DraftBlock& DSparkDraft::draft_block(int32_t anchor, int anchor_pos, const
 
 namespace {
 
-// EWMA of tokens per millisecond; samples above `outlier_ms` (graph captures, host hiccups) are dropped.
 constexpr int kProbeSteps = 4;
 constexpr double kGateMargin = 0.9;
 
-struct RateEwma {
-    double rate = 0.0;
-    int n = 0;
-    void add(double tokens, double ms) {
-        if (ms <= 0.0 || ms > 60.0) return;
-        const double r = tokens / ms;
-        rate = n == 0 ? r : 0.7 * rate + 0.3 * r;
-        ++n;
-    }
-};
-
 } // namespace
+
+// EWMA of tokens per millisecond; samples above 60 ms (graph captures, host hiccups) are dropped.
+void SpecSession::Rate::add(double tokens, double ms) {
+    if (ms <= 0.0 || ms > 60.0) return;
+    const double r = tokens / ms;
+    rate = n == 0 ? r : 0.7 * rate + 0.3 * r;
+    ++n;
+}
+
+SpecSession::SpecSession(InklingEngine& eng, DSparkDraft& dsp, int slot, const SamplerParams& sp, const SpecOptions& opts)
+    : eng_(eng), dsp_(dsp), slot_(slot), sp_(sp), dec_sp_(sp), opts_(opts),
+      rng_(sp.seed ^ 0x2545F4914F6CDD1DULL), probe_left_(kProbeSteps) {
+    if (slot < 0 || slot >= eng.max_batch()) throw std::runtime_error("SpecSession: slot out of range");
+    if (eng.max_batch() == 1 && slot != 0) throw std::runtime_error("SpecSession: single-sequence engine has only slot 0");
+    greedy_ = sp.temperature <= 0.0f;
+    nv_ = eng.config().n_vocab_unpadded;
+    // Host rows: the verify rows come back to the host and are processed one by one in commit order (row i
+    // depends on the tokens committed before it). Without these the GPU argmax / plain rejection path is kept.
+    pen_ = !opts.policy && (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
+    want_lp_ = opts.top_logprobs >= 0;
+    host_rows_ = opts.policy || pen_ || want_lp_;
+    // plain decode steps: a policy applies its penalties on the host row itself
+    if (opts.policy) dec_sp_.presence_penalty = dec_sp_.frequency_penalty = 0.0f;
+}
+
+// A committed token is penalized from the next row on; the engine's slot counts track the host ones so a plain
+// decode in between applies exactly the same penalties.
+void SpecSession::commit(int32_t t) {
+    if (opts_.policy) {
+        opts_.policy->commit(t);
+        return;
+    }
+    if (!pen_ || t < 0 || t >= nv_ || (opts_.is_special && opts_.is_special(t))) return;
+    if (pen_counts_.empty()) pen_counts_.assign(static_cast<size_t>(nv_), 0);
+    if (pen_counts_[t]++ == 0) pen_ids_.push_back(t);
+    eng_.record_penalty_token(slot_, t);
+}
+
+int32_t SpecSession::decode_row(int32_t anchor, const SamplerParams& s, std::vector<float>* row) {
+    if (eng_.max_batch() == 1) return eng_.decode_step(anchor, s, row);
+    // A one-row decode_batch computes the row with decode_step's per-token arithmetic and leaves its features in
+    // row 0 of the layer outputs, where inject() reads them.
+    const std::vector<int> slots{slot_};
+    const std::vector<int32_t> toks{anchor};
+    const std::vector<SamplerParams> sps{s};
+    const std::vector<bool> want{row != nullptr};
+    std::vector<int32_t> out;
+    std::vector<std::vector<float>> rows;
+    eng_.decode_batch(slots, toks, sps, out, row ? &want : nullptr, row ? &rows : nullptr);
+    if (row) *row = std::move(rows[0]);
+    return out[0];
+}
+
+bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(int32_t, const TokenLogprob*)>& put_fn,
+                       bool& go) {
+    using clk = std::chrono::steady_clock;
+    auto ms_since = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const DSparkOptions& o = dsp_.options();
+    const int p = eng_.slot_pos(slot_);
+    const int room = eng_.max_context() - p; // rows the target can still take
+    go = true;
+    if (room < 1 || remaining < 1) {
+        go = false;
+        return true;
+    }
+    const bool paged = eng_.is_paged_kv();
+    if (paged && !eng_.paged_can_allocate(eng_.paged_need_to_reach(slot_, p + 1))) return false;
+    SpecRowPolicy* const pol = opts_.policy;
+    auto put = [&](int32_t t, const TokenLogprob* lp) {
+        ++st_.tokens;
+        return put_fn(t, lp);
+    };
+    // Same arithmetic as k_apply_penalties (sampler.cu): logit - (freq * count + pres), unfused. This file is not
+    // built with FMA contraction (only sampling.cpp gets -march=native), so the rows match decode_step's bitwise.
+    auto apply_pen = [&](float* row) {
+        for (int32_t id : pen_ids_) {
+            row[id] = row[id] - (sp_.frequency_penalty * static_cast<float>(pen_counts_[id]) + sp_.presence_penalty);
+        }
+    };
+
+    bool drafting = room >= 2 && remaining >= 2;
+    if (drafting && o.adaptive && off_left_ > 0) {
+        if (--off_left_ == 0) probe_left_ = kProbeSteps;
+        drafting = false;
+    }
+    const auto t0 = clk::now();
+    int d_eff = 0;
+    const DraftBlock* blk = nullptr;
+    if (drafting) {
+        blk = &dsp_.draft_block(anchor, p, greedy_ ? nullptr : &sp_, rng_());
+        d_eff = static_cast<int>(blk->tokens.size());
+        if (o.adaptive) {
+            double c = 1.0;
+            d_eff = 0;
+            for (float ci : blk->conf) {
+                c *= ci;
+                if (c < o.conf_threshold) break;
+                ++d_eff;
+            }
+        }
+        d_eff = std::min({d_eff, remaining - 1, room - 1});
+        // Paged: verify only as many rows as the pool can map now (the plain row always fits, checked above).
+        while (paged && d_eff > 0 && !eng_.paged_can_allocate(eng_.paged_need_to_reach(slot_, p + 1 + d_eff))) --d_eff;
+    }
+    const auto t1 = clk::now();
+    if (drafting) {
+        st_.draft_ms += ms_since(t0, t1);
+        ++st_.draft_calls;
+    }
+
+    if (d_eff == 0) {
+        SamplerParams s = dec_sp_;
+        s.seed = sp_.seed + static_cast<uint64_t>(step_) * 1315423911ULL; // same schedule as the plain loop
+        int32_t next;
+        std::optional<TokenLogprob> lp;
+        if (!host_rows_) {
+            next = decode_row(anchor, s, nullptr);
+        } else {
+            // The plain decode applies the GPU penalties (recorded by commit) and returns the processed row.
+            const int32_t g = decode_row(anchor, s, (pol || want_lp_) ? &work_ : nullptr);
+            next = pol ? pol->pick(work_, g, s.seed) : g;
+            if (!pol) commit(next);
+            if (want_lp_) lp = compute_token_logprob(work_, next, opts_.top_logprobs);
+        }
+        dsp_.inject(p, 0, 1);
+        const auto t2 = clk::now();
+        st_.decode_ms += ms_since(t1, t2);
+        ++st_.decode_steps;
+        rate_dec_.add(1.0, ms_since(t1, t2));
+        if (drafting) rate_spec_.add(1.0, ms_since(t0, t2));
+        anchor = next;
+        go = put(anchor, lp ? &*lp : nullptr);
+    } else {
+        std::vector<int32_t> block(1 + d_eff);
+        block[0] = anchor;
+        std::copy(blk->tokens.begin(), blk->tokens.begin() + d_eff, block.begin() + 1);
+        std::vector<SparseDist> q;
+        if (!greedy_) {
+            q.resize(d_eff);
+            for (int i = 0; i < d_eff; ++i) {
+                q[i].ids.assign(blk->cand_ids.begin() + i * blk->K, blk->cand_ids.begin() + (i + 1) * blk->K);
+                q[i].probs.assign(blk->cand_q.begin() + i * blk->K, blk->cand_q.begin() + (i + 1) * blk->K);
+            }
+        }
+        int n = 0;
+        int32_t next = 0;
+        if (!host_rows_ && greedy_) {
+            const std::vector<int32_t> tgt = eng_.verify_tokens_slot(slot_, block);
+            while (n < d_eff && block[1 + n] == tgt[n]) ++n;
+            next = tgt[n];
+        } else if (!host_rows_) {
+            eng_.verify_tokens_logits_slot(slot_, block, logits_);
+            n = speculative_accept_block(logits_.data(), nv_, block.data() + 1, q.data(), d_eff, sp_, rng_, &next);
+        } else {
+            // Row i is the target's prediction after block[i]; every token before it is committed by now.
+            eng_.verify_tokens_logits_slot(slot_, block, logits_);
+            out_tok_.clear();
+            out_lp_.clear();
+            SparseDist pd;
+            const uint64_t seed = sp_.seed + static_cast<uint64_t>(step_) * 1315423911ULL;
+            for (int i = 0; i <= d_eff; ++i) {
+                float* row = logits_.data() + static_cast<size_t>(i) * nv_;
+                int32_t t;
+                bool accepted;
+                if (greedy_) {
+                    // The plain loop's row and pick; pick() takes a vector, logprobs read the processed row.
+                    if (pol) {
+                        work_.assign(row, row + nv_);
+                        const int32_t g = static_cast<int32_t>(std::max_element(work_.begin(), work_.end()) - work_.begin());
+                        t = pol->pick(work_, g, seed);
+                    } else {
+                        if (pen_) apply_pen(row);
+                        t = static_cast<int32_t>(std::max_element(row, row + nv_) - row);
+                        commit(t);
+                        if (want_lp_) work_.assign(row, row + nv_);
+                    }
+                    accepted = i < d_eff && block[1 + i] == t;
+                } else {
+                    const std::vector<int32_t>* allowed = nullptr;
+                    if (pol) {
+                        allowed = pol->prepare(row, nv_);
+                        build_masked_target_dist(row, nv_, allowed, sp_, scratch_, pd);
+                    } else {
+                        if (pen_) apply_pen(row);
+                        build_target_dist(row, nv_, sp_, pd);
+                    }
+                    if (i < d_eff) {
+                        accepted = speculative_accept_token(pd, q[i], block[1 + i], rng_, &t);
+                    } else {
+                        t = pd.sample(std::uniform_real_distribution<double>(0.0, 1.0)(rng_));
+                        accepted = false;
+                    }
+                    commit(t);
+                    if (want_lp_) work_.assign(row, row + nv_);
+                }
+                out_tok_.push_back(t);
+                if (want_lp_) out_lp_.push_back(compute_token_logprob(work_, t, opts_.top_logprobs));
+                if (!accepted) {
+                    n = i;
+                    next = t;
+                    break;
+                }
+            }
+        }
+        eng_.accept_verified_slot(slot_, n + 1);
+        dsp_.inject(p, 0, n + 1);
+        const auto t2 = clk::now();
+        st_.verify_ms += ms_since(t1, t2);
+        ++st_.steps;
+        st_.drafted += d_eff;
+        st_.accepted += n;
+        rate_spec_.add(n + 1.0, ms_since(t0, t2));
+        auto lp_of = [&](int i) { return want_lp_ ? &out_lp_[static_cast<size_t>(i)] : nullptr; };
+        for (int i = 0; i < n && go; ++i) go = put(block[1 + i], lp_of(i));
+        if (go) go = put(next, lp_of(n));
+        anchor = next;
+    }
+    // Drafting is clearly not paying for itself on this span: decode plainly and probe again later.
+    if (drafting && probe_left_ > 0) --probe_left_;
+    if (o.adaptive && drafting && probe_left_ == 0 && rate_dec_.n > 0 && rate_spec_.n > 0 &&
+        rate_spec_.rate < kGateMargin * rate_dec_.rate) {
+        off_left_ = o.probe_interval;
+    }
+    ++step_;
+    return true;
+}
 
 DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t first_tok, int max_new,
                                  const SamplerParams& sp, const std::function<bool(int32_t)>& emit) {
@@ -640,208 +854,23 @@ DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t f
 DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t first_tok, int max_new,
                                  const SamplerParams& sp, const SpecOptions& opts,
                                  const std::function<bool(int32_t, const TokenLogprob*)>& emit) {
-    using clk = std::chrono::steady_clock;
-    auto ms_since = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    DSparkStats st;
-    const DSparkOptions& o = dsp.options();
-    const bool greedy = sp.temperature <= 0.0f;
-    const int nv = eng.config().n_vocab_unpadded;
-    std::mt19937_64 rng(sp.seed ^ 0x2545F4914F6CDD1DULL);
-    std::vector<float> logits;
-    std::vector<SparseDist> q;
-    RateEwma rate_dec, rate_spec;
-    int off_left = 0;     // plain-decode steps left before the next drafting probe
-    int probe_left = kProbeSteps; // drafting steps before the gate may switch drafting off (one unlucky block
-                                  // in a probe would otherwise send a good span straight back to plain decode)
-    int64_t step = 0;
-
-    // Host rows: the verify rows come back to the host and are processed one by one in commit order (row i
-    // depends on the tokens committed before it). Without these the GPU argmax / plain rejection path is kept.
-    SpecRowPolicy* const pol = opts.policy;
-    const bool pen = !pol && (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
-    const bool want_lp = opts.top_logprobs >= 0;
-    const bool host_rows = pol || pen || want_lp;
-    SamplerParams dec_sp = sp; // plain decode steps: a policy applies its penalties on the host row itself
-    if (pol) dec_sp.presence_penalty = dec_sp.frequency_penalty = 0.0f;
-    std::vector<int32_t> pen_counts, pen_ids;
-    std::vector<float> work, scratch;
-    SparseDist pd;
-    std::vector<int32_t> out_tok;
-    std::vector<TokenLogprob> out_lp;
-    // Same arithmetic as k_apply_penalties (sampler.cu): logit - (freq * count + pres), unfused. This file is not
-    // built with FMA contraction (only sampling.cpp gets -march=native), so the rows match decode_step's bitwise.
-    auto apply_pen = [&](float* row) {
-        for (int32_t id : pen_ids) {
-            row[id] = row[id] - (sp.frequency_penalty * static_cast<float>(pen_counts[id]) + sp.presence_penalty);
-        }
-    };
-    // A committed token is penalized from the next row on; the engine's slot-0 counts track the host ones so a
-    // plain decode_step in between applies exactly the same penalties.
-    auto commit = [&](int32_t t) {
-        if (pol) {
-            pol->commit(t);
-            return;
-        }
-        if (!pen || t < 0 || t >= nv || (opts.is_special && opts.is_special(t))) return;
-        if (pen_counts.empty()) pen_counts.assign(static_cast<size_t>(nv), 0);
-        if (pen_counts[t]++ == 0) pen_ids.push_back(t);
-        eng.record_penalty_token(0, t);
-    };
-
+    SpecSession ss(eng, dsp, 0, sp, opts);
+    int64_t emitted = 0;
     auto put = [&](int32_t t, const TokenLogprob* lp) {
-        ++st.tokens;
-        return emit(t, lp) && st.tokens < max_new;
+        ++emitted;
+        return emit(t, lp) && emitted < max_new;
     };
     int32_t anchor = first_tok;
     bool go = max_new > 0 && put(anchor, opts.first_lp);
     // The policy sampled (and recorded) first_tok itself; penalties count it before the second token's row.
-    if (go && !pol) commit(anchor);
+    if (go && !opts.policy) ss.commit(anchor);
     while (go) {
-        const int p = eng.current_pos();
-        const int room = eng.max_context() - p; // rows the target can still take
-        if (room < 1) break;
-        const int remaining = static_cast<int>(max_new - st.tokens);
-        bool drafting = room >= 2 && remaining >= 2;
-        if (drafting && o.adaptive && off_left > 0) {
-            if (--off_left == 0) probe_left = kProbeSteps;
-            drafting = false;
+        if (!ss.step(anchor, static_cast<int>(max_new - emitted), put, go)) {
+            throw PagedKVOutOfBlocks("speculative_generate: out of K/V blocks");
         }
-        const auto t0 = clk::now();
-        int d_eff = 0;
-        const DraftBlock* blk = nullptr;
-        if (drafting) {
-            blk = &dsp.draft_block(anchor, p, greedy ? nullptr : &sp, rng());
-            d_eff = static_cast<int>(blk->tokens.size());
-            if (o.adaptive) {
-                double c = 1.0;
-                d_eff = 0;
-                for (float ci : blk->conf) {
-                    c *= ci;
-                    if (c < o.conf_threshold) break;
-                    ++d_eff;
-                }
-            }
-            d_eff = std::min({d_eff, remaining - 1, room - 1});
-        }
-        const auto t1 = clk::now();
-        if (drafting) {
-            st.draft_ms += ms_since(t0, t1);
-            ++st.draft_calls;
-        }
-
-        if (d_eff == 0) {
-            SamplerParams s = dec_sp;
-            s.seed = sp.seed + static_cast<uint64_t>(step) * 1315423911ULL; // same schedule as the plain loop
-            int32_t next;
-            std::optional<TokenLogprob> lp;
-            if (!host_rows) {
-                next = eng.decode_step(anchor, s, nullptr);
-            } else {
-                // decode_step applies the GPU penalties (recorded by commit) and returns the processed row.
-                const int32_t g = eng.decode_step(anchor, s, (pol || want_lp) ? &work : nullptr);
-                next = pol ? pol->pick(work, g, s.seed) : g;
-                if (!pol) commit(next);
-                if (want_lp) lp = compute_token_logprob(work, next, opts.top_logprobs);
-            }
-            dsp.inject(p, 0, 1);
-            const auto t2 = clk::now();
-            st.decode_ms += ms_since(t1, t2);
-            ++st.decode_steps;
-            rate_dec.add(1.0, ms_since(t1, t2));
-            if (drafting) rate_spec.add(1.0, ms_since(t0, t2));
-            anchor = next;
-            go = put(anchor, lp ? &*lp : nullptr);
-        } else {
-            std::vector<int32_t> block(1 + d_eff);
-            block[0] = anchor;
-            std::copy(blk->tokens.begin(), blk->tokens.begin() + d_eff, block.begin() + 1);
-            if (!greedy) {
-                q.resize(d_eff);
-                for (int i = 0; i < d_eff; ++i) {
-                    q[i].ids.assign(blk->cand_ids.begin() + i * blk->K, blk->cand_ids.begin() + (i + 1) * blk->K);
-                    q[i].probs.assign(blk->cand_q.begin() + i * blk->K, blk->cand_q.begin() + (i + 1) * blk->K);
-                }
-            }
-            int n = 0;
-            int32_t next = 0;
-            if (!host_rows && greedy) {
-                const std::vector<int32_t> tgt = eng.verify_tokens(block);
-                while (n < d_eff && block[1 + n] == tgt[n]) ++n;
-                next = tgt[n];
-            } else if (!host_rows) {
-                eng.verify_tokens_logits(block, logits);
-                n = speculative_accept_block(logits.data(), nv, block.data() + 1, q.data(), d_eff, sp, rng, &next);
-            } else {
-                // Row i is the target's prediction after block[i]; every token before it is committed by now.
-                eng.verify_tokens_logits(block, logits);
-                out_tok.clear();
-                out_lp.clear();
-                const uint64_t seed = sp.seed + static_cast<uint64_t>(step) * 1315423911ULL;
-                for (int i = 0; i <= d_eff; ++i) {
-                    float* row = logits.data() + static_cast<size_t>(i) * nv;
-                    int32_t t;
-                    bool accepted;
-                    if (greedy) {
-                        // The plain loop's row and pick; pick() takes a vector, logprobs read the processed row.
-                        if (pol) {
-                            work.assign(row, row + nv);
-                            const int32_t g = static_cast<int32_t>(std::max_element(work.begin(), work.end()) - work.begin());
-                            t = pol->pick(work, g, seed);
-                        } else {
-                            if (pen) apply_pen(row);
-                            t = static_cast<int32_t>(std::max_element(row, row + nv) - row);
-                            commit(t);
-                            if (want_lp) work.assign(row, row + nv);
-                        }
-                        accepted = i < d_eff && block[1 + i] == t;
-                    } else {
-                        const std::vector<int32_t>* allowed = nullptr;
-                        if (pol) {
-                            allowed = pol->prepare(row, nv);
-                            build_masked_target_dist(row, nv, allowed, sp, scratch, pd);
-                        } else {
-                            if (pen) apply_pen(row);
-                            build_target_dist(row, nv, sp, pd);
-                        }
-                        if (i < d_eff) {
-                            accepted = speculative_accept_token(pd, q[i], block[1 + i], rng, &t);
-                        } else {
-                            t = pd.sample(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
-                            accepted = false;
-                        }
-                        commit(t);
-                        if (want_lp) work.assign(row, row + nv);
-                    }
-                    out_tok.push_back(t);
-                    if (want_lp) out_lp.push_back(compute_token_logprob(work, t, opts.top_logprobs));
-                    if (!accepted) {
-                        n = i;
-                        next = t;
-                        break;
-                    }
-                }
-            }
-            eng.accept_verified(n + 1);
-            dsp.inject(p, 0, n + 1);
-            const auto t2 = clk::now();
-            st.verify_ms += ms_since(t1, t2);
-            ++st.steps;
-            st.drafted += d_eff;
-            st.accepted += n;
-            rate_spec.add(n + 1.0, ms_since(t0, t2));
-            auto lp_of = [&](int i) { return want_lp ? &out_lp[static_cast<size_t>(i)] : nullptr; };
-            for (int i = 0; i < n && go; ++i) go = put(block[1 + i], lp_of(i));
-            if (go) go = put(next, lp_of(n));
-            anchor = next;
-        }
-        // Drafting is clearly not paying for itself on this span: decode plainly and probe again later.
-        if (drafting && probe_left > 0) --probe_left;
-        if (o.adaptive && drafting && probe_left == 0 && rate_dec.n > 0 && rate_spec.n > 0 &&
-            rate_spec.rate < kGateMargin * rate_dec.rate) {
-            off_left = o.probe_interval;
-        }
-        ++step;
     }
+    DSparkStats st = ss.stats();
+    st.tokens = emitted;
     return st;
 }
 

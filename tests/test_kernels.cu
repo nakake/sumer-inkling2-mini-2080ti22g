@@ -4020,6 +4020,175 @@ int main() {
                            (int)tok_eq, (int)clean, pass_fail(registered == 6 && evicted && bit && tok_eq && clean));
                 }
             }
+
+            // (r) Wave 3B: DSpark speculative verify on paged K/V and on any slot of a multi-slot engine. Greedy
+            //     speculative output must equal non-speculative contiguous decode of the same sequence token for
+            //     token: verify writes (and copy-on-writes) blocks for every drafted row, rejected rows give their
+            //     blocks back (truncate_slot) and the slot's short conv rolls back. Prompts end past n_swa, so verify
+            //     blocks cross the SWA window recycling.
+            if (std::ifstream(draft_path).good()) {
+                auto argmax = [](const std::vector<float>& v) {
+                    return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
+                };
+                // natural text (drafts get accepted), different starting points per sequence
+                auto text_prompt = [&](int n, int off) {
+                    std::vector<int32_t> p;
+                    for (int i = 0; static_cast<int>(p.size()) < n; ++i) p.push_back(toks[(off + i) % toks.size()]);
+                    return p;
+                };
+                auto reference = [&](KVCacheType kvt, const std::vector<int32_t>& prompt, int n_gen) {
+                    EngineOptions eo;
+                    eo.max_context = 2048;
+                    eo.kv_type = kvt;
+                    InklingEngine e(mw, eo);
+                    std::vector<float> lg;
+                    e.prefill(prompt, &lg);
+                    std::vector<int32_t> out{argmax(lg)};
+                    while (static_cast<int>(out.size()) < n_gen) out.push_back(e.decode_step(out.back(), SamplerParams{}, nullptr));
+                    return out;
+                };
+                const std::vector<int32_t> pa = text_prompt(1013, 0), pb = text_prompt(301, 57), pc = text_prompt(777, 211);
+                // (r1) max_batch = 1, paged K/V, f16 and int8: Generator's speculative_generate path.
+                for (KVCacheType kvt : {KVCacheType::F16, KVCacheType::INT8}) {
+                    const std::vector<int32_t> ref = reference(kvt, pa, 96);
+                    EngineOptions eo;
+                    eo.max_context = 2048;
+                    eo.kv_type = kvt;
+                    eo.paged_kv = true;
+                    eo.kv_pool_mb = 384;
+                    InklingEngine e(mw, eo);
+                    DSparkDraft dsp(draft_path, e, DSparkOptions{});
+                    e.set_chunk_callback([&](int pos0, int n) { dsp.inject(pos0, 0, n); });
+                    std::vector<float> lg;
+                    e.prefill(pa, &lg);
+                    e.set_chunk_callback(nullptr);
+                    std::vector<int32_t> got;
+                    const DSparkStats st = speculative_generate(e, dsp, argmax(lg), 96, SamplerParams{}, [&](int32_t t) {
+                        got.push_back(t);
+                        return true;
+                    });
+                    std::string why;
+                    const bool inv = e.paged_check_invariants(&why);
+                    const PagedKVStats used = e.paged_kv_stats();
+                    const bool blocks_ok = used.full_used == kv_blocks_for(e.current_pos()) &&
+                                           used.swa_used <= e.paged_swa_ring_blocks();
+                    e.reset();
+                    const PagedKVStats st0 = e.paged_kv_stats();
+                    const bool clean = st0.full_used == 0 && st0.swa_used == 0 && e.paged_check_invariants();
+                    const bool ok = got == ref && st.steps > 0 && st.accepted > 0 && inv && blocks_ok && clean;
+                    printf("[Test DSpark + paged K/V kv=%s max_batch=1 (prompt %zu, 96 greedy tokens)] identical=%d steps=%lld "
+                           "accepted=%lld decode_steps=%lld full_used=%d invariants=%d no_leak=%d %s\n",
+                           kv_cache_type_name(kvt), pa.size(), (int)(got == ref), (long long)st.steps, (long long)st.accepted,
+                           (long long)st.decode_steps, used.full_used, (int)inv, (int)clean, pass_fail(ok));
+                    if (!inv) printf("  invariants: %s\n", why.c_str());
+                }
+                // (r2) max_batch = 4, paged int8: the draft follows slot 2 (prefilled in chunks with injection, as
+                //      BatchScheduler does), which decodes speculatively through SpecSession; every other round,
+                //      slots 0 / 1 / 2 decode together in one decode_batch and slot 2's row of it keeps the draft in
+                //      sync. Every slot must match its solo contiguous greedy decode.
+                {
+                    const int n_gen = 64;
+                    const std::vector<int32_t> ref_a = reference(KVCacheType::INT8, pa, n_gen + 8);
+                    const std::vector<int32_t> ref_b = reference(KVCacheType::INT8, pb, 2 * n_gen);
+                    const std::vector<int32_t> ref_c = reference(KVCacheType::INT8, pc, 2 * n_gen);
+                    EngineOptions eo;
+                    eo.max_context = 2048;
+                    eo.max_batch = 4;
+                    eo.kv_type = KVCacheType::INT8;
+                    eo.paged_kv = true;
+                    eo.kv_pool_mb = 512;
+                    eo.enable_speculative = true;
+                    InklingEngine e(mw, eo);
+                    DSparkDraft dsp(draft_path, e, DSparkOptions{});
+                    std::vector<float> lg;
+                    e.prefill_slot(0, pb, &lg);
+                    std::vector<int32_t> got_b{argmax(lg)};
+                    e.prefill_slot(1, pc, &lg);
+                    std::vector<int32_t> got_c{argmax(lg)};
+                    for (int p = 0; p < static_cast<int>(pa.size());) {
+                        const int n = std::min(e.prefill_chunk(), static_cast<int>(pa.size()) - p);
+                        e.prefill_slot_chunk(2, pa.data() + p, n, p + n == static_cast<int>(pa.size()) ? &lg : nullptr);
+                        dsp.inject(p, 0, n);
+                        p += n;
+                    }
+                    std::vector<int32_t> got_a{argmax(lg)};
+                    SpecSession ss(e, dsp, 2, SamplerParams{}, SpecOptions{});
+                    bool inv = true, go = true;
+                    int32_t anchor = got_a.back();
+                    std::string why;
+                    for (int round = 0; go && static_cast<int>(got_a.size()) < n_gen; ++round) {
+                        if (round % 2 == 1) {
+                            const int p2 = e.slot_pos(2);
+                            std::vector<int32_t> out;
+                            e.decode_batch({0, 2, 1}, {got_b.back(), anchor, got_c.back()}, std::vector<SamplerParams>(3), out);
+                            dsp.inject(p2, 1, 1);
+                            got_b.push_back(out[0]);
+                            anchor = out[1];
+                            got_a.push_back(anchor);
+                            got_c.push_back(out[2]);
+                        } else {
+                            if (!ss.step(anchor, n_gen - static_cast<int>(got_a.size()), [&](int32_t t, const TokenLogprob*) {
+                                    got_a.push_back(t);
+                                    return true;
+                                }, go)) {
+                                break;
+                            }
+                        }
+                        inv &= e.paged_check_invariants(&why);
+                    }
+                    got_a.resize(std::min<size_t>(got_a.size(), n_gen));
+                    const bool a_ok = got_a == std::vector<int32_t>(ref_a.begin(), ref_a.begin() + n_gen);
+                    const bool bc_ok = std::equal(got_b.begin(), got_b.end(), ref_b.begin()) &&
+                                       std::equal(got_c.begin(), got_c.end(), ref_c.begin());
+                    const DSparkStats st = ss.stats();
+                    for (int s = 0; s < 4; ++s) e.reset_slot(s);
+                    e.paged_clear_prefixes();
+                    const PagedKVStats st0 = e.paged_kv_stats();
+                    const bool clean = st0.full_used == 0 && st0.swa_used == 0 && st0.full_cached == 0 && e.paged_check_invariants();
+                    const bool ok = a_ok && bc_ok && st.steps > 0 && st.accepted > 0 && inv && clean;
+                    printf("[Test DSpark on slot 2 of max_batch=4, paged int8 (%d greedy tokens, interleaved with "
+                           "decode_batch of 3 slots)] slot2 identical=%d slots0/1 identical=%d (%zu / %zu tokens) steps=%lld "
+                           "accepted=%lld invariants=%d no_leak=%d %s\n",
+                           n_gen, (int)a_ok, (int)bc_ok, got_b.size(), got_c.size(), (long long)st.steps,
+                           (long long)st.accepted, (int)inv, (int)clean, pass_fail(ok));
+                    if (!inv) printf("  invariants: %s\n", why.c_str());
+                }
+                // (r3) contiguous max_batch = 4 (speculative verify without paging) on slot 3: the same identity.
+                {
+                    const int n_gen = 48;
+                    const std::vector<int32_t> ref_a = reference(KVCacheType::F16, pa, n_gen);
+                    EngineOptions eo;
+                    eo.max_context = 2048;
+                    eo.max_batch = 4;
+                    eo.enable_speculative = true;
+                    InklingEngine e(mw, eo);
+                    DSparkDraft dsp(draft_path, e, DSparkOptions{});
+                    std::vector<float> lg;
+                    e.prefill_slot(0, pb, nullptr);
+                    for (int p = 0; p < static_cast<int>(pa.size());) {
+                        const int n = std::min(e.prefill_chunk(), static_cast<int>(pa.size()) - p);
+                        e.prefill_slot_chunk(3, pa.data() + p, n, p + n == static_cast<int>(pa.size()) ? &lg : nullptr);
+                        dsp.inject(p, 0, n);
+                        p += n;
+                    }
+                    std::vector<int32_t> got{argmax(lg)};
+                    SpecSession ss(e, dsp, 3, SamplerParams{}, SpecOptions{});
+                    int32_t anchor = got.back();
+                    bool go = true;
+                    while (go && static_cast<int>(got.size()) < n_gen) {
+                        ss.step(anchor, n_gen - static_cast<int>(got.size()), [&](int32_t t, const TokenLogprob*) {
+                            got.push_back(t);
+                            return static_cast<int>(got.size()) < n_gen;
+                        }, go);
+                    }
+                    const bool ok = got == ref_a && ss.stats().accepted > 0 && e.slot_pos(0) == static_cast<int>(pb.size());
+                    printf("[Test DSpark on slot 3 of contiguous max_batch=4 (%d greedy tokens)] identical=%d steps=%lld "
+                           "accepted=%lld %s\n", n_gen, (int)(got == ref_a), (long long)ss.stats().steps,
+                           (long long)ss.stats().accepted, pass_fail(ok));
+                }
+            } else {
+                printf("[Test DSpark + paged K/V / multi-slot] SKIP (no draft at %s)\n", draft_path.c_str());
+            }
         }
     }
     // Host-side guards: shapes the kernels' fixed register arrays / launch shapes cannot take must throw before launch.

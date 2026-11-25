@@ -16,8 +16,9 @@ namespace inkling {
 // With engine.max_batch() == 1, generation is serialized by an internal mutex (one KV/conv state). With
 // max_batch > 1, a continuous-batching scheduler decodes up to max_batch requests together (one GPU worker
 // thread; requests beyond that queue) and /health reports max_batch, active_slots, queued, prefix_cache_slots.
-// With a DSpark `draft`, every request decodes speculatively (greedy and temperature > 0, unless host policy/logprobs
-// requires full logits). With a `vision` encoder (--mmproj), /v1/chat/completions accepts image_url / input_image /
+// With a DSpark `draft`, every request decodes speculatively (greedy and temperature > 0, penalties, logprobs and
+// TokenPolicy rows processed on the host); with max_batch > 1 the one draft serves whichever request decodes alone
+// (the engine needs EngineOptions::enable_speculative). With a `vision` encoder (--mmproj), /v1/chat/completions accepts image_url / input_image /
 // image data URIs. prefix_cache_slots > 0 keeps that many host checkpoints of prompt prefixes (see PrefixCheckpoint)
 // so requests that share a prefix with an earlier one (multi-turn chat, shared system prompt) skip prefilling it.
 // `image_fetch.enabled` (--allow-image-urls) additionally lets image parts reference http(s) URLs, fetched with

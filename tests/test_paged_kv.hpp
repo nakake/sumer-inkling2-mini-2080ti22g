@@ -219,6 +219,142 @@ inline void test_paged_kv(const std::function<void(bool, const std::string&)>& c
               "paged: need_fresh counts the uncached tail (swa capped at the ring)");
     }
 
+    // truncate_slot (speculative verify rollback): after writing [p, p + B) and keeping k rows, the slot maps exactly
+    // what writing [p, p + k) would have mapped, so the next write and need_to_reach see no difference.
+    {
+        auto mapped_like = [](const PagedKVManager& m, int s, int pos, int n_swa) {
+            const int hi = kv_blocks_for(pos) * kKVBlockSize;
+            for (int p = 0; p < pos; ++p) if (m.full_block_of(s, p) < 0) return false;
+            if (m.full_block_of(s, hi) >= 0) return false;
+            for (int p = std::max(0, pos - n_swa); p < pos; ++p) if (m.swa_block_of(s, p) < 0) return false;
+            return m.swa_block_of(s, hi) < 0;
+        };
+        PagedKVManager m(geometry(2, 32, 32));
+        std::vector<CowCopyOp> cow;
+        m.prepare_write(0, 0, 5, cow);
+        m.prepare_write(0, 5, 8, cow); // within block 0
+        m.truncate_slot(0, 7);
+        PagedKVStats st = m.stats();
+        check(m.slot_pos(0) == 7 && st.full_used == 1 && st.swa_used == 1 && mapped_like(m, 0, 7, 64),
+              "paged truncate: within a block keeps the block");
+        inv(m, "paged truncate: invariants within a block");
+        m.prepare_write(0, 7, 8, cow);  // 7..14
+        m.prepare_write(0, 15, 6, cow); // 15..20 crosses into block 1
+        st = m.stats();
+        check(st.full_used == 2 && st.swa_used == 2, "paged truncate: cross-block write maps block 1");
+        m.truncate_slot(0, 16);
+        st = m.stats();
+        check(m.slot_pos(0) == 16 && st.full_used == 1 && st.swa_used == 1 && mapped_like(m, 0, 16, 64),
+              "paged truncate: rollback to a block boundary frees the new block");
+        m.prepare_write(0, 16, 4, cow);
+        m.truncate_slot(0, 17);
+        check(m.stats().full_used == 2 && mapped_like(m, 0, 17, 64), "paged truncate: one kept row keeps its block");
+        m.truncate_slot(0, 17);
+        check(m.slot_pos(0) == 17 && m.stats().full_used == 2, "paged truncate: to the current position is a no-op");
+        bool threw = false;
+        try { m.truncate_slot(0, 18); } catch (const std::logic_error&) { threw = true; }
+        check(threw && m.slot_pos(0) == 17, "paged truncate: cannot grow the slot");
+        m.truncate_slot(0, 0);
+        st = m.stats();
+        check(m.slot_pos(0) == 0 && st.full_used == 0 && st.swa_used == 0, "paged truncate: to 0 frees every block");
+        inv(m, "paged truncate: invariants after cross-block rollbacks");
+        m.prepare_write(0, 0, 3, cow);
+        check(m.stats().full_used == 1 && mapped_like(m, 0, 3, 64), "paged truncate: the slot writes again from 0");
+        m.reset_slot(0);
+    }
+
+    // Copy-on-write tail: a restored prefix ends mid-block, so the verify write copies the shared block; rolling
+    // back keeps the private copy (the cached entry's block is untouched) and frees blocks past the kept rows.
+    {
+        PagedKVManager m(geometry(2, 32, 32));
+        std::vector<CowCopyOp> cow;
+        const std::vector<int32_t> prompt = seq(60, 7);
+        m.prepare_write(0, 0, 20, cow);
+        check(m.register_prefix(0, prompt, 20, none, nullptr), "paged truncate: prefix registered");
+        m.reset_slot(1);
+        check(m.restore_prefix(1, prompt, none, nullptr) == 20, "paged truncate: prefix restored into slot 1");
+        const int shared_tail = m.full_block_of(1, 19);
+        check(shared_tail == m.full_block_of(0, 19), "paged truncate: slots share the tail block before the write");
+        cow.clear();
+        m.prepare_write(1, 20, 8, cow); // 20..27: copy-on-write of block 1 (full + swa)
+        check(cow.size() == 2 && m.full_block_of(1, 19) != shared_tail, "paged truncate: verify write copies the tail");
+        m.truncate_slot(1, 21);
+        check(m.slot_pos(1) == 21 && m.full_block_of(1, 19) != shared_tail && m.full_block_of(1, 20) == m.full_block_of(1, 19) &&
+              m.full_block_of(0, 19) == shared_tail, "paged truncate: rollback keeps the private tail copy");
+        inv(m, "paged truncate: invariants after a copy-on-write rollback");
+        // A rollback into the restored prefix itself drops only this slot's reference on the shared block.
+        m.reset_slot(1);
+        m.restore_prefix(1, prompt, none, nullptr);
+        m.prepare_write(1, 20, 12, cow); // 20..31
+        m.prepare_write(1, 32, 4, cow);  // 32..35: block 2
+        m.truncate_slot(1, 32);
+        check(m.full_block_of(1, 32) == -1 && m.full_block_of(1, 31) >= 0, "paged truncate: block 2 freed after COW");
+        inv(m, "paged truncate: invariants with a shared prefix");
+        m.reset_slot(0);
+        m.reset_slot(1);
+        m.clear_prefixes();
+        const PagedKVStats st = m.stats();
+        check(st.full_used == 0 && st.full_cached == 0 && st.swa_used == 0 && st.swa_cached == 0,
+              "paged truncate: no leak after copy-on-write rollbacks");
+    }
+
+    // SWA wrap-around: a verify-sized write past n_swa recycles the oldest ring entry and may allocate the next
+    // block; rolling back must keep the window of the kept position mapped and return exactly the new block.
+    // Real geometry (n_swa 1024, chunk 512: 97-block ring), > 2000 positions, every verify size and keep count.
+    {
+        PagedKVManager::Config c;
+        c.max_batch = 2;
+        c.max_full_blocks = 256; // 4096 positions
+        c.n_swa = 1024;
+        c.swa_ring_blocks = paged_swa_ring_blocks(c.n_swa, 512);
+        c.num_full_blocks = 600;
+        c.num_swa_blocks = 2 * c.swa_ring_blocks + 4;
+        PagedKVManager m(c);
+        std::vector<CowCopyOp> cow;
+        std::mt19937 rng(777);
+        auto window_ok = [&](int s) {
+            const int pos = m.slot_pos(s);
+            for (int p = std::max(0, pos - c.n_swa); p < pos; ++p) if (m.swa_block_of(s, p) < 0) return false;
+            for (int p = 0; p < pos; ++p) if (m.full_block_of(s, p) < 0) return false;
+            return m.full_block_of(s, kv_blocks_for(pos) * kKVBlockSize) < 0 && m.swa_block_of(s, kv_blocks_for(pos) * kKVBlockSize) < 0;
+        };
+        m.prepare_write(0, 0, 512, cow);
+        m.prepare_write(0, 512, 512, cow);
+        m.prepare_write(1, 0, 512, cow);
+        m.prepare_write(1, 512, 512, cow);
+        bool ok = true, need_same = true;
+        int rollbacks = 0, crossed = 0;
+        while (m.slot_pos(0) < 2600 && ok) {
+            const int p = m.slot_pos(0);
+            const int B = 1 + static_cast<int>(rng() % 8);
+            const int keep = 1 + static_cast<int>(rng() % B);
+            // Slot 1 writes only the kept rows: the reference the rolled-back slot 0 must equal.
+            m.prepare_write(1, p, keep, cow);
+            const PagedKVStats before = m.stats();
+            m.prepare_write(0, p, B, cow);
+            if (kv_blocks_for(p + B) != kv_blocks_for(p)) ++crossed;
+            m.truncate_slot(0, p + keep);
+            if (keep < B) ++rollbacks;
+            const PagedKVStats after = m.stats();
+            ok = m.check_invariants() && window_ok(0) && m.slot_pos(0) == p + keep;
+            // Both slots now hold the same position, so they map the same number of blocks.
+            const PagedBlockNeed n0 = m.need_to_reach(0, p + keep + 9), n1 = m.need_to_reach(1, p + keep + 9);
+            need_same &= n0.full == n1.full && n0.swa == n1.swa;
+            ok = ok && after.full_used - before.full_used == kv_blocks_for(p + keep) - kv_blocks_for(p);
+        }
+        check(ok && rollbacks > 100 && crossed > 50, "paged truncate: SWA ring wrap past 2000 positions keeps the window");
+        check(need_same, "paged truncate: rolled-back slot needs exactly what a slot that wrote only the kept rows needs");
+        check(m.stats().swa_used <= 2 * c.swa_ring_blocks, "paged truncate: SWA blocks stay bounded by the rings");
+        bool threw = false;
+        try { m.truncate_slot(0, 100); } catch (const std::logic_error&) { threw = true; }
+        check(threw && m.check_invariants(), "paged truncate: rollback below the recycled window throws, state intact");
+        m.reset_slot(0);
+        m.reset_slot(1);
+        const PagedKVStats st = m.stats();
+        check(st.full_used == 0 && st.swa_used == 0 && m.can_allocate(c.num_full_blocks, c.num_swa_blocks),
+              "paged truncate: no block leaks after SWA wrap rollbacks");
+    }
+
     // Random stress: writes, registrations, restores, resets; no leak at the end.
     {
         PagedKVManager m(geometry(4, 40, 30));
@@ -228,7 +364,7 @@ inline void test_paged_kv(const std::function<void(bool, const std::string&)>& c
         for (int i = 0; i < 6; ++i) prompts.push_back(cat(seq(40 + 7 * i, 100), seq(300, 1000 * (i + 1))));
         std::vector<int> owner(4, -1);
         bool ok = true;
-        int ooms = 0, restores = 0;
+        int ooms = 0, restores = 0, truncs = 0;
         for (int it = 0; it < 4000 && ok; ++it) {
             const int s = static_cast<int>(rng() % 4);
             const int op = static_cast<int>(rng() % 10);
@@ -241,6 +377,16 @@ inline void test_paged_kv(const std::function<void(bool, const std::string&)>& c
                 const int n = 1 + static_cast<int>(rng() % 40);
                 if (pos + n > static_cast<int>(prompts[owner[s]].size())) { owner[s] = -1; continue; }
                 try { m.prepare_write(s, pos, n, cow); } catch (const PagedKVOutOfBlocks&) { ++ooms; m.reset_slot(s); owner[s] = -1; }
+            } else if (op == 7) {
+                // speculative verify: write up to 8 rows, keep a prefix
+                const int pos = m.slot_pos(s);
+                const int n = 1 + static_cast<int>(rng() % 8);
+                if (pos + n > static_cast<int>(prompts[owner[s]].size())) { owner[s] = -1; continue; }
+                try {
+                    m.prepare_write(s, pos, n, cow);
+                    m.truncate_slot(s, pos + 1 + static_cast<int>(rng() % n));
+                    ++truncs;
+                } catch (const PagedKVOutOfBlocks&) { ++ooms; m.reset_slot(s); owner[s] = -1; }
             } else {
                 const int pos = m.slot_pos(s);
                 if (pos > 0) m.register_prefix(s, prompts[owner[s]], pos - static_cast<int>(rng() % std::min(pos, 3)), none, nullptr);
@@ -248,7 +394,8 @@ inline void test_paged_kv(const std::function<void(bool, const std::string&)>& c
             ok = m.check_invariants();
         }
         check(ok, "paged: invariants hold through 4000 random operations");
-        check(restores > 50 && ooms > 0 && m.stats().cow_copies > 0, "paged: stress exercised restores, OOM and copy-on-write");
+        check(restores > 50 && ooms > 0 && truncs > 100 && m.stats().cow_copies > 0,
+              "paged: stress exercised restores, OOM, rollbacks and copy-on-write");
         for (int s = 0; s < 4; ++s) m.reset_slot(s);
         m.clear_prefixes();
         const PagedKVStats st = m.stats();

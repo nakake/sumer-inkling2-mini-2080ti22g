@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -232,5 +233,52 @@ struct SpecOptions {
 DSparkStats speculative_generate(InklingEngine& engine, DSparkDraft& draft, int32_t first_tok, int max_new,
                                  const SamplerParams& sp, const SpecOptions& opts,
                                  const std::function<bool(int32_t, const TokenLogprob*)>& emit);
+
+// One sequence's speculative decoding, one step at a time: the body of speculative_generate, so a continuous
+// batching scheduler can run it on one slot while that slot decodes alone and fall back to batched decode when
+// others join. Holds the adaptive gate, the RNG / seed schedule and the host penalty counts of the sequence.
+// The draft's context must cover the slot's positions [0, slot_pos) when step() runs.
+class SpecSession {
+public:
+    SpecSession(InklingEngine& engine, DSparkDraft& draft, int slot, const SamplerParams& sp, const SpecOptions& opts);
+
+    // Counts a token the sequence emitted for the penalties (engine slot counts and host counts) or commits it to
+    // the policy's state. Every committed token goes through here exactly once, including ones emitted by a
+    // batched decode outside step(); policy requests that picked the token through TokenPolicy skip it.
+    void commit(int32_t t);
+
+    // One draft + verify (or plain decode) step from `anchor`, the last emitted and committed token, which the
+    // slot has not consumed yet. Emits 1 .. 1 + max_draft tokens through put (false stops emission) and leaves the
+    // last one in anchor. remaining: tokens the sequence may still emit. go turns false when put stopped emission
+    // or the context is full. Returns false (nothing ran) when the paged K/V pool cannot take even one row.
+    bool step(int32_t& anchor, int remaining, const std::function<bool(int32_t, const TokenLogprob*)>& put, bool& go);
+
+    const DSparkStats& stats() const { return st_; }
+    int slot() const { return slot_; }
+
+private:
+    InklingEngine& eng_;
+    DSparkDraft& dsp_;
+    int slot_;
+    SamplerParams sp_, dec_sp_;
+    SpecOptions opts_;
+    DSparkStats st_;
+    bool greedy_ = true, pen_ = false, want_lp_ = false, host_rows_ = false;
+    int nv_ = 0;
+    std::mt19937_64 rng_;
+    struct Rate {
+        double rate = 0.0;
+        int n = 0;
+        void add(double tokens, double ms);
+    } rate_dec_, rate_spec_;
+    int off_left_ = 0;   // plain-decode steps left before the next drafting probe
+    int probe_left_;     // drafting steps before the gate may switch drafting off
+    int64_t step_ = 0;
+    std::vector<int32_t> pen_counts_, pen_ids_;
+    std::vector<float> logits_, work_, scratch_;
+    std::vector<int32_t> out_tok_;
+    std::vector<TokenLogprob> out_lp_;
+    int32_t decode_row(int32_t anchor, const SamplerParams& s, std::vector<float>* row);
+};
 
 } // namespace inkling

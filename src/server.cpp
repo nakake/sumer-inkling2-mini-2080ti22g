@@ -743,12 +743,18 @@ private:
 // do not depend on its neighbours.
 class BatchScheduler {
 public:
+    // draft: one DSpark draft shared by all slots. Its context follows one slot at a time (draft_slot_); while that
+    // request is the only one decoding (nothing queued or prefilling), it decodes speculatively.
     BatchScheduler(InklingEngine& engine, const InklingTokenizer& tok, int prefix_slots,
                    InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr,
-                   ServerMetrics* metrics = nullptr)
+                   ServerMetrics* metrics = nullptr, DSparkDraft* draft = nullptr)
         : engine_(engine), tok_(tok), cache_(prefix_slots, metrics), vision_(vision), vcache_(vcache),
-          metrics_(metrics), paged_(engine.is_paged_kv()), slot_free_(engine.max_batch(), true),
+          metrics_(metrics), draft_(draft), paged_(engine.is_paged_kv()), slot_free_(engine.max_batch(), true),
           slot_held_(engine.max_batch(), false) {
+        if (draft_ && !engine.can_verify()) {
+            std::fprintf(stderr, "[server] engine built without enable_speculative: draft model unused\n");
+            draft_ = nullptr;
+        }
         if (paged_) paged_stats_ = engine.paged_kv_stats();
         worker_ = std::thread([this] { loop(); });
     }
@@ -766,6 +772,7 @@ public:
     int queued() const { return queued_count_.load(); }
     int prefix_slots() const { return cache_.slots(); }
     bool paged() const { return paged_; }
+    bool speculative() const { return draft_ != nullptr; }
     PagedKVStats paged_stats() const {
         std::lock_guard<std::mutex> lk(stats_mu_);
         return paged_stats_;
@@ -827,6 +834,8 @@ public:
         std::lock_guard<std::mutex> lk(job->mu);
         if (!job->error.empty() && finish.empty()) throw std::runtime_error(job->error);
         res.finish_reason = finish.empty() ? job->finish : finish;
+        res.speculative = draft_ != nullptr;
+        res.spec = job->spec_stats;
         res.cached_tokens = job->cached;
         res.restore_ms = job->restore_ms;
         res.prefill_ms = job->prefill_ms;
@@ -853,6 +862,9 @@ private:
         int32_t next = 0;
         bool decoding = false;
         std::vector<int> keep_lens; // prompt prefixes to checkpoint once prefilled, increasing
+        // With a draft: speculative state (adaptive gate, RNG, penalty counts), used while the job decodes alone.
+        std::unique_ptr<PolicyRows> policy_rows;
+        std::unique_ptr<SpecSession> spec;
         std::chrono::steady_clock::time_point t_submit, t_admit, t_first;
         // shared with the connection thread (mu)
         std::mutex mu;
@@ -863,6 +875,7 @@ private:
         std::string error;
         int cached = 0;
         double restore_ms = 0.0, prefill_ms = 0.0, decode_ms = 0.0;
+        DSparkStats spec_stats;
         std::atomic<bool> cancel{false};
     };
     using JobPtr = std::shared_ptr<Job>;
@@ -885,8 +898,10 @@ private:
             j->finish = reason;
             j->error = error;
             if (j->decoding || j->emitted > 0) j->decode_ms = std::chrono::duration<double, std::milli>(now - j->t_first).count();
+            if (j->spec) j->spec_stats = j->spec->stats();
         }
         j->cv.notify_one();
+        if (j->slot >= 0 && j->slot == draft_slot_) drop_draft();
         if (j->slot >= 0) slot_free_[j->slot] = true;
         j->slot = -1;
         j->decoding = false;
@@ -898,7 +913,32 @@ private:
     void record_gpu_penalty(const JobPtr& j, int32_t t) {
         if (j->gp.policy || (j->gp.presence_penalty == 0.0f && j->gp.frequency_penalty == 0.0f)) return;
         if (t == tok_.eos_id() || t == tok_.eot_id() || tok_.is_special(t)) return;
-        engine_.record_penalty_token(j->slot, t);
+        // The speculative session keeps host counts next to the engine's, for its verify rows.
+        if (j->spec) j->spec->commit(t);
+        else engine_.record_penalty_token(j->slot, t);
+    }
+
+    // The draft cache keeps the rows it was given after its slot lets go (drafting writes only rows at or past its
+    // anchor), so draft_hist_ (the tokens of those rows) lets a request whose restored prefix matches pick it up.
+    void drop_draft() {
+        draft_slot_ = -1;
+        draft_pos_ = 0;
+    }
+    void note_draft(int pos, const int32_t* toks, int n, bool images) {
+        draft_hist_.resize(std::min(static_cast<size_t>(pos), draft_hist_.size()));
+        if (draft_hist_.size() != static_cast<size_t>(pos)) return; // a gap: the rows before pos are unknown
+        if (pos == 0) draft_hist_images_ = false;
+        draft_hist_images_ = draft_hist_images_ || images;
+        draft_hist_.insert(draft_hist_.end(), toks, toks + n);
+    }
+    // A job at its first prefill chunk can take over the draft if the draft's rows cover its restored prefix.
+    bool draft_covers(const Job& j) const {
+        if (j.prefilled == 0) return true;
+        if (draft_hist_images_ || static_cast<size_t>(j.prefilled) > draft_hist_.size()) return false;
+        for (const ImageSpanTag& t : j.pi.image_tags) {
+            if (t.offset < j.prefilled) return false;
+        }
+        return std::equal(draft_hist_.begin(), draft_hist_.begin() + j.prefilled, j.pi.tokens.begin());
     }
 
     void on_token(const JobPtr& j, int32_t t, std::optional<TokenLogprob> lp) {
@@ -918,7 +958,26 @@ private:
 
     void admit(const JobPtr& j) {
         j->t_admit = std::chrono::steady_clock::now();
+        if (j->slot == draft_slot_) drop_draft();
         engine_.reset_slot(j->slot);
+        if (draft_) {
+            SamplerParams sp;
+            sp.temperature = j->gp.temperature;
+            sp.top_k = j->gp.top_k;
+            sp.top_p = j->gp.top_p;
+            sp.min_p = j->gp.min_p;
+            sp.seed = j->gp.seed;
+            sp.presence_penalty = j->gp.presence_penalty;
+            sp.frequency_penalty = j->gp.frequency_penalty;
+            SpecOptions so;
+            if (j->gp.policy) {
+                j->policy_rows = std::make_unique<PolicyRows>(j->gp);
+                so.policy = j->policy_rows.get();
+            }
+            so.is_special = [this](int32_t t) { return tok_.is_special(t); };
+            so.top_logprobs = j->gp.logprobs ? j->gp.top_logprobs : -1;
+            j->spec = std::make_unique<SpecSession>(engine_, *draft_, j->slot, sp, so);
+        }
         if (paged_) {
             slot_held_[j->slot] = true;
             if (cache_.slots() > 0) {
@@ -1010,6 +1069,29 @@ private:
             budget -= n;
         }
         if (segs.empty()) return 0;
+        // The draft context follows one slot from its first prompt token: the slot that holds it, else a fresh
+        // prompt when no slot holds it (or nothing else runs). Its features are the rows of this forward.
+        int draft_seg = -1, draft_row = 0;
+        if (draft_) {
+            int row = 0;
+            for (size_t i = 0; i < picked.size(); ++i) {
+                const Job& j = *picked[i].j;
+                const bool holds = j.slot == draft_slot_ && j.prefilled == draft_pos_;
+                const bool first_chunk = j.prefilled == j.cached;
+                const bool claims = first_chunk && (draft_slot_ < 0 || active_.size() == 1) && draft_covers(j);
+                if (draft_seg < 0 && (holds || claims)) {
+                    draft_seg = static_cast<int>(i);
+                    draft_row = row;
+                }
+                row += picked[i].n;
+            }
+            if (draft_seg >= 0) {
+                draft_slot_ = picked[draft_seg].slot;
+                draft_pos_ = picked[draft_seg].j->prefilled;
+            } else if (std::any_of(picked.begin(), picked.end(), [&](const Seg& sg) { return sg.slot == draft_slot_; })) {
+                drop_draft();
+            }
+        }
         std::vector<std::vector<float>> logits;
         if (segs.size() == 1) {
             logits.resize(1);
@@ -1017,6 +1099,13 @@ private:
                                        segs[0].want_last_logits ? &logits[0] : nullptr, segs[0].overrides);
         } else {
             engine_.prefill_slots_packed(segs, &logits);
+        }
+        if (draft_seg >= 0) {
+            const Job& j = *picked[draft_seg].j;
+            const int n = picked[draft_seg].n;
+            draft_->inject(draft_pos_, draft_row, n);
+            note_draft(draft_pos_, j.pi.tokens.data() + draft_pos_, n, !j.pi.image_tags.empty());
+            draft_pos_ += n;
         }
         int packed_tokens = 0;
         // Every finished prompt's first token goes out before any checkpoint's device-to-host copy, so one job's
@@ -1095,7 +1184,47 @@ private:
         }
     }
 
+    // The draft-holding request decodes speculatively while it is the only request on the GPU: nothing else decodes,
+    // prefills or waits for a slot (a newcomer gets the next step, which batches as usual).
+    bool spec_step() {
+        if (!draft_ || draft_slot_ < 0) return false;
+        JobPtr solo;
+        for (const JobPtr& j : active_) {
+            if (j->slot < 0) continue;
+            if (solo || !j->decoding || j->slot != draft_slot_) return false;
+            solo = j;
+        }
+        if (!solo || !solo->spec || engine_.slot_pos(draft_slot_) != draft_pos_) return false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!pending_.empty()) return false;
+        }
+        const int slot = solo->slot;
+        const int pos0 = draft_pos_;
+        int32_t anchor = solo->next;
+        bool go = true;
+        // rows the step feeds: the anchor, then every emitted token but the last
+        std::vector<int32_t> fed{anchor};
+        const bool ran = solo->spec->step(anchor, solo->max_new - solo->emitted, [&](int32_t t, const TokenLogprob* lp) {
+            fed.push_back(t);
+            std::optional<TokenLogprob> l;
+            if (lp) l = *lp;
+            on_token(solo, t, std::move(l));
+            return solo->slot >= 0 && !solo->cancel.load() && !g_stop.load();
+        }, go);
+        if (!ran) return false; // the pool cannot take a row: the batched path evicts
+        const int advanced = engine_.slot_pos(slot) - pos0;
+        // emission stopped early (the job finished): rows past the fed tokens are unknown and stay out of the history
+        note_draft(pos0, fed.data(), std::min(advanced, static_cast<int>(fed.size())), false);
+        if (!go && solo->slot >= 0 && solo->max_new - solo->emitted > 0 && engine_.slot_pos(slot) >= engine_.max_context()) {
+            finish(solo, "length");
+        }
+        if (draft_slot_ == slot) draft_pos_ = engine_.slot_pos(slot);
+        return true;
+    }
+
     bool decode_step() {
+        if (spec_step()) return true;
         std::vector<int> slots;
         std::vector<int32_t> toks, out;
         std::vector<SamplerParams> sps;
@@ -1143,7 +1272,22 @@ private:
             any_logits = std::find(want.begin(), want.end(), true) != want.end();
         }
         if (rows.empty()) return false;
+        // The draft-holding slot's features are one row of this batch: injecting them keeps its context in sync,
+        // so the request goes speculative again as soon as it decodes alone.
+        int draft_row = -1;
+        if (draft_ && draft_slot_ >= 0) {
+            const auto it = std::find(slots.begin(), slots.end(), draft_slot_);
+            if (it != slots.end()) {
+                if (engine_.slot_pos(draft_slot_) == draft_pos_) draft_row = static_cast<int>(it - slots.begin());
+                else drop_draft();
+            }
+        }
         engine_.decode_batch(slots, toks, sps, out, any_logits ? &want : nullptr, any_logits ? &row_logits_ : nullptr);
+        if (draft_row >= 0) {
+            draft_->inject(draft_pos_, draft_row, 1);
+            note_draft(draft_pos_, &toks[draft_row], 1, false);
+            ++draft_pos_;
+        }
         for (size_t i = 0; i < rows.size(); ++i) {
             const JobPtr& j = rows[i];
             if (j->gp.policy && !j->gp.policy->try_accept(out[i])) out[i] = j->gp.policy->sample(row_logits_[i], j->gp, sps[i].seed);
@@ -1205,6 +1349,8 @@ private:
                 std::fprintf(stderr, "[server] batch step failed: %s\n", e.what());
                 deferred_captures_.clear();
                 for (const JobPtr& j : active_) if (j->slot >= 0) finish(j, "abort", e.what());
+                drop_draft();
+                draft_hist_.clear(); // a failure inside inject may have left the draft rows half written
                 try { engine_.reset(); } catch (...) {}
                 std::fill(slot_held_.begin(), slot_held_.end(), false);
             }
@@ -1328,6 +1474,11 @@ private:
     InklingVision* vision_ = nullptr;
     VisionEmbedCache* vcache_ = nullptr;
     ServerMetrics* metrics_ = nullptr;
+    DSparkDraft* draft_ = nullptr;
+    int draft_slot_ = -1;             // worker thread only: the slot whose positions [0, draft_pos_) the draft holds
+    int draft_pos_ = 0;
+    std::vector<int32_t> draft_hist_; // worker thread only: tokens of the draft cache's valid rows
+    bool draft_hist_images_ = false;  // some of those rows came from image embeddings
     const bool paged_;                // engine K/V is paged: GPU prefix cache + block-aware admission
     std::vector<bool> slot_free_;     // worker thread only
     std::vector<bool> slot_held_;     // worker thread only, paged: the slot still maps blocks (reset pending)
@@ -1870,7 +2021,8 @@ Reply dispatch(ServerCtx& ctx, const HttpRequest& req, int fd, bool keep_alive, 
             const BatchScheduler& b = *ctx.sched;
             return {200, std::string("{\"status\":\"ok\",\"model\":") + jstr(ctx.model) +
                              ",\"busy\":" + (b.active_slots() + b.queued() > 0 ? "true" : "false") +
-                             ",\"speculative\":false,\"max_batch\":" + std::to_string(b.max_batch()) +
+                             ",\"speculative\":" + (b.speculative() ? "true" : "false") +
+                             ",\"max_batch\":" + std::to_string(b.max_batch()) +
                              ",\"active_slots\":" + std::to_string(b.active_slots()) +
                              ",\"queued\":" + std::to_string(b.queued()) +
                              ",\"prefix_cache_slots\":" + std::to_string(b.prefix_slots()) +
@@ -2144,13 +2296,8 @@ int run_http_server(InklingEngine& engine,
         image_fetch
     };
     if (engine.max_batch() > 1) {
-        if (draft) {
-            std::fprintf(stderr, "[server] a draft model cannot be combined with max_batch > 1\n");
-            ::close(lfd);
-            return 1;
-        }
         ctx.sched = std::make_unique<BatchScheduler>(
-            engine, tokenizer, prefix_cache_slots, vision, &ctx.vision_cache, &ctx.metrics);
+            engine, tokenizer, prefix_cache_slots, vision, &ctx.vision_cache, &ctx.metrics, draft);
     }
 
     std::mutex conn_mu;

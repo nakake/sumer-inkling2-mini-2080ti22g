@@ -289,6 +289,46 @@ public:
         if (cow.size() != cow0 || sl.full_n != full_n0 || sl.swa_lo != swa_lo0 || sl.swa_hi != swa_hi0) sl.dirty = true;
     }
 
+    // Rolls slot s back to new_pos (speculative verify rejecting its tail): blocks holding no position below new_pos
+    // go back (a block other slots or prefix entries also reference just loses this slot's reference), and a partial
+    // tail block stays mapped, so the next write at new_pos lands in it (copied first if shared). SWA blocks below
+    // the window were already unmapped by the write being undone: rolling back further than that write's start
+    // would leave keys the next query reads unmapped, so that throws (nothing changes).
+    void truncate_slot(int s, int new_pos) {
+        Slot& sl = slot(s);
+        if (new_pos < 0 || new_pos > sl.pos) {
+            throw std::logic_error("paged kv: truncate slot " + std::to_string(s) + " to " + std::to_string(new_pos) +
+                                   " but it is at " + std::to_string(sl.pos));
+        }
+        if (new_pos == sl.pos) return;
+        const int keep = kv_blocks_for(new_pos);
+        if (has_swa() && new_pos > 0 && sl.swa_lo > swa_cut(new_pos)) {
+            throw std::logic_error("paged kv: truncate slot " + std::to_string(s) + " to " + std::to_string(new_pos) +
+                                   " needs SWA block " + std::to_string(swa_cut(new_pos)) + " that was already recycled");
+        }
+        bool changed = false;
+        if (has_full()) {
+            while (sl.full_n > keep) {
+                int& e = sl.full[--sl.full_n];
+                full_.dec_active(e);
+                e = -1;
+                changed = true;
+            }
+        }
+        if (has_swa()) {
+            const int R = cfg_.swa_ring_blocks;
+            while (sl.swa_hi > std::max(keep, sl.swa_lo)) {
+                int& e = sl.swa[--sl.swa_hi % R];
+                swa_.dec_active(e);
+                e = -1;
+                changed = true;
+            }
+            if (sl.swa_hi <= sl.swa_lo) sl.swa_lo = sl.swa_hi = std::min(sl.swa_lo, keep);
+        }
+        sl.pos = new_pos;
+        if (changed) sl.dirty = true;
+    }
+
     // Maps fresh blocks for positions [0, L) of an empty slot (host checkpoint restore: the caller fills them).
     void map_fresh(int s, int L) {
         Slot& sl = slot(s);

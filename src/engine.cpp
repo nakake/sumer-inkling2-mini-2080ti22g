@@ -183,7 +183,8 @@ InklingEngine::InklingEngine(const InklingWeights& weights, const EngineOptions&
     slot_conv_floats_ = static_cast<size_t>(n_steps) * per_layer_conv_floats;
     conv_slab_bytes_ = slot_conv_floats_ * sizeof(float); // one slot; the slab holds max_batch of them
     d_conv_slab_ = reinterpret_cast<float*>(alloc_gpu(conv_slab_bytes_ * max_batch_));
-    if (max_batch_ == 1) d_conv_backup_ = reinterpret_cast<float*>(alloc_gpu(conv_slab_bytes_)); // speculative only
+    const bool speculative = max_batch_ == 1 || opts_.enable_speculative;
+    if (speculative) d_conv_backup_ = reinterpret_cast<float*>(alloc_gpu(conv_slab_bytes_)); // one slot's state
     d_conv_snapshot_ = reinterpret_cast<float*>(alloc_gpu(conv_slab_bytes_));
 
     if (opts_.paged_kv) {
@@ -310,7 +311,7 @@ InklingEngine::InklingEngine(const InklingWeights& weights, const EngineOptions&
     CUDA_CHECK(cudaMemset(d_samp_scratch_, 0, cuda::gpu_sampler_scratch_bytes()));
 
     CUDA_CHECK(cudaHostAlloc(&h_pinned_token_, sizeof(int32_t), cudaHostAllocDefault));
-    if (max_batch_ == 1) {
+    if (speculative) {
         d_conv_hist_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(n_steps) * kMaxVerify * (2 * kv_dim + 2 * cfg.n_embd) * sizeof(float)));
     }
     d_verify_tok_ = reinterpret_cast<int32_t*>(alloc_gpu(kMaxVerify * sizeof(int32_t)));
@@ -348,7 +349,7 @@ InklingEngine::InklingEngine(const InklingWeights& weights, const EngineOptions&
         // Long single-stream contexts are checked too; the default 16384 (which DSpark allocates on top of) is not.
         size_t free_b = 0, total_b = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-        constexpr size_t kHeadroom = size_t(160) << 20;
+        const size_t kHeadroom = (size_t(160) << 20) + (paged_ ? 0 : opts_.kv_pool_extra_reserve_bytes);
         if (free_b < kHeadroom) {
             const double mib = 1024.0 * 1024.0;
             const std::string msg =
@@ -678,78 +679,116 @@ void InklingEngine::restore_conv_state(int new_pos) {
 // Bucket bounds are the largest KV length each captured decode graph is sized for (attention splits).
 static constexpr int kKvBucketBound[] = {256, 1024, 4096, 16384};
 
-void InklingEngine::verify_launch(const std::vector<int32_t>& tokens) {
+void InklingEngine::verify_launch(int slot, const std::vector<int32_t>& tokens) {
     const int B = static_cast<int>(tokens.size());
+    check_slot(slot);
     if (B < 1 || B > kMaxVerify || B > B_max_ || B > logits_rows_) throw std::runtime_error("verify_tokens: bad batch size");
-    if (cur_pos_ + B > full_cache_len_) throw std::runtime_error("verify_tokens: context limit exceeded");
-    if (paged_) throw std::runtime_error("speculative verify needs contiguous K/V (paged_kv off)");
-    save_conv_state();
+    if (!d_conv_backup_ || !d_conv_hist_) {
+        throw std::runtime_error("speculative verify with max_batch > 1 needs EngineOptions::enable_speculative");
+    }
+    const int pos = slot_pos(slot);
+    if (pos + B > full_cache_len_) throw std::runtime_error("verify_tokens: context limit exceeded");
+    // Slot 0 of the contiguous single-sequence engine keeps one graph per batch size (positions come from d_pos_).
+    // Other slots and paged tables run eagerly: run_layer addresses cur_slot_'s cache rows / block table and conv
+    // segment exactly as prefill_slot_chunk does, with the same kernels as the graphed verify.
+    const bool graphed = slot == 0 && max_batch_ == 1 && !paged_ && opts_.use_cuda_graph && can_use_cuda_graph_;
+    if (paged_) {
+        // Throws PagedKVOutOfBlocks before any state changes; accept_verified_slot gives back the rejected rows.
+        paged_prepare(slot, pos, B);
+        paged_upload_tables();
+    }
+    if (conv_slab_bytes_ > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(d_conv_backup_, d_conv_slab_ + static_cast<size_t>(slot) * slot_conv_floats_,
+                                   conv_slab_bytes_, cudaMemcpyDeviceToDevice, stream_));
+    }
     CUDA_CHECK(cudaMemcpyAsync(d_tokens_, tokens.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-    cuda::launch_fill_iota(d_pos_, cur_pos_, B, stream_);
+    cuda::launch_fill_iota(d_pos_, pos, B, stream_);
+    struct VerifyGuard {
+        InklingEngine& e;
+        ~VerifyGuard() { e.recording_ = e.verify_argmax_ = false; e.cur_slot_ = 0; }
+    } guard{*this};
     recording_ = true;
     verify_argmax_ = true;
-    try {
-        if (opts_.use_cuda_graph && can_use_cuda_graph_) {
-            if (!verify_graphs_[B]) {
-                CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
-                run_forward_internal(B, cur_pos_ + B, nullptr, true, false);
-                CUDA_CHECK(cudaStreamEndCapture(stream_, &verify_graph_defs_[B]));
-                CUDA_CHECK(cudaGraphInstantiate(&verify_graphs_[B], verify_graph_defs_[B], nullptr, nullptr, 0));
-            }
-            CUDA_CHECK(cudaGraphLaunch(verify_graphs_[B], stream_));
-        } else {
-            run_forward_internal(B, cur_pos_ + B, nullptr, true, false);
+    cur_slot_ = slot;
+    if (graphed) {
+        if (!verify_graphs_[B]) {
+            CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+            run_forward_internal(B, pos + B, nullptr, true, false);
+            CUDA_CHECK(cudaStreamEndCapture(stream_, &verify_graph_defs_[B]));
+            CUDA_CHECK(cudaGraphInstantiate(&verify_graphs_[B], verify_graph_defs_[B], nullptr, nullptr, 0));
         }
-    } catch (...) {
-        recording_ = verify_argmax_ = false;
-        throw;
+        CUDA_CHECK(cudaGraphLaunch(verify_graphs_[B], stream_));
+    } else {
+        run_forward_internal(B, pos + B, nullptr, true, false);
     }
-    recording_ = verify_argmax_ = false;
     CUDA_CHECK(cudaMemcpyAsync(h_verify_tok_, d_verify_tok_, B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
 }
 
-std::vector<int32_t> InklingEngine::verify_tokens(const std::vector<int32_t>& tokens) {
-    verify_launch(tokens);
-    const int B = static_cast<int>(tokens.size());
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-    verify_base_ = cur_pos_;
+// Called once the verify forward was enqueued: the slot sits past all B rows until accept_verified_slot.
+void InklingEngine::verify_finish(int slot, int B) {
+    verify_base_ = slot_pos(slot);
     verify_B_ = B;
-    cur_pos_ += B;
+    verify_slot_ = slot;
+    slot_pos_ref(slot) += B;
+    // d_pos_ held the verify positions; slot 0's B=1 decode graph reads its own position from d_pos_[0].
+    if (slot != 0) cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
+}
+
+std::vector<int32_t> InklingEngine::verify_tokens(const std::vector<int32_t>& tokens) {
+    return verify_tokens_slot(0, tokens);
+}
+
+std::vector<int32_t> InklingEngine::verify_tokens_slot(int slot, const std::vector<int32_t>& tokens) {
+    verify_launch(slot, tokens);
+    const int B = static_cast<int>(tokens.size());
+    verify_finish(slot, B);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
     return std::vector<int32_t>(h_verify_tok_, h_verify_tok_ + B);
 }
 
 std::vector<int32_t> InklingEngine::verify_tokens_logits(const std::vector<int32_t>& tokens, std::vector<float>& logits_out) {
+    return verify_tokens_logits_slot(0, tokens, logits_out);
+}
+
+std::vector<int32_t> InklingEngine::verify_tokens_logits_slot(int slot, const std::vector<int32_t>& tokens,
+                                                              std::vector<float>& logits_out) {
     const auto& cfg = weights_.cfg;
     const size_t nv = static_cast<size_t>(cfg.n_vocab_unpadded);
     if (!h_verify_logits_) {
         CUDA_CHECK(cudaHostAlloc(&h_verify_logits_, kMaxVerify * nv * sizeof(float), cudaHostAllocDefault));
     }
-    verify_launch(tokens);
+    verify_launch(slot, tokens);
     const int B = static_cast<int>(tokens.size());
-    // The verify graph softcaps every d_logits_ row in place before its argmax, so the rows are final.
+    // The verify forward softcaps every d_logits_ row in place before its argmax, so the rows are final.
     CUDA_CHECK(cudaMemcpy2DAsync(h_verify_logits_, nv * sizeof(float), d_logits_, static_cast<size_t>(cfg.n_vocab) * sizeof(float),
                                  nv * sizeof(float), B, cudaMemcpyDeviceToHost, stream_));
+    verify_finish(slot, B);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     logits_out.assign(h_verify_logits_, h_verify_logits_ + B * nv);
-    verify_base_ = cur_pos_;
-    verify_B_ = B;
-    cur_pos_ += B;
     return std::vector<int32_t>(h_verify_tok_, h_verify_tok_ + B);
 }
 
-void InklingEngine::accept_verified(int n_keep) {
+void InklingEngine::accept_verified(int n_keep) { accept_verified_slot(0, n_keep); }
+
+void InklingEngine::accept_verified_slot(int slot, int n_keep) {
+    if (slot != verify_slot_ || verify_B_ == 0) throw std::runtime_error("accept_verified: slot was not verified");
     if (n_keep < 1 || n_keep > verify_B_) throw std::runtime_error("accept_verified: bad row count");
-    if (max_batch_ > 1) throw std::runtime_error("speculative verify needs max_batch == 1");
     const auto& cfg = weights_.cfg;
     if (n_keep < verify_B_) {
-        cuda::launch_conv_rollback(d_conv_backup_, d_conv_slab_, d_conv_hist_, static_cast<int>(exec_plan_.size()),
-                                   cfg.n_head_kv * cfg.head_dim, cfg.n_embd, std::max(0, cfg.n_shortconv_l_cache - 1),
-                                   kMaxVerify, n_keep, stream_);
+        cuda::launch_conv_rollback(d_conv_backup_, d_conv_slab_ + static_cast<size_t>(slot) * slot_conv_floats_, d_conv_hist_,
+                                   static_cast<int>(exec_plan_.size()), cfg.n_head_kv * cfg.head_dim, cfg.n_embd,
+                                   std::max(0, cfg.n_shortconv_l_cache - 1), kMaxVerify, n_keep, stream_);
+        if (paged_) {
+            // Rows past the kept ones are never read again; blocks that hold only those go back to the pool.
+            paged_->truncate_slot(slot, verify_base_ + n_keep);
+            paged_upload_tables();
+        }
     }
-    cur_pos_ = verify_base_ + n_keep;
+    slot_pos_ref(slot) = verify_base_ + n_keep;
     // No sync: every consumer (dsp.inject, verify_tokens, decode_step) is ordered on stream_ after this.
-    cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
+    if (slot == 0) cuda::launch_fill_iota(d_pos_, cur_pos_, 1, stream_);
     verify_B_ = 0;
+    verify_slot_ = -1;
 }
 
 int InklingEngine::kv_bucket_for_pos(int pos) const {
@@ -1964,8 +2003,11 @@ void InklingEngine::init_paged_pools() {
     // Sized last, so the vision encoder (loaded before the engine) and every fixed workspace are already resident.
     size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    // Allocations made after the engine (the DSpark draft) are reserved too: on WSL2 an oversubscribed cudaMalloc
+    // does not fail but silently spills to system RAM.
+    const size_t reserve = kSafetyMargin + opts_.kv_pool_extra_reserve_bytes;
     size_t budget = opts_.kv_pool_mb > 0 ? static_cast<size_t>(opts_.kv_pool_mb) << 20
-                                         : (free_b > kSafetyMargin ? free_b - kSafetyMargin : 0);
+                                         : (free_b > reserve ? free_b - reserve : 0);
     budget = std::min(budget, worst);
     // Every position needs one full and (while in the window) one SWA row per layer kind: equal block counts first,
     // then whatever the capped pool leaves goes to the other.

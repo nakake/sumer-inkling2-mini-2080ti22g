@@ -49,6 +49,12 @@ struct EngineOptions {
     // Pool size: 0 sizes it from the free VRAM after every other allocation (minus a 512 MiB margin), capped at what
     // max_batch full-length sequences need.
     int kv_pool_mb = 0;
+    // Speculative verify on any slot (DSpark with max_batch > 1): allocates the short-conv backup / input history the
+    // rollback needs (one slot's worth). max_batch == 1 always has them; off keeps max_batch > 1 at zero extra VRAM.
+    bool enable_speculative = false;
+    // kv_pool_mb == 0: VRAM left free for allocations made after the engine (the DSpark draft) when sizing the pool,
+    // and added to the oversubscription check of contiguous multi-slot caches.
+    size_t kv_pool_extra_reserve_bytes = 0;
 
     // Optional steering vector (loads raw float32 [n_embd] or 1D .npy float32/float16)
     std::string steering_vec_path;
@@ -173,6 +179,14 @@ public:
     std::vector<int32_t> verify_tokens_logits(const std::vector<int32_t>& tokens, std::vector<float>& logits_out);
     // Keep the first n_keep rows of the last verify_tokens() call (KV beyond them is simply overwritten later).
     void accept_verified(int n_keep);
+    // Speculative verify of any slot (paged or contiguous; max_batch > 1 needs EngineOptions::enable_speculative).
+    // Slot 0 of a contiguous single-sequence engine is the graphed path above; every other case runs the same
+    // kernels eagerly. Paged: the verify write maps (and copy-on-writes) blocks for all rows, and
+    // accept_verified_slot returns the blocks of the rejected tail.
+    std::vector<int32_t> verify_tokens_slot(int slot, const std::vector<int32_t>& tokens);
+    std::vector<int32_t> verify_tokens_logits_slot(int slot, const std::vector<int32_t>& tokens, std::vector<float>& logits_out);
+    void accept_verified_slot(int slot, int n_keep);
+    bool can_verify() const { return d_conv_backup_ != nullptr; }
 
     // ---- Multi-sequence (continuous batching) API; slot 0 is the sequence the single-slot methods above use ----
     static constexpr int kMaxBatch = 32;
@@ -370,9 +384,11 @@ private:
     int32_t* d_verify_tok_ = nullptr;
     int32_t* h_verify_tok_ = nullptr;
     float* h_verify_logits_ = nullptr; // pinned [kMaxVerify][n_vocab_unpadded], allocated on first use
-    void verify_launch(const std::vector<int32_t>& tokens);
+    void verify_launch(int slot, const std::vector<int32_t>& tokens);
+    void verify_finish(int slot, int B);
     int verify_base_ = 0;
     int verify_B_ = 0;
+    int verify_slot_ = -1;
     // One graph per verify batch size: the verify forward reads positions from d_pos_ and uses the
     // position-derived attention split policy, so nothing in it depends on the host-side position.
     cudaGraphExec_t verify_graphs_[kMaxVerify + 1] = {};

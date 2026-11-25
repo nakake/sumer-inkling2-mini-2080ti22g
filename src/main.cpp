@@ -82,7 +82,9 @@ void print_usage(const char* prog) {
         "  --verify-decode <int>     verify-logits: also run N greedy decode steps and append their logits\n"
         "  --quiet                   Minimal output\n"
         "  --draft-model <path>      DSpark draft GGUF: speculative decoding in run / serve mode\n"
-        "                            (greedy: identical tokens; --temp > 0: exact rejection sampling)\n"
+        "                            (greedy: identical tokens; --temp > 0: exact rejection sampling). Works with\n"
+        "                            --paged-kv and --max-batch > 1 (serve: one shared draft, used while a single\n"
+        "                            request decodes; the auto-sized K/V pool leaves 1.6 GiB for it)\n"
         "  --draft-n <int>           Max drafted tokens per block (default: 3)\n"
         "  --draft-adaptive          Verify only the confident draft prefix, fall back to plain decode\n"
         "                            when drafting loses (default: on)\n"
@@ -255,14 +257,7 @@ CliArgs parse_args(int argc, char** argv) {
     }
     if (a.paged_kv < 0) a.paged_kv = a.max_batch > 1 ? 1 : 0;
     if (a.kv_pool_mb < 0) throw std::runtime_error("--kv-pool-mb must be >= 0");
-    if (a.paged_kv == 1 && !a.draft_model.empty()) {
-        throw std::runtime_error("--paged-kv cannot be combined with --draft-model: speculative verify reads contiguous K/V");
-    }
     if (a.max_batch > 1) {
-        if (!a.draft_model.empty()) {
-            throw std::runtime_error("--draft-model cannot be combined with --max-batch > 1: DSpark speculative decoding "
-                                     "lowers single-request latency, continuous batching raises multi-request throughput");
-        }
         // K/V scales with slots x context. Measured on the 22 GB 2080 Ti under WSL2: the CUDA context reserves
         // 1.2 GiB and the weights 16.6 GiB, leaving ~4.3 GiB; per slot the K/V is 48 layers x ring x 4 KiB, where a
         // context <= n_swa (1024) needs no SWA slack. 16 x 2048 (264 MiB/slot) would spill to system RAM.
@@ -359,6 +354,12 @@ EngineOptions make_engine_opts(const CliArgs& a) {
     eo.kv_type = a.kv_type;
     eo.paged_kv = a.paged_kv == 1;
     eo.kv_pool_mb = a.kv_pool_mb;
+    if (!a.draft_model.empty()) {
+        // The draft (~1.3 GiB: its K/V cache, the low-rank head and workspaces) is loaded after the engine; with
+        // max_batch > 1 the scheduler runs it on whichever request decodes alone.
+        eo.enable_speculative = true;
+        eo.kv_pool_extra_reserve_bytes = size_t(1600) << 20;
+    }
     eo.steering_vec_path = a.steering_vec;
     eo.steering_scale = a.steering_scale;
     eo.steering_layer = a.steering_layer;
