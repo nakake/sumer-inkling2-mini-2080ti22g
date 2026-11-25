@@ -45,9 +45,9 @@ cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;89"
 cmake --build build -j8
 
 # 単体カーネル精度・帯域テスト
-CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 274 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / Paged K/V / 長文脈ビット一致 / DSpark（Graph・ペナルティ・logprobs・json_schema 整合性）/ Tensor Core ViT Attention・量子化 mmproj 統合テストも実行）
+CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 278 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / Paged K/V / 長文脈ビット一致 / DSpark（Graph・ペナルティ・logprobs・json_schema 整合性・Paged K/V・連続バッチ併用）/ Tensor Core ViT Attention・量子化 mmproj 統合テストも実行）
 # OpenAI API 層のホスト側テスト（GPU 不使用。トークナイザ読み込みにモデル GGUF を使う。引数か $INKLING_MODEL で指定）
-./build/test_server_api                         # 1079 項目: chat template / tool_calls / JSON 文法（範囲・format・pattern）/ stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード・JPEG EXIF Orientation・超大画像自動リサイズ・外部 http(s):// URL・SSRF 防御 / プレフィックスチェックポイント計画 / paged K/V
+./build/test_server_api                         # 1103 項目: chat template / tool_calls / JSON 文法（範囲・format・pattern）/ stop / chunked / Bearer 認証・SSE ガード / /metrics / logprobs / Vision API・画像デコード・JPEG EXIF Orientation・超大画像自動リサイズ・外部 http(s):// URL・SSRF 防御 / プレフィックスチェックポイント計画 / paged K/V
 # HF → GGUF 変換スクリプト単体テスト（標準ライブラリのみ）
 python3 -m unittest -v tests/test_hf_to_inkling_gguf.py   # 27 項目: MXFP8/NVFP4 パック済みエキスパート変換・BF16 回帰・エラー検証
 ```
@@ -102,7 +102,7 @@ CUDA_VISIBLE_DEVICES=1 ./build/inkling-engine \
 CUDA_VISIBLE_DEVICES=1 ./build/inkling-engine \
   --model "$MAINLINE" --draft-model "$DSPARK" --mode serve --port 8089 --ctrl-dtype fp16
 ```
-**連続バッチ処理サーバ**（`--max-batch 2..32`。`--draft-model` との併用はエラー）:
+**連続バッチ処理サーバ**（`--max-batch 2..32`。`--draft-model` との併用可：アクティブ 1 系列のときは自動的に DSpark 投機デコードで低遅延化し、複数同時リクエスト時は連続バッチへ自動切替）:
 ```bash
 CUDA_VISIBLE_DEVICES=1 ./build/inkling-engine \
   --model "$MAINLINE" --mode serve --port 8089 --ctrl-dtype fp16 --max-batch 16   # 既定で paged K/V、--ctx 16384 --chunk 256
@@ -110,7 +110,7 @@ curl http://127.0.0.1:8089/health
 # {"status":"ok",...,"max_batch":16,"active_slots":3,"queued":0,"prefix_cache_slots":4,
 #  "paged_kv":{"full_used":913,"full_cached":12,"full_total":5958,"swa_used":246,"swa_cached":7,"swa_total":1296,...}}
 ```
-Paged K/V のフラグ: `--paged-kv` / `--no-paged-kv`（既定は `--max-batch > 1` で ON）、`--kv-pool-mb <n>`（プールの大きさ。既定 0 = 他のバッファを確保した後の空き VRAM − 512 MiB、上限は `--max-batch × --ctx` 分）。paged では `--ctx` の既定が単一系列と同じ 16384 になり（1 系列がプールを使える上限）、`--prefix-cache-slots 0` でプレフィックス共有を止められる（GPU 上のエントリは最大 32、ブロック不足時に LRU で追い出し）。`--draft-model` とは併用できない（投機検証は連続 KV 前提）。`/metrics` には `inkling_kv_blocks_{used,cached,total}{pool="full"|"swa"}` が増える。
+Paged K/V のフラグ: `--paged-kv` / `--no-paged-kv`（既定は `--max-batch > 1` で ON）、`--kv-pool-mb <n>`（プールの大きさ。既定 0 = 他のバッファを確保した後の空き VRAM − 512 MiB、上限は `--max-batch × --ctx` 分）。paged では `--ctx` の既定が単一系列と同じ 16384 になり（1 系列がプールを使える上限）、`--prefix-cache-slots 0` でプレフィックス共有を止められる（GPU 上のエントリは最大 32、ブロック不足時に LRU で追い出し）。`--draft-model` 併用時は自動で 1600 MiB を追加予約してプールを確保し、ロールバック時は末尾ブロックを解放する（単一アクティブ時は投機デコード、複数同時時は連続バッチへ自動切替、`/health` は `"speculative": true`）。`/metrics` には `inkling_kv_blocks_{used,cached,total}{pool="full"|"swa"}` が増える。
 **KV キャッシュ量子化**（`--kv-dtype int8|int4`。単一系列・連続バッチ・DSpark・プレフィックスキャッシュすべてで使える）:
 ```bash
 # 16 スロット × 4096（int8）/ 8192（int4）。--ctx 省略時の既定は下の表
@@ -474,6 +474,8 @@ HTTP 16 同時リクエスト（`--max-batch 16 --kv-dtype int8 --ctx 4096 --ctr
 **回帰**: `max_batch = 1` は経路が同じ（`--mode run` の greedy 96 トークン FNV-1a `c022cba35d135f3c` が Before と一致、`bench -p 512 -n 128 -r 3` pp512 2387 → 2399 t/s、tg128 87.25 → 87.29 t/s）。`bench-batch -p 128 -n 128 -r 2 --max-batch 16 --kv-dtype int8 --ctx 4096`: decode_step Before 35.96 ms / `--no-paged-kv` 36.10 ms / paged 36.21 ms（+0.7%、ブロックテーブル参照分）、pp_total 1361 / 1355 / 1349 t/s。
 
 **テスト**: `test_server_api` 619 / 619 PASS（ブロック管理の単体テスト 53 件 + `/metrics` の paged ゲージ 4 件を追加）、`test_kernels` 260 項目 PASS（paged 9 件: 連続 KV と paged の bitwise 一致 3 KV 型 × [prefill 1700 トークン・不揃いチャンクで SWA リング周回、packed prefill、decode_batch 40 ステップ]、GPU プレフィックス共有 P=58 / 634 を 3 スロットへ復元して非キャッシュ実行と bitwise 一致・ゼロコピー・copy-on-write 8 回・リセット後の参照漏れ 0、ホストチェックポイントの paged 復元、小プールでの LRU 追い出し + bitwise 一致 + 参照漏れ 0）、ビルド警告 0。
+
+**DSpark × Paged KV × 連続バッチ併用（2026-11-25）**: `--mode serve --max-batch 8 --kv-dtype int8 --paged-kv --draft-model "$DSPARK" --ctrl-dtype fp16` で起動し、ピーク VRAM `20147 MiB`、プール `1470 MiB`（`full_total 1654` / `swa_total 776`）、`/health` `"speculative": true`。単発 greedy 96 トークンは **`122.9` / `116.0 t/s`**（非投機 `93.8` / `94.2 t/s`）、4 並列バーストは全件 HTTP 200・`active_slots=4`・約 `52 t/s`/req・完了 `2.05 s`（非投機 `2.03 s`）、バースト後の単発は **`124.1` / `111.6 t/s`** で投機デコードへ自動復帰。全出力が非投機サーバとバイト一致。
 
 ### 改変モデル・動的変更（Mainline, `-p 64 -n 64 -r 1`, `ctrl=fp16`）
 | 設定 | `pp64` | `tg64` |
