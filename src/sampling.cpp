@@ -95,6 +95,42 @@ void build_target_dist(const float* logits, int n, const SamplerParams& sp, Spar
     for (size_t i = 0; i < cut; ++i) out.probs[i] = static_cast<float>(w[i] / tot);
 }
 
+void build_masked_target_dist(const float* logits, int n, const std::vector<int32_t>* allowed,
+                              const SamplerParams& sp, std::vector<float>& scratch, SparseDist& out) {
+    // exp((floor - mx) / T) is exactly 0 for any finite mx >= -softcap and T <= 1e5, in float and in double.
+    // std::max is a hardware compare (maxss), which -ffinite-math-only cannot fold away, so -inf maps to the floor.
+    constexpr float kFloor = -1e30f;
+    scratch.resize(static_cast<size_t>(n));
+    int live = 0;
+    if (allowed) {
+        std::fill(scratch.begin(), scratch.end(), kFloor);
+        for (int32_t id : *allowed) {
+            if (id < 0 || id >= n) continue;
+            scratch[id] = std::max(logits[id], kFloor);
+        }
+    } else {
+        for (int32_t i = 0; i < n; ++i) scratch[i] = std::max(logits[i], kFloor);
+    }
+    for (int32_t i = 0; i < n; ++i) live += scratch[i] > kFloor;
+    if (live == 0) {
+        out.ids.assign(1, allowed && !allowed->empty() ? (*allowed)[0] : 0);
+        out.probs.assign(1, 1.0f);
+        return;
+    }
+    build_target_dist(scratch.data(), n, sp, out);
+    // Floored ids carry weight 0, but SparseDist::sample's rounding fallback returns ids.back(): drop them.
+    size_t k = 0;
+    for (size_t i = 0; i < out.ids.size(); ++i) {
+        if (scratch[out.ids[i]] > kFloor) {
+            out.ids[k] = out.ids[i];
+            out.probs[k] = out.probs[i];
+            ++k;
+        }
+    }
+    out.ids.resize(k);
+    out.probs.resize(k);
+}
+
 bool speculative_accept_token(const SparseDist& p, const SparseDist& q, int32_t x, std::mt19937_64& rng, int32_t* out) {
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     const double px = p.prob_of(x), qx = q.prob_of(x);

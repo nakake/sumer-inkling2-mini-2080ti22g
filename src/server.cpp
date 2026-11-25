@@ -332,6 +332,20 @@ private:
     std::list<EncodedImage> entries_;
 };
 
+// The request's TokenPolicy as DSpark's row processor: pick() is the plain decode loop's own step below.
+class PolicyRows final : public SpecRowPolicy {
+public:
+    explicit PolicyRows(const GenParams& gp) : gp_(gp) {}
+    int32_t pick(std::vector<float>& row, int32_t gpu_tok, uint64_t seed) override {
+        return gp_.policy->try_accept(gpu_tok) ? gpu_tok : gp_.policy->sample(row, gp_, seed);
+    }
+    const std::vector<int32_t>* prepare(float* row, int n_vocab) override { return gp_.policy->prepare_row(row, n_vocab); }
+    void commit(int32_t t) override { gp_.policy->record(t); }
+
+private:
+    const GenParams& gp_;
+};
+
 class Generator {
 public:
     Generator(InklingEngine& engine, const InklingTokenizer& tok, DSparkDraft* draft, int prefix_slots,
@@ -484,13 +498,19 @@ public:
         } deferred{*this, cp_tokens, cp_tags, draft_extra, defer, std::uncaught_exceptions()};
 
         res.finish_reason = "length";
-        // A TokenPolicy or logprobs request needs every step's host logits, which speculative decoding skips;
-        // the draft verify path does not apply penalties.
-        if (draft_ && !gp.policy && !gp.logprobs && !has_gpu_pen) {
+        // Policy, logprobs and penalty requests run speculatively too: their verify rows are processed on the host
+        // exactly as this loop processes its decode rows (dspark.hpp SpecOptions).
+        if (draft_) {
             res.speculative = true;
             sp.seed = gp.seed;
+            PolicyRows policy_rows(gp);
+            SpecOptions so;
+            so.policy = gp.policy ? &policy_rows : nullptr;
+            so.is_special = [this](int32_t t) { return tok_.is_special(t); };
+            so.top_logprobs = gp.logprobs ? gp.top_logprobs : -1;
+            so.first_lp = cur_lp ? &*cur_lp : nullptr;
             // speculative_generate stops when this returns false; finish_reason records why
-            res.spec = speculative_generate(engine_, *draft_, tok, max_new, sp, [&](int32_t t) {
+            res.spec = speculative_generate(engine_, *draft_, tok, max_new, sp, so, [&](int32_t t, const TokenLogprob* lp) {
                 if (g_stop.load()) {
                     res.finish_reason = "abort";
                     return false;
@@ -500,7 +520,7 @@ public:
                     return false;
                 }
                 ++res.completion_tokens;
-                EmitAction act = emit(t, nullptr);
+                EmitAction act = emit(t, lp);
                 if (act == EmitAction::Stop) {
                     res.finish_reason = "stop";
                     return false;
@@ -1359,7 +1379,7 @@ void log_gen(const char* what, const GenResult& r) {
 
 void log_policy(const GenParams& gp) {
     if (gp.policy && gp.policy->masked_steps() > 0) {
-        std::fprintf(stderr, "[server] grammar: %d masked steps, %.3f ms/step mask+sample\n", gp.policy->masked_steps(),
+        std::fprintf(stderr, "[server] grammar: %d masked steps, %.3f ms/step mask\n", gp.policy->masked_steps(),
                      gp.policy->mask_ms() / gp.policy->masked_steps());
     }
 }

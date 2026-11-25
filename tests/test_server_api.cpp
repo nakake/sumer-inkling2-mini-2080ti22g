@@ -23,6 +23,7 @@
 #include "test_server_metrics.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -425,6 +426,52 @@ void test_policy(const InklingTokenizer& tok) {
         }
     }
     check(complete > 0, "at least one random constrained run terminated");
+
+    {
+        // prepare_row + record (DSpark's row-by-row verify) == sample(): same token, same processed row, and
+        // prepare_row itself advances nothing. With penalties, so the counts path is covered too.
+        bool same_tok = true, same_row = true, idempotent = true;
+        for (int trial = 0; trial < 4; ++trial) {
+            auto a = std::make_shared<TokenPolicy>(tok, 0.4f, 0.3f, cr.grammar, false);
+            auto b = std::make_shared<TokenPolicy>(tok, 0.4f, 0.3f, cr.grammar, false);
+            GenParams gp;
+            gp.temperature = trial % 2 ? 0.0f : 0.8f;
+            gp.top_p = trial == 2 ? 0.9f : 1.0f;
+            std::vector<float> logits(nv);
+            for (int step = 0; step < 400; ++step) {
+                for (auto& v : logits) v = nd(rng);
+                logits[tok.encode("Sure")[0]] = 50.0f;
+                if (ids.end_sampling >= 0) logits[ids.end_sampling] = 45.0f;
+                if (step == 3 && ids.thinking >= 0) logits[ids.thinking] = 60.0f;
+                const uint64_t seed = 77 + static_cast<uint64_t>(step);
+                std::vector<float> ra = logits, rb = logits, rc = logits;
+                const int32_t ta = a->sample(ra, gp, seed);
+                const std::vector<int32_t>* al = b->prepare_row(rc.data(), nv);
+                const std::vector<int32_t> al_copy = al ? *al : std::vector<int32_t>{};
+                al = b->prepare_row(rb.data(), nv);
+                idempotent = idempotent && std::memcmp(rb.data(), rc.data(), rb.size() * 4) == 0 &&
+                             (al ? *al : std::vector<int32_t>{}) == al_copy;
+                const int32_t tb = !al ? sample_candidates(rb.data(), nv, nullptr, 0, gp, seed)
+                                   : al->size() == 1 ? (*al)[0]
+                                   : sample_candidates(rb.data(), nv, al->data(), static_cast<int32_t>(al->size()), gp, seed);
+                b->record(tb);
+                same_tok = same_tok && ta == tb;
+                same_row = same_row && std::memcmp(ra.data(), rb.data(), ra.size() * 4) == 0;
+                if (ta != tb || ta == ids.end_sampling) break;
+            }
+        }
+        check(same_tok && same_row, "TokenPolicy prepare_row + record == sample (tokens and processed rows)");
+        check(idempotent, "TokenPolicy prepare_row does not advance state");
+        // after the JSON answer closes its message, only the end of sampling is left
+        auto c = make_token_policy(tok, parse_chat_request(parse_json(
+                     R"({"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}})")));
+        c->record(ids.text);
+        for (int32_t t : tok.encode("{}")) c->record(t);
+        c->record(ids.end_msg);
+        std::vector<float> rd(nv, 0.0f);
+        const std::vector<int32_t>* ad = c->prepare_row(rd.data(), nv);
+        check(ad && ad->size() == 1 && (*ad)[0] == ids.end_sampling, "TokenPolicy prepare_row after the JSON answer: only end_sampling");
+    }
 
     {
         // GPU-sampled fast path: kept only where the mask would allow it

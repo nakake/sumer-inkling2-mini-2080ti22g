@@ -1009,11 +1009,11 @@ void TokenPolicy::accept(int32_t t) {
     }
 }
 
-int32_t TokenPolicy::sample(std::vector<float>& logits, const GenParams& gp, uint64_t seed) {
-    const int32_t n = static_cast<int32_t>(logits.size());
+const std::vector<int32_t>* TokenPolicy::prepare_row(float* logits, int32_t n) {
     for (int32_t id : counts_ids_) {
         if (id < n) logits[id] -= frequency_ * static_cast<float>(counts_[static_cast<size_t>(id)]) + presence_;
     }
+    if (!grammar_) return nullptr;
     constexpr float kNegInf = -std::numeric_limits<float>::infinity();
     auto block = [&](int32_t id) {
         if (id >= 0 && id < n) logits[id] = kNegInf;
@@ -1024,60 +1024,56 @@ int32_t TokenPolicy::sample(std::vector<float>& logits, const GenParams& gp, uin
         block(ids_.msg_system);
         block(ids_.msg_tool);
     };
-    int32_t t;
-    if (!grammar_) {
-        t = sample_candidates(logits.data(), n, nullptr, 0, gp, seed);
-    } else {
-        switch (phase_) {
-            case Phase::Header:
-                if (!tools_active_) {
-                    // No tools: the next message must open a channel (the answer goes through <|content_text|>).
-                    allowed_.clear();
-                    for (int32_t id : {ids_.thinking, ids_.text, ids_.model}) {
-                        if (id >= 0) allowed_.push_back(id);
-                    }
-                    t = sample_candidates(logits.data(), n, allowed_.data(), static_cast<int32_t>(allowed_.size()), gp, seed);
-                    break;
-                }
-                if (!tool_called_) block_turn_end();
-                t = sample_candidates(logits.data(), n, nullptr, 0, gp, seed);
-                break;
-            case Phase::Thinking:
-                block_turn_end();
-                t = sample_candidates(logits.data(), n, nullptr, 0, gp, seed);
-                break;
-            case Phase::Tool:
-                block(ids_.msg_user);
-                block(ids_.msg_system);
-                block(ids_.msg_tool);
-                t = sample_candidates(logits.data(), n, nullptr, 0, gp, seed);
-                break;
-            case Phase::Content: {
-                const auto t0 = std::chrono::steady_clock::now();
+    switch (phase_) {
+        case Phase::Header:
+            if (!tools_active_) {
+                // No tools: the next message must open a channel (the answer goes through <|content_text|>).
                 allowed_.clear();
-                json_allowed_tokens(*matcher_, *vocab_, allowed_);
-                if (matcher_->can_finish()) {
-                    if (ids_.end_msg >= 0) allowed_.push_back(ids_.end_msg);
-                    if (ids_.end_sampling >= 0) allowed_.push_back(ids_.end_sampling);
+                for (int32_t id : {ids_.thinking, ids_.text, ids_.model}) {
+                    if (id >= 0) allowed_.push_back(id);
                 }
-                if (allowed_.empty()) {
-                    // Unreachable for a dead-end-free grammar; end the turn rather than emit an invalid token.
-                    t = ids_.end_sampling;
-                } else {
-                    t = sample_candidates(logits.data(), n, allowed_.data(), static_cast<int32_t>(allowed_.size()), gp, seed);
-                }
-                // Single writer (the sampling thread): relaxed load + store is enough, readers only need no tearing.
-                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-                mask_ns_.store(mask_ns_.load(std::memory_order_relaxed) + static_cast<int64_t>(ns), std::memory_order_relaxed);
-                masked_steps_.store(masked_steps_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-                break;
+                return &allowed_;
             }
-            case Phase::Closed:
-            default:
-                t = ids_.end_sampling;
-                break;
+            if (!tool_called_) block_turn_end();
+            return nullptr;
+        case Phase::Thinking:
+            block_turn_end();
+            return nullptr;
+        case Phase::Tool:
+            block(ids_.msg_user);
+            block(ids_.msg_system);
+            block(ids_.msg_tool);
+            return nullptr;
+        case Phase::Content: {
+            const auto t0 = std::chrono::steady_clock::now();
+            allowed_.clear();
+            json_allowed_tokens(*matcher_, *vocab_, allowed_);
+            if (matcher_->can_finish()) {
+                if (ids_.end_msg >= 0) allowed_.push_back(ids_.end_msg);
+                if (ids_.end_sampling >= 0) allowed_.push_back(ids_.end_sampling);
+            }
+            // Unreachable for a dead-end-free grammar; end the turn rather than emit an invalid token.
+            if (allowed_.empty()) allowed_.push_back(ids_.end_sampling);
+            // Single writer (the sampling thread): relaxed load + store is enough, readers only need no tearing.
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+            mask_ns_.store(mask_ns_.load(std::memory_order_relaxed) + static_cast<int64_t>(ns), std::memory_order_relaxed);
+            masked_steps_.store(masked_steps_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            return &allowed_;
         }
+        case Phase::Closed:
+        default:
+            allowed_.assign(1, ids_.end_sampling);
+            return &allowed_;
     }
+}
+
+int32_t TokenPolicy::sample(std::vector<float>& logits, const GenParams& gp, uint64_t seed) {
+    const int32_t n = static_cast<int32_t>(logits.size());
+    const std::vector<int32_t>* allowed = prepare_row(logits.data(), n);
+    // A single allowed id (Closed, a dead end) is taken as is, even if the row has it at -inf.
+    const int32_t t = !allowed ? sample_candidates(logits.data(), n, nullptr, 0, gp, seed)
+                      : allowed->size() == 1 ? (*allowed)[0]
+                      : sample_candidates(logits.data(), n, allowed->data(), static_cast<int32_t>(allowed->size()), gp, seed);
     accept(t);
     return t;
 }

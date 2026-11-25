@@ -20,6 +20,13 @@ struct SparseDist {
 // set) -> renormalize. temperature <= 0 gives the argmax as a point mass.
 void build_target_dist(const float* logits, int n_vocab, const SamplerParams& sp, SparseDist& out);
 
+// build_target_dist of a host-processed row (TokenPolicy / grammar): ids whose logit is -inf, and with `allowed`
+// every id outside it, get probability exactly 0 and never appear in `out`. sampling.cpp is built with
+// -ffast-math, so the -inf entries are clamped to a finite floor before any arithmetic touches them. A row with
+// nothing left falls back to a point mass on allowed[0] (or id 0).
+void build_masked_target_dist(const float* logits, int n_vocab, const std::vector<int32_t>* allowed,
+                              const SamplerParams& sp, std::vector<float>& scratch, SparseDist& out);
+
 // One step of exact speculative sampling (Leviathan et al.): draft token x was drawn from q. Accept x with
 // probability min(1, p(x) / q(x)); otherwise return a sample of normalize(max(0, p - q)). The result is
 // distributed exactly as p. Returns true when x was accepted (then *out = x).

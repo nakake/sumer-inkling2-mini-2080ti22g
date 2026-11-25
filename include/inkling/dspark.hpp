@@ -2,6 +2,7 @@
 
 #include "engine.hpp"
 #include "gguf.hpp"
+#include "logprobs.hpp"
 #include "types.hpp"
 #include <cstdint>
 #include <functional>
@@ -200,5 +201,36 @@ private:
 // uses exact speculative rejection sampling against the target distribution (sampling.hpp).
 DSparkStats speculative_generate(InklingEngine& engine, DSparkDraft& draft, int32_t first_tok, int max_new,
                                  const SamplerParams& sp, const std::function<bool(int32_t)>& emit);
+
+// Host row processing for speculative_generate (implemented by the server around its TokenPolicy, so this header
+// stays free of openai_api.hpp). Rows are clean softcapped target rows; the policy owns the penalties then.
+class SpecRowPolicy {
+public:
+    virtual ~SpecRowPolicy() = default;
+    // The plain decode loop's choice for one row: gpu_tok is what the GPU sampler picked from the unprocessed row.
+    // May modify the row exactly as that loop does (logprobs are read from it afterwards); commits the token.
+    virtual int32_t pick(std::vector<float>& row, int32_t gpu_tok, uint64_t seed) = 0;
+    // Processes the row in place without committing; returns the ids sampling is restricted to (nullptr: all).
+    virtual const std::vector<int32_t>* prepare(float* row, int n_vocab) = 0;
+    virtual void commit(int32_t t) = 0;
+};
+
+struct SpecOptions {
+    SpecRowPolicy* policy = nullptr;          // its penalties replace sp's (sp's are ignored)
+    // Without a policy, sp's presence / frequency penalties are applied to the host rows of every verify block
+    // and recorded on the engine's slot 0 for the plain decode fallback; is_special ids are never counted.
+    std::function<bool(int32_t)> is_special;
+    int top_logprobs = -1;                    // >= 0: compute a TokenLogprob for every emitted token
+    const TokenLogprob* first_lp = nullptr;   // passed along with first_tok
+};
+
+// Every token is emitted with its logprob (nullptr unless opts.top_logprobs >= 0). Without a policy, penalties or
+// logprobs this is the overload above, bit for bit. With them, every verified row goes to the host and is
+// processed exactly as the plain decode loop processes its row (server.cpp Generator::run), so greedy output
+// still matches the plain loop token for token and sampling stays exact rejection sampling against the processed
+// target distribution.
+DSparkStats speculative_generate(InklingEngine& engine, DSparkDraft& draft, int32_t first_tok, int max_new,
+                                 const SamplerParams& sp, const SpecOptions& opts,
+                                 const std::function<bool(int32_t, const TokenLogprob*)>& emit);
 
 } // namespace inkling

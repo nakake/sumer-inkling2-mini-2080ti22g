@@ -20,8 +20,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -2159,6 +2161,85 @@ int main() {
             tv0 *= 0.5;
             printf("[Test speculative_accept_block first-token marginal N=%d] tv=%.4f %s\n", NB, tv0, pass_fail(tv0 < 0.03));
         }
+        // Masked (grammar / TokenPolicy) rows: -inf ids and ids outside `allowed` get exactly 0 mass, and one-slot
+        // rejection against a draft that puts most of its mass on masked ids still reproduces the masked target.
+        {
+            const int V = 3000;
+            std::mt19937_64 r(777);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            std::uniform_real_distribution<double> uni(0.0, 1.0);
+            std::vector<float> row(V);
+            for (auto& v : row) v = -8.0f + nd(r);
+            for (int j = 0; j < 40; ++j) row[(j * 73) % V] = 3.0f + nd(r);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            for (int j = 0; j < 10; ++j) row[(j * 73) % V] = ninf; // the 10 strongest-looking candidates are blocked
+            std::vector<int32_t> allowed;
+            for (int id = 0; id < V; id += 3) allowed.push_back(id); // grammar restriction: every third id
+            const int N = 50000;
+            for (int variant = 0; variant < 3; ++variant) {
+                SamplerParams sp;
+                sp.temperature = 0.7f;
+                if (variant == 1) sp.top_p = 0.9f;
+                if (variant == 2) { sp.top_k = 20; sp.min_p = 0.02f; }
+                const std::vector<int32_t>* al = variant == 0 ? nullptr : &allowed;
+                SparseDist p;
+                std::vector<float> scratch;
+                build_masked_target_dist(row.data(), V, al, sp, scratch, p);
+                // reference: the same sampler over a row with masked ids removed (finite only)
+                std::vector<float> ref_row(V, -1e30f);
+                for (int id = 0; id < V; ++id) {
+                    const bool in = !al || id % 3 == 0;
+                    if (in && row[id] != ninf) ref_row[id] = row[id];
+                }
+                std::vector<double> pref(V, 0.0);
+                {
+                    std::vector<int32_t> live;
+                    for (int id = 0; id < V; ++id) if (ref_row[id] > -1e29f) live.push_back(id);
+                    std::vector<float> sub(live.size());
+                    for (size_t k = 0; k < live.size(); ++k) sub[k] = ref_row[live[k]];
+                    std::vector<int32_t> rid;
+                    std::vector<double> rpr;
+                    ref_target_dist(sub, sp, rid, rpr);
+                    for (size_t k = 0; k < rid.size(); ++k) pref[live[rid[k]]] = rpr[k];
+                }
+                bool masked_zero = true;
+                for (size_t k = 0; k < p.ids.size(); ++k) masked_zero &= pref[p.ids[k]] > 0.0 || p.probs[k] == 0.0f;
+                for (size_t k = 0; k < p.ids.size(); ++k) masked_zero &= ref_row[p.ids[k]] > -1e29f;
+                // draft: 70% on blocked / disallowed ids, 30% spread over the target's top ids
+                SparseDist q;
+                for (int j = 0; j < 10; ++j) { q.ids.push_back((j * 73) % V); q.probs.push_back(0.05f); }
+                for (int j = 0; j < 20; ++j) { q.ids.push_back(1 + 3 * j); q.probs.push_back(0.01f); }
+                for (int j = 0; j < 6 && j < static_cast<int>(p.ids.size()); ++j) {
+                    if (std::find(q.ids.begin(), q.ids.end(), p.ids[j]) == q.ids.end()) { q.ids.push_back(p.ids[j]); q.probs.push_back(0.05f); }
+                }
+                double qs = 0.0;
+                for (float x : q.probs) qs += x;
+                for (float& x : q.probs) x = static_cast<float>(x / qs);
+                std::vector<double> f(V, 0.0);
+                int masked_hits = 0;
+                for (int i = 0; i < N; ++i) {
+                    const int32_t x = q.sample(uni(r));
+                    int32_t out = -1;
+                    speculative_accept_token(p, q, x, r, &out);
+                    f[out] += 1.0;
+                    masked_hits += pref[out] == 0.0;
+                }
+                double tv = 0.0;
+                for (int v = 0; v < V; ++v) tv += std::fabs(f[v] / N - pref[v]);
+                tv *= 0.5;
+                printf("[Test masked speculative rejection variant=%d support=%zu N=%d] masked_hits=%d tv=%.4f %s\n", variant,
+                       p.ids.size(), N, masked_hits, tv, pass_fail(masked_zero && masked_hits == 0 && tv < 0.015));
+            }
+            // all-masked row: point mass on allowed[0], never NaN
+            std::vector<float> dead(V, ninf);
+            SparseDist pd;
+            std::vector<float> scratch;
+            SamplerParams sp; sp.temperature = 0.9f;
+            const std::vector<int32_t> one = {42};
+            build_masked_target_dist(dead.data(), V, &one, sp, scratch, pd);
+            printf("[Test masked target dist all -inf] point_mass=%d %s\n", (int)(pd.ids.size() == 1 && pd.ids[0] == 42),
+                   pass_fail(pd.ids.size() == 1 && pd.ids[0] == 42 && pd.probs[0] == 1.0f));
+        }
     }
 
     // 4b'. Presence / frequency penalties: softcap_only -> apply_penalties -> sample(softcap 0) vs an FP32 host
@@ -3223,6 +3304,190 @@ int main() {
                 printf("[Test DSpark CUDA Graph ON vs OFF (D=1..3, %d blocks)] identical=%d %s\n", checked, (int)ok, pass_fail(ok));
             } else {
                 printf("[Test DSpark CUDA Graph ON vs OFF] SKIP (no draft at %s)\n", draft_path.c_str());
+            }
+
+            // (e) DSpark with host rows (server.cpp Generator::run): penalties, logprobs and a json_schema TokenPolicy
+            //     run speculatively; greedy output must equal the plain decode loop token for token.
+            if (std::ifstream(draft_path).good()) {
+                DSparkDraft dsp(draft_path, eng, DSparkOptions{});
+                const ChatTokenIds cids = ChatTokenIds::from(mt);
+                struct PolicyRowsT final : SpecRowPolicy { // = server.cpp PolicyRows
+                    const GenParams& gp;
+                    explicit PolicyRowsT(const GenParams& g) : gp(g) {}
+                    int32_t pick(std::vector<float>& row, int32_t g, uint64_t seed) override {
+                        return gp.policy->try_accept(g) ? g : gp.policy->sample(row, gp, seed);
+                    }
+                    const std::vector<int32_t>* prepare(float* row, int n) override { return gp.policy->prepare_row(row, n); }
+                    void commit(int32_t t) override { gp.policy->record(t); }
+                };
+                struct Run { std::vector<int32_t> toks; std::vector<TokenLogprob> lps; DSparkStats st; };
+                auto run = [&](const std::vector<int32_t>& prompt, const GenParams& gp, bool spec, int max_new) {
+                    Run r;
+                    eng.reset();
+                    eng.set_chunk_callback([&](int pos0, int n) { dsp.inject(pos0, 0, n); });
+                    std::vector<float> lg;
+                    eng.prefill(prompt, &lg);
+                    eng.set_chunk_callback(nullptr);
+                    SamplerParams sp;
+                    sp.temperature = gp.temperature; sp.top_k = gp.top_k; sp.top_p = gp.top_p; sp.min_p = gp.min_p;
+                    const bool gpu_pen = !gp.policy && (gp.presence_penalty != 0.0f || gp.frequency_penalty != 0.0f);
+                    sp.presence_penalty = gpu_pen ? gp.presence_penalty : 0.0f;
+                    sp.frequency_penalty = gpu_pen ? gp.frequency_penalty : 0.0f;
+                    int32_t tok = gp.policy ? gp.policy->sample(lg, gp, gp.seed) : sample_host(lg, gp, gp.seed);
+                    std::optional<TokenLogprob> lp;
+                    if (gp.logprobs) lp = compute_token_logprob(lg, tok, gp.top_logprobs);
+                    auto is_end = [&](int32_t t) { return t == mt.eos_id() || t == mt.eot_id(); };
+                    if (spec) {
+                        PolicyRowsT rows(gp);
+                        SpecOptions so;
+                        so.policy = gp.policy ? &rows : nullptr;
+                        so.is_special = [&](int32_t t) { return mt.is_special(t); };
+                        so.top_logprobs = gp.logprobs ? gp.top_logprobs : -1;
+                        so.first_lp = lp ? &*lp : nullptr;
+                        sp.seed = gp.seed;
+                        r.st = speculative_generate(eng, dsp, tok, max_new, sp, so, [&](int32_t t, const TokenLogprob* l) {
+                            if (is_end(t)) return false;
+                            r.toks.push_back(t);
+                            if (l) r.lps.push_back(*l);
+                            return true;
+                        });
+                        return r;
+                    }
+                    std::vector<float> row;
+                    for (int step = 0; step < max_new; ++step) {
+                        if (is_end(tok)) break;
+                        r.toks.push_back(tok);
+                        if (lp) r.lps.push_back(*lp);
+                        if (step + 1 == max_new) break;
+                        if (gpu_pen && !mt.is_special(tok)) eng.record_penalty_token(0, tok);
+                        sp.seed = gp.seed + static_cast<uint64_t>(step) * 1315423911ULL;
+                        if (gp.policy || gp.logprobs) {
+                            const int32_t g = eng.decode_step(tok, sp, &row);
+                            tok = gp.policy ? (gp.policy->try_accept(g) ? g : gp.policy->sample(row, gp, sp.seed)) : g;
+                            if (gp.logprobs) lp = compute_token_logprob(row, tok, gp.top_logprobs);
+                        } else {
+                            tok = eng.decode_step(tok, sp, nullptr);
+                        }
+                    }
+                    return r;
+                };
+                auto chat = [&](const std::string& body) {
+                    ChatRequest cr = parse_chat_request(parse_json(body));
+                    cr.gp.policy = make_token_policy(mt, cr);
+                    return cr;
+                };
+                auto prompt_of = [&](const ChatRequest& cr) { return mt.encode(mt.format_chat(cr.messages, cr.fmt)); };
+                auto same_prefix = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+                    size_t i = 0;
+                    while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+                    return i;
+                };
+                // logprob agreement: same top ids, max |diff| over the chosen and top entries
+                auto lp_diff = [](const std::vector<TokenLogprob>& a, const std::vector<TokenLogprob>& b, bool& ids_ok) {
+                    float m = 0.0f;
+                    ids_ok = a.size() == b.size();
+                    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+                        ids_ok &= a[i].token_id == b[i].token_id && a[i].top.size() == b[i].top.size();
+                        m = std::max(m, std::fabs(a[i].logprob - b[i].logprob));
+                        for (size_t k = 0; k < a[i].top.size() && k < b[i].top.size(); ++k) {
+                            ids_ok &= a[i].top[k].token_id == b[i].top[k].token_id;
+                            m = std::max(m, std::fabs(a[i].top[k].logprob - b[i].top[k].logprob));
+                        }
+                    }
+                    return m;
+                };
+                // JSON content of a response: the bytes after the last <|content_text|> up to the end of the message
+                auto json_content = [&](const std::vector<int32_t>& t) {
+                    size_t start = t.size();
+                    for (size_t i = 0; i < t.size(); ++i) if (t[i] == cids.text) start = i + 1;
+                    std::string out;
+                    for (size_t i = start; i < t.size(); ++i) {
+                        if (t[i] == cids.end_msg || t[i] == cids.end_sampling) break;
+                        out += mt.decode_token(t[i]);
+                    }
+                    return out;
+                };
+                const char* kSchema = R"("response_format":{"type":"json_schema","json_schema":{"name":"city","strict":true,"schema":{"type":"object","properties":{"name":{"type":"string"},"population":{"type":"integer"},"landmarks":{"type":"array","items":{"type":"string"}}},"required":["name","population","landmarks"],"additionalProperties":false}}})";
+                auto json_ok = [&](const ChatRequest& cr, const std::string& content) {
+                    JsonMatcher m(cr.grammar);
+                    if (content.empty() || !m.advance(content) || !m.can_finish()) return false;
+                    try {
+                        const Json j = parse_json(content);
+                        return j.is_obj() && j.get("name") && j.get("population") && j.get("landmarks");
+                    } catch (const std::exception&) {
+                        return false;
+                    }
+                };
+                const std::string user = R"("messages":[{"role":"user","content":"Describe a small fictional harbor town: its name, population and a few landmarks. Repeat nothing."}])";
+                // penalties, greedy, n = 96
+                {
+                    ChatRequest a = chat("{" + user + R"(,"temperature":0,"presence_penalty":0.8,"frequency_penalty":0.6,"reasoning_effort":0)" + "}");
+                    ChatRequest b = chat("{" + user + R"(,"temperature":0,"presence_penalty":0.8,"frequency_penalty":0.6,"reasoning_effort":0)" + "}");
+                    ChatRequest c = chat("{" + user + R"(,"temperature":0,"reasoning_effort":0)" + "}");
+                    const auto pr = prompt_of(a);
+                    const Run ref = run(pr, a.gp, false, 96), sp = run(pr, b.gp, true, 96), nopen = run(pr, c.gp, true, 96);
+                    const bool ok = ref.toks == sp.toks && ref.toks.size() == 96 && sp.st.accepted > 0;
+                    printf("[Test DSpark penalties greedy parity (pres 0.8 freq 0.6, n=%zu)] identical=%d (prefix %zu) "
+                           "differs_from_unpenalized=%d steps=%lld accepted=%lld/%lld %s\n", ref.toks.size(), (int)(ref.toks == sp.toks),
+                           same_prefix(ref.toks, sp.toks), (int)(nopen.toks != ref.toks), (long long)sp.st.steps,
+                           (long long)sp.st.accepted, (long long)sp.st.drafted, pass_fail(ok && nopen.toks != ref.toks));
+                }
+                // logprobs, greedy, n = 64
+                {
+                    ChatRequest a = chat("{" + user + R"(,"temperature":0,"logprobs":true,"top_logprobs":5,"reasoning_effort":0)" + "}");
+                    const auto pr = prompt_of(a);
+                    const Run ref = run(pr, a.gp, false, 64), sp = run(pr, a.gp, true, 64);
+                    bool ids_ok = false;
+                    const float d = lp_diff(ref.lps, sp.lps, ids_ok);
+                    const bool ok = ref.toks == sp.toks && ref.toks.size() == 64 && ref.lps.size() == 64 && ids_ok &&
+                                    d <= 1e-5f && sp.st.accepted > 0;
+                    printf("[Test DSpark logprobs greedy parity (top 5, n=%zu)] identical=%d top_ids=%d max_lp_diff=%.3e "
+                           "steps=%lld accepted=%lld/%lld %s\n", ref.toks.size(), (int)(ref.toks == sp.toks), (int)ids_ok, d,
+                           (long long)sp.st.steps, (long long)sp.st.accepted, (long long)sp.st.drafted, pass_fail(ok));
+                }
+                // json_schema TokenPolicy (thinking + JSON content), greedy
+                const int n_json = 384;
+                {
+                    const std::string body = "{" + user + R"(,"temperature":0,"reasoning_effort":0.5,)" + kSchema + "}";
+                    ChatRequest a = chat(body), b = chat(body);
+                    const auto pr = prompt_of(a);
+                    const Run ref = run(pr, a.gp, false, n_json), sp = run(pr, b.gp, true, n_json);
+                    const std::string ca = json_content(ref.toks), cb = json_content(sp.toks);
+                    const bool va = json_ok(a, ca), vb = json_ok(b, cb);
+                    const bool thought = std::find(sp.toks.begin(), sp.toks.end(), cids.thinking) != sp.toks.end();
+                    const bool ok = ref.toks == sp.toks && va && vb && sp.st.accepted > 0;
+                    printf("[Test DSpark json_schema greedy parity (effort 0.5, %zu/%zu tokens, thinking=%d)] identical=%d "
+                           "(prefix %zu) valid_json plain=%d spec=%d masked_steps=%d steps=%lld accepted=%lld/%lld %s\n  %s\n",
+                           ref.toks.size(), sp.toks.size(), (int)thought, (int)(ref.toks == sp.toks), same_prefix(ref.toks, sp.toks),
+                           (int)va, (int)vb, b.gp.policy->masked_steps(), (long long)sp.st.steps, (long long)sp.st.accepted,
+                           (long long)sp.st.drafted, pass_fail(ok), cb.c_str());
+                }
+                // combined: json_schema + presence penalty + logprobs, temperature 0.7
+                {
+                    bool ok = true;
+                    for (uint64_t seed : {1ULL, 2ULL, 3ULL}) {
+                        const std::string body = "{" + user + R"(,"temperature":0.7,"presence_penalty":0.5,"logprobs":true,"top_logprobs":3,"reasoning_effort":0.5,"seed":)" +
+                                                 std::to_string(seed) + "," + kSchema + "}";
+                        ChatRequest a = chat(body);
+                        const auto pr = prompt_of(a);
+                        const Run sp = run(pr, a.gp, true, n_json);
+                        const std::string cb = json_content(sp.toks);
+                        bool finite = sp.lps.size() == sp.toks.size();
+                        for (const auto& l : sp.lps) {
+                            finite &= std::isfinite(l.logprob) && l.logprob <= 0.0f && l.logprob > kMaskedLogprob;
+                            for (const auto& e : l.top) finite &= std::isfinite(e.logprob);
+                        }
+                        const bool v = json_ok(a, cb);
+                        ok &= v && finite && sp.st.steps > 0;
+                        printf("[Test DSpark json_schema+presence+logprobs temp 0.7 seed=%llu] tokens=%zu valid_json=%d "
+                               "finite_logprobs=%d steps=%lld decode_steps=%lld accepted=%lld/%lld\n  %s\n",
+                               (unsigned long long)seed, sp.toks.size(), (int)v, (int)finite, (long long)sp.st.steps,
+                               (long long)sp.st.decode_steps, (long long)sp.st.accepted, (long long)sp.st.drafted, cb.c_str());
+                    }
+                    printf("[Test DSpark json_schema+presence+logprobs temp 0.7 (3 seeds)] %s\n", pass_fail(ok));
+                }
+            } else {
+                printf("[Test DSpark host-row parity] SKIP (no draft at %s)\n", draft_path.c_str());
             }
 
             // (d) Multimodal prefill_multimodal: overriding tokens with exact tok_norm(tok_embd) matches text prefill;

@@ -236,6 +236,14 @@ public:
     // without penalties) the mask only removes a few ids, so keeping an allowed t is exact rejection sampling and
     // skips the host sampler. Records t and returns true when it is kept; otherwise call sample().
     bool try_accept(int32_t t);
+    // sample() split in two for speculative verification, where a row is processed before its token is known.
+    // prepare_row applies the penalties and the -inf blocks to `logits` exactly as sample() does, without
+    // advancing any state, and returns the ids sampling is restricted to (nullptr: every id). In the JSON content
+    // the grammar mask is that restriction and the row itself stays unmasked, as in sample() (so logprobs see the
+    // same row). The returned vector stays valid until the next call on this policy.
+    const std::vector<int32_t>* prepare_row(float* logits, int32_t n);
+    // Records a committed token (sample() and try_accept() already do).
+    void record(int32_t t) { accept(t); }
 
     // Safe to read from another thread while the sampling thread is still running (the batch scheduler's
     // connection thread logs them after a cancel, possibly mid decode_step).

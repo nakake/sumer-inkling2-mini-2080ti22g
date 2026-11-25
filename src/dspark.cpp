@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
@@ -632,6 +633,13 @@ struct RateEwma {
 
 DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t first_tok, int max_new,
                                  const SamplerParams& sp, const std::function<bool(int32_t)>& emit) {
+    return speculative_generate(eng, dsp, first_tok, max_new, sp, SpecOptions{},
+                                [&](int32_t t, const TokenLogprob*) { return emit(t); });
+}
+
+DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t first_tok, int max_new,
+                                 const SamplerParams& sp, const SpecOptions& opts,
+                                 const std::function<bool(int32_t, const TokenLogprob*)>& emit) {
     using clk = std::chrono::steady_clock;
     auto ms_since = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     DSparkStats st;
@@ -647,12 +655,47 @@ DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t f
                                   // in a probe would otherwise send a good span straight back to plain decode)
     int64_t step = 0;
 
-    auto put = [&](int32_t t) {
+    // Host rows: the verify rows come back to the host and are processed one by one in commit order (row i
+    // depends on the tokens committed before it). Without these the GPU argmax / plain rejection path is kept.
+    SpecRowPolicy* const pol = opts.policy;
+    const bool pen = !pol && (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
+    const bool want_lp = opts.top_logprobs >= 0;
+    const bool host_rows = pol || pen || want_lp;
+    SamplerParams dec_sp = sp; // plain decode steps: a policy applies its penalties on the host row itself
+    if (pol) dec_sp.presence_penalty = dec_sp.frequency_penalty = 0.0f;
+    std::vector<int32_t> pen_counts, pen_ids;
+    std::vector<float> work, scratch;
+    SparseDist pd;
+    std::vector<int32_t> out_tok;
+    std::vector<TokenLogprob> out_lp;
+    // Same arithmetic as k_apply_penalties (sampler.cu): logit - (freq * count + pres), unfused. This file is not
+    // built with FMA contraction (only sampling.cpp gets -march=native), so the rows match decode_step's bitwise.
+    auto apply_pen = [&](float* row) {
+        for (int32_t id : pen_ids) {
+            row[id] = row[id] - (sp.frequency_penalty * static_cast<float>(pen_counts[id]) + sp.presence_penalty);
+        }
+    };
+    // A committed token is penalized from the next row on; the engine's slot-0 counts track the host ones so a
+    // plain decode_step in between applies exactly the same penalties.
+    auto commit = [&](int32_t t) {
+        if (pol) {
+            pol->commit(t);
+            return;
+        }
+        if (!pen || t < 0 || t >= nv || (opts.is_special && opts.is_special(t))) return;
+        if (pen_counts.empty()) pen_counts.assign(static_cast<size_t>(nv), 0);
+        if (pen_counts[t]++ == 0) pen_ids.push_back(t);
+        eng.record_penalty_token(0, t);
+    };
+
+    auto put = [&](int32_t t, const TokenLogprob* lp) {
         ++st.tokens;
-        return emit(t) && st.tokens < max_new;
+        return emit(t, lp) && st.tokens < max_new;
     };
     int32_t anchor = first_tok;
-    bool go = max_new > 0 && put(anchor);
+    bool go = max_new > 0 && put(anchor, opts.first_lp);
+    // The policy sampled (and recorded) first_tok itself; penalties count it before the second token's row.
+    if (go && !pol) commit(anchor);
     while (go) {
         const int p = eng.current_pos();
         const int room = eng.max_context() - p; // rows the target can still take
@@ -687,9 +730,19 @@ DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t f
         }
 
         if (d_eff == 0) {
-            SamplerParams s = sp;
+            SamplerParams s = dec_sp;
             s.seed = sp.seed + static_cast<uint64_t>(step) * 1315423911ULL; // same schedule as the plain loop
-            const int32_t next = eng.decode_step(anchor, s, nullptr);
+            int32_t next;
+            std::optional<TokenLogprob> lp;
+            if (!host_rows) {
+                next = eng.decode_step(anchor, s, nullptr);
+            } else {
+                // decode_step applies the GPU penalties (recorded by commit) and returns the processed row.
+                const int32_t g = eng.decode_step(anchor, s, (pol || want_lp) ? &work : nullptr);
+                next = pol ? pol->pick(work, g, s.seed) : g;
+                if (!pol) commit(next);
+                if (want_lp) lp = compute_token_logprob(work, next, opts.top_logprobs);
+            }
             dsp.inject(p, 0, 1);
             const auto t2 = clk::now();
             st.decode_ms += ms_since(t1, t2);
@@ -697,25 +750,76 @@ DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t f
             rate_dec.add(1.0, ms_since(t1, t2));
             if (drafting) rate_spec.add(1.0, ms_since(t0, t2));
             anchor = next;
-            go = put(anchor);
+            go = put(anchor, lp ? &*lp : nullptr);
         } else {
             std::vector<int32_t> block(1 + d_eff);
             block[0] = anchor;
             std::copy(blk->tokens.begin(), blk->tokens.begin() + d_eff, block.begin() + 1);
-            int n = 0;
-            int32_t next = 0;
-            if (greedy) {
-                const std::vector<int32_t> tgt = eng.verify_tokens(block);
-                while (n < d_eff && block[1 + n] == tgt[n]) ++n;
-                next = tgt[n];
-            } else {
-                eng.verify_tokens_logits(block, logits);
+            if (!greedy) {
                 q.resize(d_eff);
                 for (int i = 0; i < d_eff; ++i) {
                     q[i].ids.assign(blk->cand_ids.begin() + i * blk->K, blk->cand_ids.begin() + (i + 1) * blk->K);
                     q[i].probs.assign(blk->cand_q.begin() + i * blk->K, blk->cand_q.begin() + (i + 1) * blk->K);
                 }
+            }
+            int n = 0;
+            int32_t next = 0;
+            if (!host_rows && greedy) {
+                const std::vector<int32_t> tgt = eng.verify_tokens(block);
+                while (n < d_eff && block[1 + n] == tgt[n]) ++n;
+                next = tgt[n];
+            } else if (!host_rows) {
+                eng.verify_tokens_logits(block, logits);
                 n = speculative_accept_block(logits.data(), nv, block.data() + 1, q.data(), d_eff, sp, rng, &next);
+            } else {
+                // Row i is the target's prediction after block[i]; every token before it is committed by now.
+                eng.verify_tokens_logits(block, logits);
+                out_tok.clear();
+                out_lp.clear();
+                const uint64_t seed = sp.seed + static_cast<uint64_t>(step) * 1315423911ULL;
+                for (int i = 0; i <= d_eff; ++i) {
+                    float* row = logits.data() + static_cast<size_t>(i) * nv;
+                    int32_t t;
+                    bool accepted;
+                    if (greedy) {
+                        // The plain loop's row and pick; pick() takes a vector, logprobs read the processed row.
+                        if (pol) {
+                            work.assign(row, row + nv);
+                            const int32_t g = static_cast<int32_t>(std::max_element(work.begin(), work.end()) - work.begin());
+                            t = pol->pick(work, g, seed);
+                        } else {
+                            if (pen) apply_pen(row);
+                            t = static_cast<int32_t>(std::max_element(row, row + nv) - row);
+                            commit(t);
+                            if (want_lp) work.assign(row, row + nv);
+                        }
+                        accepted = i < d_eff && block[1 + i] == t;
+                    } else {
+                        const std::vector<int32_t>* allowed = nullptr;
+                        if (pol) {
+                            allowed = pol->prepare(row, nv);
+                            build_masked_target_dist(row, nv, allowed, sp, scratch, pd);
+                        } else {
+                            if (pen) apply_pen(row);
+                            build_target_dist(row, nv, sp, pd);
+                        }
+                        if (i < d_eff) {
+                            accepted = speculative_accept_token(pd, q[i], block[1 + i], rng, &t);
+                        } else {
+                            t = pd.sample(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
+                            accepted = false;
+                        }
+                        commit(t);
+                        if (want_lp) work.assign(row, row + nv);
+                    }
+                    out_tok.push_back(t);
+                    if (want_lp) out_lp.push_back(compute_token_logprob(work, t, opts.top_logprobs));
+                    if (!accepted) {
+                        n = i;
+                        next = t;
+                        break;
+                    }
+                }
             }
             eng.accept_verified(n + 1);
             dsp.inject(p, 0, n + 1);
@@ -725,8 +829,9 @@ DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t f
             st.drafted += d_eff;
             st.accepted += n;
             rate_spec.add(n + 1.0, ms_since(t0, t2));
-            for (int i = 0; i < n && go; ++i) go = put(block[1 + i]);
-            if (go) go = put(next);
+            auto lp_of = [&](int i) { return want_lp ? &out_lp[static_cast<size_t>(i)] : nullptr; };
+            for (int i = 0; i < n && go; ++i) go = put(block[1 + i], lp_of(i));
+            if (go) go = put(next, lp_of(n));
             anchor = next;
         }
         // Drafting is clearly not paying for itself on this span: decode plainly and probe again later.
