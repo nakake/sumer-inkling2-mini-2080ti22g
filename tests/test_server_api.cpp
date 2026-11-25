@@ -658,6 +658,8 @@ void test_numeric_validation() {
     check(gen_status(R"({"seed":-9223372036854775808})") == 0, "seed == -2^63 accepted");
     check(parse_gen_params(parse_json(R"({"seed":-1})")).seed == ~uint64_t{0}, "negative seed wraps like int64");
     check(parse_gen_params(parse_json(R"({"seed":"42"})")).seed == 42, "numeric string seed");
+    check(parse_gen_params(parse_json(R"({"seed":0})")).seeded && !parse_gen_params(parse_json("{}")).seeded,
+          "an explicit seed (even 0) is remembered, a default one is not");
     check(parse_gen_params(parse_json(R"({"top_k":1e300})")).top_k == std::numeric_limits<int>::max(), "huge top_k clamps to INT_MAX");
     check(parse_gen_params(parse_json(R"({"top_k":-5})")).top_k == 0, "negative top_k clamps to 0");
     check(std::isfinite(parse_gen_params(parse_json(R"({"temperature":1e300})")).temperature), "huge temperature stays a finite float");

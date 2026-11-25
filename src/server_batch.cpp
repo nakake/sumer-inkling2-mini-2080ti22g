@@ -183,6 +183,7 @@ void BatchScheduler::admit(const JobPtr& j) {
         }
         so.is_special = [this](int32_t t) { return tok_.is_special(t); };
         so.top_logprobs = j->gp.logprobs ? j->gp.top_logprobs : -1;
+        so.timing_independent = j->gp.seeded;
         j->spec = std::make_unique<SpecSession>(engine_, *draft_, j->slot, sp, so);
     }
     if (paged_) {

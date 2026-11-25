@@ -839,7 +839,7 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
     if (drafting && probe_left_ > 0) --probe_left_;
     if (o.adaptive && drafting && probe_left_ == 0 && rate_dec_.n > 0 && rate_spec_.n > 0 &&
         rate_spec_.rate < kGateMargin * rate_dec_.rate) {
-        off_left_ = o.probe_interval;
+        off_left_ = opts_.timing_independent ? 0 : o.probe_interval;
     }
     ++step_;
     return true;

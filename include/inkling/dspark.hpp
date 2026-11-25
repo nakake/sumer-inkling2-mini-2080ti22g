@@ -224,6 +224,10 @@ struct SpecOptions {
     std::function<bool(int32_t)> is_special;
     int top_logprobs = -1;                    // >= 0: compute a TokenLogprob for every emitted token
     const TokenLogprob* first_lp = nullptr;   // passed along with first_tok
+    // Never fall back to plain decode on measured rates (DSparkOptions::probe_interval 0 for this sequence only):
+    // with temperature > 0 drafting and plain decode draw differently, so the fallback makes a seeded sequence
+    // depend on timing. The confidence cut of the drafted prefix stays.
+    bool timing_independent = false;
 };
 
 // Every token is emitted with its logprob (nullptr unless opts.top_logprobs >= 0). Without a policy, penalties or

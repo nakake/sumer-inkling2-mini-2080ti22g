@@ -147,6 +147,7 @@ GenResult Generator::run(const PromptInput& pi, const GenParams& gp,
         so.is_special = [this](int32_t t) { return tok_.is_special(t); };
         so.top_logprobs = gp.logprobs ? gp.top_logprobs : -1;
         so.first_lp = cur_lp ? &*cur_lp : nullptr;
+        so.timing_independent = gp.seeded;
         // speculative_generate stops when this returns false; finish_reason records why
         res.spec = speculative_generate(engine_, *draft_, tok, max_new, sp, so, [&](int32_t t, const TokenLogprob* lp) {
             if (g_stop.load()) {

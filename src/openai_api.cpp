@@ -179,6 +179,7 @@ GenParams parse_gen_params(const Json& req) {
             throw RequestError(400, "'seed' must be a 64-bit signed integer", "seed");
         }
         gp.seed = static_cast<uint64_t>(static_cast<int64_t>(*v));
+        gp.seeded = true;
     } else {
         gp.seed = random_u64();
     }
