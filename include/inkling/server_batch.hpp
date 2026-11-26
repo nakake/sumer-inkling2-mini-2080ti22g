@@ -21,9 +21,11 @@ namespace inkling {
 // checkpoint when one matches), prefills one chunk of one admitted request, then decodes every decoding slot in a
 // single decode_batch. Tokens travel to the request's connection thread through a per-request queue, so socket
 // writes never block the GPU loop; a client that stops reading or disconnects cancels its request, and the slot
-// is released on the next step. Prefill chunks are those of a single-sequence prefill of the same request (ending
-// at each checkpoint it takes) and every decode row computes exactly what decode_step would, so a request's tokens
-// do not depend on its neighbours.
+// is released on the next step. Every decode row computes exactly what decode_step would, but a request's tokens can
+// still depend on its neighbours: requests prefilling in the same step share one packed forward
+// (prefill_slots_packed), whose chunk sizes and batch-size-dependent GEMM / MoE paths round differently from the
+// request's lone prefill, and with a draft a temperature > 0 request samples differently while it decodes
+// speculatively (alone) than in a batched step.
 class BatchScheduler {
 public:
     // draft: one DSpark draft shared by all slots. Its context follows one slot at a time (draft_slot_); while that

@@ -189,7 +189,10 @@ curl http://127.0.0.1:8089/v1/chat/completions -H 'Content-Type: application/jso
 - `stop`: 文字列または最大 4 個の配列（chat は content チャネル、`/v1/completions` は本文に適用）。ストリーミングでも停止文字列の途中までを送らない（停止文字列の接頭辞になりうる末尾だけ保留）。一致したら手前までを返し `finish_reason:"stop"`
 - `presence_penalty` / `frequency_penalty`（`[-2, 2]`）: 生成済みトークン（特殊トークン以外）に OpenAI と同じ加算ペナルティ。GPU 上でスロット毎の出現回数から softcap 後のロジットに適用し（`k_apply_penalties`、CUDA Graph 内でも回数・係数をデバイスから読む）、単一系列・連続バッチとも GPU サンプリングのまま（旧ホスト経路と出力はビット一致、単一系列の DSpark 併用時も verify 行ごとに厳密適用して投機デコード可能）。`response_format` 併用時はホスト側の TokenPolicy が適用する。0 のときは追加コストなし
 - 受信側の `Transfer-Encoding: chunked`（上限 64 MiB、不正なフレーミングは 400）
-- `seed`: 指定したリクエストは、DSpark の実測速度による退避（`--draft-probe`）を行わず、同じリクエストに同じ応答を返す。ただし、プレフィックスキャッシュから復元した prefill はコールド時と丸めが異なるため、キャッシュの状態が変わる初回だけは応答が変わりうる。
+- `seed`: 指定したリクエストは、DSpark の実測速度による退避（`--draft-probe`）を行わない。同じリクエストが同じ応答になるのは、次の場合を除く。
+  - プレフィックスキャッシュ（`--prefix-cache-slots` が 1 以上）と 17 トークン以上のプロンプトの組では、1 回目と 2 回目で応答が変わりうる。1 回目はプロンプト末尾の行を prefill で求め、2 回目は末尾の 1 トークンを 1 行だけのフォワードで求める（丸めの順序ではなく経路が違うので、`--prefill-fp32-accum` でも消えない）。3 回目以降は、2 回目が保存したチェックポイントが残っていれば 2 回目と同じになる。ただし paged K/V（`--max-batch > 1` の既定）では、2 回目が保存する接頭辞が 1 回目の K/V ブロックを共有するため、3 回目も変わりうる。
+  - `--max-batch > 1` で他のリクエストと同時に prefill されると、temperature 0 でも単独のときと応答が変わりうる。同じステップで prefill するリクエストは 1 回のフォワードにまとめて計算され、単独の prefill とは使うカーネルが違うため。そうして作られたプレフィックスキャッシュを後のリクエストが復元した場合も同じ。
+  - `--max-batch > 1` と `--draft-model` で temperature > 0 のリクエストは、単独でデコードしている間だけ投機デコードし、そのときと連続バッチのときとで乱数の引き方が違う。そのため、他のリクエストがいつ届くかで応答が変わる。
 - `content: null`・テキスト / 画像 part 配列・`developer` ロール・`user` / `store` / `metadata` / `service_tier` を受け付ける。
 - **Bearer 認証（`--api-key <key>`）＋ SSE 例外ガード**: `OPTIONS` と `GET`/`HEAD /health`（`/v1/health`）以外で `Authorization: Bearer <key>` を定数時間比較で検証（不正・欠落時は `401 Unauthorized` + `WWW-Authenticate: Bearer`）。また SSE 開始後の例外で 2 重の HTTP 応答を流さないようガードし、ストリーム途中の異常時はソケットを安全に切断する。
 - **Prometheus メトリクス（`GET /metrics`）**: `text/plain; version=0.0.4; charset=utf-8` で稼働時間・エンドポイント／ステータス別リクエスト数・in-flight 数・アクティブ接続数・バッチスロット状況・トークン数・prefill/decode 累積秒数・Prefix/Vision キャッシュのヒット/ミス/使用量・DSpark 受理統計・GPU VRAM 使用量（CUDA 取得時）を出力。
