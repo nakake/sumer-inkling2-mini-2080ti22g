@@ -9,6 +9,8 @@ src/tokenizer.cpp read:
   --arch inkling2       Without loops: flat model. With loops: Unsloth layout (global
                         loop_res_query / loop_kv_res_query, blk.N.loop_{attn,k,v,mlp}_*, logical
                         block_count and num_loops).
+  --arch dflash2        DFlash2 block draft (DFlash2DraftModel, e.g. incoai/Inkling-2-Mini-DFlash2).
+                        No tokenizer: it drafts with the target's embeddings, LM head and vocab.
 
 Packed routed-expert weights (.w13_weight / .w2_weight) are dequantized to f32 on the fly, per
 expert row chunk in the worker pool, using the scheme hf_quant_config.json names for each tensor:
@@ -779,10 +781,16 @@ def load_tokenizer(model_dir: Path, hp: dict):
 # Planning
 # --------------------------------------------------------------------------------------------
 
+def is_dflash2(hp: dict) -> bool:
+    return "DFlash2DraftModel" in (hp.get("architectures") or []) or isinstance(hp.get("dflash_config"), dict)
+
+
 def build_plan(args) -> Plan:
     model_dir = Path(args.model_dir)
     hp = load_hparams(model_dir)
     entries = load_checkpoint(model_dir)
+    if args.arch == "dflash2" or (args.arch == "auto" and is_dflash2(hp)):
+        return build_dflash2_plan(args, model_dir, hp, entries)
 
     n_layer = args.num_hidden_layers or hp_get(hp, "num_hidden_layers", 24, "num_hidden_layers")
     n_layer_src = hp_get(hp, "num_hidden_layers", n_layer, "num_hidden_layers")
@@ -1021,12 +1029,193 @@ def build_plan(args) -> Plan:
         log("warning: loop enabled but the checkpoint has no cross-pass query tensors")
 
     check_required(plan, n_layer, is_swa, looped, core_start, core_end, unsloth)
+    return assign_offsets(plan)
 
+
+def assign_offsets(plan: Plan) -> Plan:
     offset = 0
     for t in plan.tensors:
         t.offset = offset
         offset += (t.nbytes + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
     return plan
+
+
+# --------------------------------------------------------------------------------------------
+# DFlash2 draft (z-lab/dflash DFlash2DraftModel + the checkpoint's sglang_inkling_dflash2.py)
+# --------------------------------------------------------------------------------------------
+
+# HF name -> (GGUF name, kind). kind picks the output type in dflash2_type.
+_DFLASH2_GLOBAL = {
+    "fc.weight": ("fc.weight", "linear"),
+    "hidden_norm.weight": ("hidden_norm.weight", "f32"),
+    "norm.weight": ("output_norm.weight", "f32"),
+    "candidate_selector.hidden_projection.weight": ("selector.hidden_proj.weight", "linear"),
+    "candidate_selector.predecessor_codebook": ("selector.pred_codebook", "codebook"),
+    "candidate_selector.successor_codebook": ("selector.succ_codebook", "codebook"),
+}
+_DFLASH2_LAYER = {
+    "input_layernorm.weight": ("attn_norm.weight", "f32"),
+    "post_attention_layernorm.weight": ("ffn_norm.weight", "f32"),
+    "self_attn.q_norm.weight": ("attn_q_norm.weight", "f32"),
+    "self_attn.k_norm.weight": ("attn_k_norm.weight", "f32"),
+    "self_attn.q_proj.weight": ("attn_q.weight", "linear"),
+    "self_attn.k_proj.weight": ("attn_k.weight", "linear"),
+    "self_attn.v_proj.weight": ("attn_v.weight", "linear"),
+    "self_attn.o_proj.weight": ("attn_output.weight", "linear"),
+    "mlp.gate_proj.weight": ("ffn_gate.weight", "linear"),
+    "mlp.up_proj.weight": ("ffn_up.weight", "linear"),
+    "mlp.down_proj.weight": ("ffn_down.weight", "linear"),
+    "attention_conv.base_kernel": ("attn_conv.base_kernel", "f32"),
+    "attention_conv.kernel_projection.weight": ("attn_conv.kernel_proj.weight", "linear"),
+    "mlp_conv.base_kernel": ("mlp_conv.base_kernel", "f32"),
+    "mlp_conv.kernel_projection.weight": ("mlp_conv.kernel_proj.weight", "linear"),
+}
+_DFLASH2_LAYER_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
+
+
+def _cfg(d: dict, key: str, where: str = "config.json"):
+    if d.get(key) is None:
+        raise ValueError(f"{where} has no {key} (required for --arch dflash2)")
+    return d[key]
+
+
+def dflash2_type(kind: str, shape: tuple[int, ...], outtype: str) -> int:
+    if kind == "f32" or outtype == "f32":
+        return GGML_F32
+    if kind == "codebook":
+        # Rows are gathered by token id, never matmul'd as a whole, so Q8_0 buys nothing there.
+        return GGML_F16 if outtype in ("q8_0", "f16") else OUTTYPES[outtype]
+    if outtype == "q8_0" and shape[-1] % QK8_0:
+        return GGML_F16
+    return OUTTYPES[outtype]
+
+
+def build_dflash2_plan(args, model_dir: Path, hp: dict, entries: dict[str, STEntry]) -> Plan:
+    inkling_only = {"--num-hidden-layers": args.num_hidden_layers, "--core-start": args.core_start,
+                    "--core-end": args.core_end, "--num-loops": args.num_loops, "--num-experts": args.num_experts,
+                    "--num-experts-per-tok": args.num_experts_per_tok, "--sliding-window": args.sliding_window,
+                    "--shortconv-l-cache": args.shortconv_l_cache}
+    given = [k for k, v in inkling_only.items() if v is not None]
+    if given:
+        raise ValueError(f"{', '.join(given)} do not apply to --arch dflash2")
+    dc = hp.get("dflash_config")
+    if not isinstance(dc, dict):
+        raise ValueError("--arch dflash2 needs dflash_config in config.json")
+    n_layer = int(_cfg(hp, "num_hidden_layers"))
+    n_embd = int(_cfg(hp, "hidden_size"))
+    n_ff = int(_cfg(hp, "intermediate_size"))
+    n_head = int(_cfg(hp, "num_attention_heads"))
+    n_head_kv = int(_cfg(hp, "num_key_value_heads"))
+    head_dim = int(_cfg(hp, "head_dim"))
+    eps = float(_cfg(hp, "rms_norm_eps"))
+    rope = hp.get("rope_parameters") or {}
+    if rope.get("rope_type", "default") != "default" or hp.get("rope_scaling"):
+        raise ValueError(f"unsupported DFlash2 RoPE scaling {rope or hp.get('rope_scaling')}")
+    theta = rope.get("rope_theta", hp.get("rope_theta"))
+    if theta is None:
+        raise ValueError("config.json has no rope_parameters.rope_theta / rope_theta")
+    # One sliding_window value describes every layer, so a full-attention layer cannot be expressed.
+    types = hp.get("layer_types") or []
+    if not hp.get("use_sliding_window") or set(types) - {"sliding_attention"} or len(types) not in (0, n_layer):
+        raise ValueError(f"DFlash2: expected every layer to be sliding_attention, got {types}")
+    window = int(_cfg(hp, "sliding_window"))
+    block_size = int(_cfg(dc, "block_size", "dflash_config"))
+    mask_id = int(_cfg(dc, "mask_token_id", "dflash_config"))
+    group = int(_cfg(dc, "conv_group_size", "dflash_config"))
+    ksize = int(_cfg(dc, "conv_kernel_size", "dflash_config"))
+    target_ids = [int(i) for i in _cfg(dc, "target_layer_ids", "dflash_config")]
+    top_k = int(_cfg(dc, "selector_top_k", "dflash_config"))
+    rank = int(_cfg(dc, "selector_rank", "dflash_config"))
+    softcap = float(_cfg(dc, "final_logit_softcapping", "dflash_config"))
+    # sglang's default is before_correction; the engine implements the trained after_correction only.
+    mode = dc.get("selector_softcap_mode", "before_correction")
+    if mode != "after_correction":
+        raise ValueError(f"DFlash2: selector_softcap_mode {mode!r} is not supported (need after_correction)")
+    # The patched sglang takes this from the target (text_config.vocab_size), not the draft config.
+    valid_vocab = args.valid_vocab_size or dc.get("valid_vocab_size")
+    if valid_vocab is None:
+        raise ValueError("DFlash2: pass --valid-vocab-size (the target's unpadded vocab, 200058 for Inkling-2-Mini)")
+    vocab = int(_cfg(hp, "vocab_size"))
+    if not 0 < int(valid_vocab) <= vocab or not 0 <= mask_id < vocab:
+        raise ValueError(f"DFlash2: valid_vocab_size {valid_vocab} / mask_token_id {mask_id} outside vocab {vocab}")
+    if n_embd % group or n_head % n_head_kv or not target_ids:
+        raise ValueError(f"DFlash2: inconsistent hidden_size {n_embd} / conv_group_size {group} / heads "
+                         f"{n_head}/{n_head_kv} / target_layer_ids {target_ids}")
+    log(f"arch=dflash2 layers={n_layer} hidden={n_embd} block_size={block_size} targets={target_ids} "
+        f"selector top{top_k} rank {rank}")
+
+    plan = Plan()
+    A = "dflash2"
+    plan.add("general.architecture", GGUF_STR, A)
+    plan.add("general.type", GGUF_STR, "model")
+    plan.add("general.name", GGUF_STR, args.model_name or Path(hp.get("_name_or_path") or model_dir.resolve()).name)
+    plan.add(f"{A}.block_count", GGUF_U32, n_layer)
+    plan.add(f"{A}.embedding_length", GGUF_U32, n_embd)
+    plan.add(f"{A}.feed_forward_length", GGUF_U32, n_ff)
+    plan.add(f"{A}.attention.head_count", GGUF_U32, n_head)
+    plan.add(f"{A}.attention.head_count_kv", GGUF_U32, n_head_kv)
+    plan.add(f"{A}.attention.key_length", GGUF_U32, head_dim)
+    plan.add(f"{A}.attention.sliding_window", GGUF_U32, window)
+    plan.add(f"{A}.attention.layer_norm_rms_epsilon", GGUF_F32, eps)
+    plan.add(f"{A}.rope.freq_base", GGUF_F32, float(theta))
+    plan.add(f"{A}.block_size", GGUF_U32, block_size)
+    plan.add(f"{A}.mask_token_id", GGUF_U32, mask_id)
+    plan.add(f"{A}.conv_group_size", GGUF_U32, group)
+    plan.add(f"{A}.conv_kernel_size", GGUF_U32, ksize)
+    plan.add(f"{A}.target_layer_ids", GGUF_ARR, target_ids, GGUF_U32)
+    plan.add(f"{A}.selector.num_candidates", GGUF_U32, top_k)
+    plan.add(f"{A}.selector.rank", GGUF_U32, rank)
+    plan.add(f"{A}.selector.softcap", GGUF_F32, softcap)
+    plan.add(f"{A}.valid_vocab_size", GGUF_U32, int(valid_vocab))
+    if args.outtype == "q8_0":
+        plan.add("general.quantization_version", GGUF_U32, 2)
+    plan.add("general.file_type", GGUF_U32, FILE_TYPES[args.outtype])
+
+    # Every tensor's shape is fixed by the config, so a wrong one is caught here instead of in the engine.
+    n_groups = n_embd // group
+    # [prepare/finish stage, tap, channel]; the projection emits per-group taps for both stages.
+    conv = {"base_kernel": (2, ksize, n_embd), "kernel_projection.weight": (2 * ksize * n_groups, n_embd)}
+    layer_shapes = {
+        "input_layernorm.weight": (n_embd,), "post_attention_layernorm.weight": (n_embd,),
+        "self_attn.q_norm.weight": (head_dim,), "self_attn.k_norm.weight": (head_dim,),
+        "self_attn.q_proj.weight": (n_head * head_dim, n_embd),
+        "self_attn.k_proj.weight": (n_head_kv * head_dim, n_embd),
+        "self_attn.v_proj.weight": (n_head_kv * head_dim, n_embd),
+        "self_attn.o_proj.weight": (n_embd, n_head * head_dim),
+        "mlp.gate_proj.weight": (n_ff, n_embd), "mlp.up_proj.weight": (n_ff, n_embd),
+        "mlp.down_proj.weight": (n_embd, n_ff),
+    }
+    for p in ("attention_conv.", "mlp_conv."):
+        layer_shapes.update({p + k: v for k, v in conv.items()})
+    global_shapes = {
+        "fc.weight": (n_embd, len(target_ids) * n_embd), "hidden_norm.weight": (n_embd,), "norm.weight": (n_embd,),
+        "candidate_selector.hidden_projection.weight": (rank, n_embd),
+        "candidate_selector.predecessor_codebook": (vocab, rank),
+        "candidate_selector.successor_codebook": (vocab, rank),
+    }
+
+    expected = {k: (v, global_shapes[k]) for k, v in _DFLASH2_GLOBAL.items()}
+    for i in range(n_layer):
+        for k, (g, kind) in _DFLASH2_LAYER.items():
+            expected[f"layers.{i}.{k}"] = ((f"blk.{i}.{g}", kind), layer_shapes[k])
+    unknown = [n for n in sorted(entries) if n not in expected]
+    if unknown and not args.skip_unknown:
+        raise ValueError("unmapped tensors (use --skip-unknown to ignore):\n  " + "\n  ".join(unknown[:40]))
+    for u in unknown:
+        log(f"note: skipping unmapped tensor {u}")
+    missing = [n for n in expected if n not in entries]
+    if missing:
+        raise ValueError(f"DFlash2: {len(missing)} tensor(s) missing, e.g. {missing[:8]}")
+
+    for hf_name, ((gname, kind), shape) in expected.items():
+        e = entries[hf_name]
+        if e.shape != shape:
+            raise ValueError(f"{hf_name}: expected shape {list(shape)}, got {list(e.shape)}")
+        if e.dtype not in ST_DTYPE_SIZE:
+            raise ValueError(f"{hf_name}: unsupported dtype {e.dtype}")
+        qt = dflash2_type(kind, shape, args.outtype)
+        plan.tensors.append(OutTensor(gname, shape, qt, direct_chunks(e, qt)))
+    return assign_offsets(plan)
 
 
 def check_required(plan: Plan, n_layer, is_swa, looped, core_start, core_end, unsloth) -> None:
@@ -1189,12 +1378,15 @@ def verify_gguf(path: Path) -> tuple[int, int]:
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("model_dir", help="HF model directory (config.json, tokenizer.json, *.safetensors)")
+    ap.add_argument("model_dir", help="HF model directory (config.json, tokenizer.json unless dflash2, *.safetensors)")
     ap.add_argument("--outfile", "-o", help="output .gguf (default: <model_dir>/<name>-<outtype>.gguf)")
     ap.add_argument("--outtype", choices=sorted(OUTTYPES), default="bf16",
                     help="weight type; norms, convs, clips, biases, router and loop tensors stay F32")
-    ap.add_argument("--arch", choices=("auto", "inkling2_loop", "inkling2"), default="auto",
-                    help="auto: inkling2_loop when the config loops, else inkling2")
+    ap.add_argument("--arch", choices=("auto", "inkling2_loop", "inkling2", "dflash2"), default="auto",
+                    help="auto: dflash2 for a DFlash2DraftModel config, else inkling2_loop when the config loops, "
+                         "else inkling2")
+    ap.add_argument("--valid-vocab-size", type=int,
+                    help="dflash2: the target's unpadded vocab (default: dflash_config.valid_vocab_size)")
     ap.add_argument("--model-name", help="general.name (default: directory name)")
     ap.add_argument("--num-hidden-layers", type=int, help="keep only the first N physical layers")
     ap.add_argument("--core-start", type=int, help="override loop_config.core_start")

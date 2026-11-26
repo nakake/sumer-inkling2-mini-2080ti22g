@@ -272,6 +272,9 @@ class Base(unittest.TestCase):
         rows, cols = rows_cols
         self.assertEqual(dims, (cols, rows, n_expert))
         self.assertEqual(len(expected), cols * rows * n_expert)
+        self.assert_data(gname, qt, data, expected)
+
+    def assert_data(self, gname: str, qt: int, data: bytes, expected: list[float]):
         if qt == 0:
             self.assertEqual(data, struct.pack(f"<{len(expected)}f", *expected))
         elif qt == 1:
@@ -525,6 +528,170 @@ class ValidationTest(Base):
         with contextlib.redirect_stderr(err):
             conv.build_plan(conv.parse_args([str(self.dir)]))
         self.assertIn("weight_block_shape [1, 16] conflicts", err.getvalue())
+
+
+# --------------------------------------------------------------------------------------------
+# DFlash2 draft
+# --------------------------------------------------------------------------------------------
+
+DF_L, DF_NH, DF_NKV, DF_HD, DF_FF, DF_GS, DF_R, DF_V = 2, 4, 2, 16, 96, 16, 32, 8
+DF_TARGETS = [1, 3]
+DF_LAYER = {  # HF suffix -> (GGUF suffix, row-major shape, expected type per outtype)
+    "input_layernorm.weight": ("attn_norm.weight", (H,), "f32"),
+    "post_attention_layernorm.weight": ("ffn_norm.weight", (H,), "f32"),
+    "self_attn.q_norm.weight": ("attn_q_norm.weight", (DF_HD,), "f32"),
+    "self_attn.k_norm.weight": ("attn_k_norm.weight", (DF_HD,), "f32"),
+    "self_attn.q_proj.weight": ("attn_q.weight", (DF_NH * DF_HD, H), "linear"),
+    "self_attn.k_proj.weight": ("attn_k.weight", (DF_NKV * DF_HD, H), "linear"),
+    "self_attn.v_proj.weight": ("attn_v.weight", (DF_NKV * DF_HD, H), "linear"),
+    "self_attn.o_proj.weight": ("attn_output.weight", (H, DF_NH * DF_HD), "linear"),
+    "mlp.gate_proj.weight": ("ffn_gate.weight", (DF_FF, H), "linear"),
+    "mlp.up_proj.weight": ("ffn_up.weight", (DF_FF, H), "linear"),
+    "mlp.down_proj.weight": ("ffn_down.weight", (H, DF_FF), "linear"),
+    "attention_conv.base_kernel": ("attn_conv.base_kernel", (2, 2, H), "f32"),
+    "attention_conv.kernel_projection.weight": ("attn_conv.kernel_proj.weight", (2 * 2 * H // DF_GS, H), "linear"),
+    "mlp_conv.base_kernel": ("mlp_conv.base_kernel", (2, 2, H), "f32"),
+    "mlp_conv.kernel_projection.weight": ("mlp_conv.kernel_proj.weight", (2 * 2 * H // DF_GS, H), "linear"),
+}
+DF_GLOBAL = {
+    "fc.weight": ("fc.weight", (H, len(DF_TARGETS) * H), "linear"),
+    "hidden_norm.weight": ("hidden_norm.weight", (H,), "f32"),
+    "norm.weight": ("output_norm.weight", (H,), "f32"),
+    "candidate_selector.hidden_projection.weight": ("selector.hidden_proj.weight", (DF_R, H), "linear"),
+    "candidate_selector.predecessor_codebook": ("selector.pred_codebook", (DF_V, DF_R), "codebook"),
+    "candidate_selector.successor_codebook": ("selector.succ_codebook", (DF_V, DF_R), "codebook"),
+}
+# kind -> GGML type for each --outtype (written from the schema, not from the converter's policy)
+DF_TYPES = {"q8_0": {"f32": 0, "linear": 8, "codebook": 1}, "f16": {"f32": 0, "linear": 1, "codebook": 1},
+            "bf16": {"f32": 0, "linear": 30, "codebook": 30}, "f32": {"f32": 0, "linear": 0, "codebook": 0}}
+
+
+def dflash2_mapping() -> dict:
+    m = dict(DF_GLOBAL)
+    for i in range(DF_L):
+        m.update({f"layers.{i}.{k}": (f"blk.{i}.{g}", s, kind) for k, (g, s, kind) in DF_LAYER.items()})
+    return m
+
+
+def dflash2_config(**dflash) -> dict:
+    dc = {"block_size": 8, "conv_group_size": DF_GS, "conv_kernel_size": 2, "final_logit_softcapping": 30.0,
+          "mask_token_id": 6, "selector_rank": DF_R, "selector_softcap_mode": "after_correction",
+          "selector_top_k": 4, "target_layer_ids": DF_TARGETS, "valid_vocab_size": 7}
+    dc.update(dflash)
+    return {"architectures": ["DFlash2DraftModel"], "dflash_config": {k: v for k, v in dc.items() if v is not None},
+            "head_dim": DF_HD, "hidden_size": H, "intermediate_size": DF_FF, "layer_types": ["sliding_attention"] * DF_L,
+            "model_type": "qwen3", "num_attention_heads": DF_NH, "num_hidden_layers": DF_L, "num_key_value_heads": DF_NKV,
+            "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+            "sliding_window": 2048, "use_sliding_window": True, "vocab_size": DF_V}
+
+
+class DFlash2Test(Base):
+    def _ckpt(self, extra=None, drop=(), **dflash):
+        rng = random.Random(7)
+        t = {}
+        for name, (_, shape, _) in dflash2_mapping().items():
+            n = math.prod(shape)
+            # BF16 sources: F32/BF16 outputs must keep them bit for bit
+            t[name] = ("BF16", shape, b"".join(struct.pack("<f", rng.uniform(-4, 4))[2:] for _ in range(n)))
+        for k in drop:
+            del t[k]
+        t.update(extra or {})
+        (self.dir / "config.json").write_text(json.dumps(dflash2_config(**dflash)))
+        write_safetensors(self.dir / "model.safetensors", t)
+        return t
+
+    def check(self, g: GGUF, t: dict, outtype: str):
+        mapping = dflash2_mapping()
+        self.assertEqual(set(g.tensors), {gn for gn, _, _ in mapping.values()})
+        for hf, (gname, shape, kind) in mapping.items():
+            dims, qt, data = g.tensors[gname]
+            self.assertEqual(dims, tuple(reversed(shape)), gname)
+            self.assertEqual(qt, DF_TYPES[outtype][kind], gname)
+            self.assert_data(gname, qt, data, ref_bf16_logical(t, hf))
+
+    def test_q8_0_and_f32_auto_and_explicit(self):
+        t = self._ckpt()
+        self.assertFalse((self.dir / "tokenizer.json").exists())
+        for outtype in ("q8_0", "f32"):
+            for arch in ((), ("--arch", "dflash2")):
+                for threads in ("1", "2"):
+                    with self.subTest(outtype=outtype, arch=arch, threads=threads):
+                        g = self.convert("--outtype", outtype, "--threads", threads, *arch)
+                        self.check(g, t, outtype)
+                        self.assertEqual(g.kv["general.file_type"], {"q8_0": 7, "f32": 0}[outtype])
+                        self.assertEqual("general.quantization_version" in g.kv, outtype == "q8_0")
+
+    def test_f16_bf16(self):
+        t = self._ckpt()
+        for outtype in ("f16", "bf16"):
+            with self.subTest(outtype=outtype):
+                self.check(self.convert("--outtype", outtype), t, outtype)
+
+    def test_metadata(self):
+        self._ckpt()
+        g = self.convert("--outtype", "q8_0", "--model-name", "tiny-dflash2")
+        self.assertEqual({k: v for k, v in g.kv.items() if k.startswith("dflash2.")}, {
+            "dflash2.block_count": DF_L, "dflash2.embedding_length": H, "dflash2.feed_forward_length": DF_FF,
+            "dflash2.attention.head_count": DF_NH, "dflash2.attention.head_count_kv": DF_NKV,
+            "dflash2.attention.key_length": DF_HD, "dflash2.attention.sliding_window": 2048,
+            "dflash2.attention.layer_norm_rms_epsilon": f32(1e-6), "dflash2.rope.freq_base": 10000.0,
+            "dflash2.block_size": 8, "dflash2.mask_token_id": 6, "dflash2.conv_group_size": DF_GS,
+            "dflash2.conv_kernel_size": 2, "dflash2.target_layer_ids": DF_TARGETS,
+            "dflash2.selector.num_candidates": 4, "dflash2.selector.rank": DF_R, "dflash2.selector.softcap": 30.0,
+            "dflash2.valid_vocab_size": 7,
+        })
+        self.assertEqual(g.kv["general.architecture"], "dflash2")
+        self.assertEqual(g.kv["general.name"], "tiny-dflash2")
+        self.assertFalse([k for k in g.kv if k.startswith("tokenizer.")])
+        # GGUF value types: u32 scalars and array, f32 floats
+        types = {}
+        b = g.b
+        p = 24
+        for _ in range(len(g.kv)):
+            (n,) = struct.unpack_from("<Q", b, p)
+            key = b[p + 8:p + 8 + n].decode()
+            (vt,) = struct.unpack_from("<I", b, p + 8 + n)
+            types[key] = vt if vt != 9 else (9, struct.unpack_from("<I", b, p + 12 + n)[0])
+            g.p = p + 12 + n
+            g.val(vt)
+            p = g.p
+        for k, vt in types.items():
+            if k.startswith("dflash2."):
+                want = 6 if k.endswith(("epsilon", "freq_base", "softcap")) else (9, 4) if k.endswith("layer_ids") else 4
+                self.assertEqual(vt, want, k)
+
+    def test_valid_vocab_size_flag(self):
+        self._ckpt(valid_vocab_size=None)
+        with self.assertRaisesRegex(ValueError, r"pass --valid-vocab-size"):
+            self.plan()
+        g = self.convert("--outtype", "f32", "--valid-vocab-size", "5")
+        self.assertEqual(g.kv["dflash2.valid_vocab_size"], 5)
+
+    def test_errors(self):
+        bf16 = lambda shape: ("BF16", shape, bytes(2 * math.prod(shape)))
+        cases = [
+            (dict(extra={"layers.0.self_attn.extra.weight": bf16((H,))}), r"(?s)unmapped tensors.*layers.0.self_attn.extra"),
+            (dict(extra={"layers.2.input_layernorm.weight": bf16((H,))}), r"(?s)unmapped tensors.*layers.2.input_layernorm"),
+            (dict(drop=["layers.1.mlp_conv.base_kernel"]), r"1 tensor\(s\) missing.*layers.1.mlp_conv.base_kernel"),
+            (dict(extra={"fc.weight": bf16((H, 3 * H))}), r"fc.weight: expected shape \[64, 128\], got \[64, 192\]"),
+            (dict(extra={"layers.0.attention_conv.base_kernel": bf16((2, 2, H // 2))}), r"base_kernel: expected shape"),
+            (dict(extra={"layers.0.mlp_conv.kernel_projection.weight": bf16((2 * H // DF_GS, H))}),
+             r"kernel_projection.weight: expected shape"),
+            (dict(extra={"norm.weight": ("F8_E4M3", (H,), bytes(H))}), r"norm.weight: unsupported dtype F8_E4M3"),
+            (dict(selector_softcap_mode="before_correction"), r"selector_softcap_mode 'before_correction'"),
+            (dict(selector_rank=None), r"dflash_config has no selector_rank"),
+        ]
+        for kw, pattern in cases:
+            with self.subTest(pattern=pattern):
+                self._ckpt(**kw)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    self.plan()
+                self.assertEqual(self.run_tool("--dry-run"), 1)
+        self._ckpt(extra={"layers.0.self_attn.extra.weight": bf16((H,))})
+        self.assertEqual(len(self.plan("--skip-unknown").tensors), len(dflash2_mapping()))
+        self._ckpt()
+        with self.assertRaisesRegex(ValueError, r"--num-hidden-layers do not apply"):
+            self.plan("--num-hidden-layers", "1")
 
 
 if __name__ == "__main__":
