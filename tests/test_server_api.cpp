@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <new>
@@ -43,6 +44,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 using namespace inkling;
 
@@ -1446,6 +1448,54 @@ void test_model_provider() {
 }
 } // namespace
 
+// draft_arch (load_draft_model's dispatch) reads only general.architecture: header-only GGUFs written here cover the
+// two draft kinds and the refusal; the shipped draft files, when present, resolve to their classes.
+void test_draft_arch() {
+    std::printf("[draft provider: draft_arch]\n");
+    auto write_gguf = [](const std::string& path, const std::string& arch) {
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) return false;
+        auto u32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
+        auto u64 = [&](uint64_t v) { std::fwrite(&v, 8, 1, f); };
+        auto str = [&](const std::string& v) { u64(v.size()); std::fwrite(v.data(), 1, v.size(), f); };
+        std::fwrite("GGUF", 1, 4, f);
+        u32(3); // version
+        u64(0); // tensors
+        u64(1); // kv pairs
+        str("general.architecture");
+        u32(static_cast<uint32_t>(GGUFMetaType::STRING));
+        str(arch);
+        // the (empty) data section starts at the next 32-byte boundary, which must lie inside the file
+        const long pad = (32 - std::ftell(f) % 32) % 32;
+        for (long i = 0; i < pad; ++i) std::fputc(0, f);
+        return std::fclose(f) == 0;
+    };
+    const std::string dir = std::filesystem::temp_directory_path().string();
+    const std::string base = dir + "/inkling_draft_arch_" + std::to_string(::getpid());
+    auto arch_of = [&](const std::string& arch, std::string* err) -> int {
+        const std::string path = base + "_" + arch + ".gguf";
+        if (!write_gguf(path, arch)) return -2;
+        int r = -1;
+        try {
+            r = draft_arch(path) == DraftArch::DSpark ? 0 : 1;
+        } catch (const std::runtime_error& e) {
+            if (err) *err = e.what();
+        }
+        std::remove(path.c_str());
+        return r;
+    };
+    check(arch_of("dflash", nullptr) == 0, "draft_arch: dflash (DSpark checkpoints) -> DSpark");
+    check(arch_of("dflash2", nullptr) == 1, "draft_arch: dflash2 -> DFlash2");
+    std::string err;
+    check(arch_of("inkling2_loop", &err) == -1 && err.find("'inkling2_loop'") != std::string::npos,
+          "draft_arch: another architecture throws naming it");
+    MockDraftModel m;
+    check(m.context_intact(5000, 1 << 20), "DraftModel::context_intact defaults to true (linear caches)");
+    const std::string dspark = inkling_test::test_draft_path(), dflash2 = inkling_test::test_dflash2_path();
+    if (inkling_test::test_file_exists(dspark)) check(draft_arch(dspark) == DraftArch::DSpark, "draft_arch: shipped DSpark GGUF");
+    if (inkling_test::test_file_exists(dflash2)) check(draft_arch(dflash2) == DraftArch::DFlash2, "draft_arch: shipped DFlash2 GGUF");
+}
+
 int main(int argc, char** argv) {
     const std::string path = argc > 1 ? argv[1] : inkling_test::test_model_path();
     std::optional<GGUFFile> gguf;
@@ -1525,6 +1575,7 @@ int main(int argc, char** argv) {
     test_ngram_eval_runner();
     test_contains_ja_cjk();
     test_model_provider(); // Step 4 section: keep last
+    test_draft_arch();
 
     std::printf("\ntest_server_api: %d / %d PASS, %d skipped\n", g_pass, g_pass + g_fail, skipped);
     return g_fail == 0 ? 0 : 1;

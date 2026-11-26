@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -62,7 +63,27 @@ public:
     virtual std::vector<float> extra_feature() = 0;
     virtual void restore_context(int L, const PinnedBytes& in) = 0;
     virtual void clear_extra() {}
+    // Whether a draft at an anchor >= L still reads the context injected for positions < L, now and after further
+    // writes up to position max_written_pos (-1: none). A linear cache (DSpark) always does; a ring of sliding-window
+    // K/V (DFlash2) loses a position once a later write lands on its slot.
+    virtual bool context_intact(int L, int max_written_pos = -1) const {
+        (void)L;
+        (void)max_written_pos;
+        return true;
+    }
 };
+
+struct DSparkOptions;
+
+enum class DraftArch { DSpark, DFlash2 };
+
+// The DraftModel a draft GGUF holds, from general.architecture: "dflash" (the DSpark checkpoints) or "dflash2".
+// Anything else throws std::runtime_error naming the architecture found.
+DraftArch draft_arch(const std::string& path);
+// Loads the draft GGUF at `path` as DSparkDraft or DFlash2Draft. max_draft_explicit false: a DFlash2 draft uses its
+// own default (DFlash2Draft::kDefaultMaxDraft) instead of opts.max_draft (DSparkOptions' default is DSpark's).
+std::unique_ptr<DraftModel> load_draft_model(const std::string& path, InklingEngine& target, const DSparkOptions& opts,
+                                             bool max_draft_explicit = false);
 
 class ModelProvider final : public DraftProvider {
 public:

@@ -41,6 +41,8 @@ set(INKLING_BASE_SOURCES
     src/weights.cpp
     src/engine.cpp
     src/dspark.cpp
+    src/dflash2.cpp
+    src/draft_weights.cpp
     src/sampling.cpp
     src/server.cpp
     src/server_batch.cpp
@@ -64,6 +66,7 @@ set(INKLING_BASE_SOURCES
     src/kernels/moe.cu
     src/kernels/moe_prefill.cu
     src/kernels/dspark_kernels.cu
+    src/kernels/dflash2_kernels.cu
     src/kernels/vision_kernels.cu
 )
 

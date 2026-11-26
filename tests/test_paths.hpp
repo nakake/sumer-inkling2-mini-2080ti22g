@@ -30,6 +30,10 @@ inline std::string test_draft_path() {
     return resolve_test_file({"INKLING_TEST_DRAFT"}, "dspark-Inkling-2-Mini-Q8_0.gguf");
 }
 
+inline std::string test_dflash2_path() {
+    return resolve_test_file({"INKLING_TEST_DFLASH2"}, "dflash2-Inkling-2-Mini-Q8_0.gguf");
+}
+
 inline std::string test_mmproj_path() {
     return resolve_test_file({"INKLING_TEST_MMPROJ"}, "mmproj-F16.gguf");
 }

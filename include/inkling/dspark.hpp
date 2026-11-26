@@ -1,6 +1,7 @@
 #pragma once
 
 #include "draft_provider.hpp"
+#include "draft_weights.hpp"
 #include "engine.hpp"
 #include "gguf.hpp"
 #include "logprobs.hpp"
@@ -120,8 +121,8 @@ private:
     InklingEngine& tgt_;
     DSparkOptions opts_;
     cudaStream_t stream_ = nullptr;
-    std::vector<void*> allocs_;
-    void* alloc(size_t bytes);
+    DraftArena arena_;
+    void* alloc(size_t bytes) { return arena_.alloc(bytes); }
 
     int n_layer_ = 3, n_embd_ = 2304, n_head_ = 24, n_head_kv_ = 8, head_dim_ = 128, n_ff_ = 9216;
     int block_size_ = 8, n_swa_ = 1024, markov_rank_ = 256, cache_len_ = 0;

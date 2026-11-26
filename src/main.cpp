@@ -1,4 +1,5 @@
 #include "inkling/config.hpp"
+#include "inkling/dflash2.hpp"
 #include "inkling/dspark.hpp"
 #include "inkling/engine.hpp"
 #include "inkling/gguf.hpp"
@@ -83,11 +84,11 @@ void print_usage(const char* prog) {
         "  --dump-logits <path>      Save last-token float32 logits to binary file\n"
         "  --verify-decode <int>     verify-logits: also run N greedy decode steps and append their logits\n"
         "  --quiet                   Minimal output\n"
-        "  --draft-model <path>      DSpark draft GGUF: speculative decoding in run / serve mode\n"
+        "  --draft-model <path>      DSpark or DFlash2 draft GGUF: speculative decoding in run / serve mode\n"
         "                            (greedy: identical tokens; --temp > 0: exact rejection sampling). Works with\n"
         "                            --paged-kv and --max-batch > 1 (serve: one shared draft, used while a single\n"
         "                            request decodes; the auto-sized K/V pool leaves 1.6 GiB for it)\n"
-        "  --draft-n <int>           Max drafted tokens per block (default: 3)\n"
+        "  --draft-n <int>           Max drafted tokens per block (default: 3 for DSpark, 7 for DFlash2)\n"
         "  --draft-adaptive          Verify only the confident draft prefix, fall back to plain decode\n"
         "                            when drafting loses (default: on)\n"
         "  --no-draft-adaptive       Always verify all --draft-n drafted tokens\n"
@@ -152,6 +153,7 @@ struct CliArgs {
     bool quiet = false;
     std::string draft_model;
     DSparkOptions dspark;
+    bool draft_n_set = false; // --draft-n given: overrides the DFlash2 default too
     std::string eval_dump;
     std::string ngram_dump;
     std::string dump_out;
@@ -219,7 +221,7 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--draft-model") a.draft_model = next();
         else if (k == "--ngram-dump") a.ngram_dump = next();
         else if (k == "--dump-out") a.dump_out = next();
-        else if (k == "--draft-n") a.dspark.max_draft = std::stoi(next());
+        else if (k == "--draft-n") { a.dspark.max_draft = std::stoi(next()); a.draft_n_set = true; }
         else if (k == "--dspark-fuse") a.dspark.fuse_mode = std::stoi(next());
         else if (k == "--dspark-markov") a.dspark.markov_mode = std::stoi(next());
         else if (k == "--dspark-extra") a.dspark.joint_extra = std::stoi(next());
@@ -377,7 +379,7 @@ EngineOptions make_engine_opts(const CliArgs& a) {
     return eo;
 }
 
-DSparkDraft* g_draft = nullptr;
+DraftModel* g_draft = nullptr;
 
 void print_ids_digest(const std::vector<int32_t>& ids) {
     uint64_t h = 1469598103934665603ULL;
@@ -393,7 +395,7 @@ void print_ids_digest(const std::vector<int32_t>& ids) {
 // Speculative decoding through the shared draft/verify loop (dspark.cpp). Greedy output equals the plain
 // decode loop token for token; temperature > 0 samples the target distribution exactly.
 int run_speculative(LoadedModel& m, InklingEngine& engine, const CliArgs& args, int32_t first_tok) {
-    DSparkDraft& dsp = *g_draft;
+    DraftModel& dsp = *g_draft;
     std::vector<int32_t> gen_ids;
     auto td0 = std::chrono::steady_clock::now();
     DSparkStats st = speculative_generate(engine, dsp, first_tok, args.max_tokens, args.sampler, [&](int32_t t) {
@@ -506,8 +508,11 @@ void json_escape_into(std::string& out, const std::string& s) {
 // Block i (anchor gen[i] at position pos[i]) is bucketed by the target token gen[i + 1] it first has to match:
 // its phase (the channel gen[i + 1] is generated in) and whether its text holds a code point >= U+3040. The greedy
 // target sequence does not depend on the draft options, so --eval-dump files of two option sets pair block by block.
+// Works with any draft model (load_draft_model); the --eval-dump lines carry the drafted tokens and their
+// confidences before any adaptive cut (DFlash2 parity against the PyTorch reference dumps).
 int run_dspark_eval(LoadedModel& m, InklingEngine& engine, const CliArgs& args) {
-    DSparkDraft dsp(args.draft_model, engine, args.dspark);
+    const std::unique_ptr<DraftModel> draft = load_draft_model(args.draft_model, engine, args.dspark, args.draft_n_set);
+    DraftModel& dsp = *draft;
     std::printf("[DSpark] %s\n", dsp.summary().c_str());
     std::ofstream dump;
     if (!args.eval_dump.empty()) {
@@ -523,11 +528,14 @@ int run_dspark_eval(LoadedModel& m, InklingEngine& engine, const CliArgs& args) 
     int32_t anchor = argmax_vec(logits);
     std::vector<int32_t> gen{anchor};
     std::vector<std::vector<int32_t>> proposals;
+    std::vector<std::vector<float>> confs;
     std::vector<int> block_pos;
     for (int step = 0; step < args.max_tokens; ++step) {
         const int pos = engine.current_pos();
         block_pos.push_back(pos);
-        proposals.push_back(dsp.draft(anchor, pos));
+        const DraftBlock& blk = dsp.draft_block(anchor, pos);
+        proposals.push_back(blk.tokens);
+        confs.push_back(blk.conf);
         anchor = engine.decode_step(anchor, args.sampler, nullptr);
         dsp.inject(pos, 0, 1);
         gen.push_back(anchor);
@@ -546,7 +554,7 @@ int run_dspark_eval(LoadedModel& m, InklingEngine& engine, const CliArgs& args) 
     for (int32_t t : prompt_toks) tracker.feed(t);
     tracker.feed(gen[0]);
     EvalBucket all, buckets[3][2]; // [phase][ja]
-    const int D = dsp.options().max_draft;
+    const int D = dsp.max_draft();
     std::string line;
     for (size_t i = 0; i < proposals.size(); ++i) {
         int a = 0;
@@ -563,7 +571,15 @@ int run_dspark_eval(LoadedModel& m, InklingEngine& engine, const CliArgs& args) 
             line += "\",\"phase\":\"" + std::string(EvalPhaseTracker::name(ph)) + "\",\"ja\":" + (ja ? "true" : "false") +
                     ",\"accepted\":" + std::to_string(a) + ",\"accepted_d3\":" + std::to_string(std::min(a, 3)) +
                     ",\"target_tok\":" + std::to_string(tgt) +
-                    ",\"draft_tok0\":" + std::to_string(proposals[i].empty() ? -1 : proposals[i][0]) + "}\n";
+                    ",\"draft_tok0\":" + std::to_string(proposals[i].empty() ? -1 : proposals[i][0]) + ",\"drafted\":[";
+            for (size_t k = 0; k < proposals[i].size(); ++k) line += (k ? "," : "") + std::to_string(proposals[i][k]);
+            line += "],\"conf\":[";
+            for (size_t k = 0; k < confs[i].size(); ++k) {
+                char buf[24];
+                std::snprintf(buf, sizeof(buf), "%s%.6g", k ? "," : "", static_cast<double>(confs[i][k]));
+                line += buf;
+            }
+            line += "]}\n";
             dump << line;
         }
         if (tgt >= 0) tracker.feed(tgt);
@@ -833,9 +849,9 @@ struct ModeContext {
 int run_serve(const ModeContext& c) {
     const auto& [args, m, vision, engine] = c;
     std::string mname = m.cfg.model_name.empty() ? "Inkling-2-Mini" : m.cfg.model_name;
-    std::unique_ptr<DSparkDraft> draft;
+    std::unique_ptr<DraftModel> draft;
     if (!args.draft_model.empty()) {
-        draft = std::make_unique<DSparkDraft>(args.draft_model, engine, args.dspark);
+        draft = load_draft_model(args.draft_model, engine, args.dspark, args.draft_n_set);
         if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
     }
     if (args.image_fetch.enabled && !vision) {
@@ -1003,11 +1019,11 @@ int run_generate(const ModeContext& c) {
     std::vector<EmbedOverride> ovs;
     prepare_prompt(c, prompt_toks, enc_imgs, ovs);
 
-    std::unique_ptr<DSparkDraft> draft;
+    std::unique_ptr<DraftModel> draft;
     if (!args.draft_model.empty()) {
-        draft = std::make_unique<DSparkDraft>(args.draft_model, engine, args.dspark);
+        draft = load_draft_model(args.draft_model, engine, args.dspark, args.draft_n_set);
         if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
-        DSparkDraft* dp = draft.get();
+        DraftModel* dp = draft.get();
         engine.set_chunk_callback([dp](int pos0, int n) { dp->inject(pos0, 0, n); });
     }
     g_draft = draft.get();

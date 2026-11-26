@@ -30,8 +30,9 @@ namespace inkling {
 // and at temperature > 0 never speculates.
 class BatchScheduler {
 public:
-    // draft: one DSpark draft shared by all slots. Its context follows one slot at a time (draft_slot_); while that
-    // request is the only one decoding (nothing queued or prefilling), it decodes speculatively.
+    // draft: one draft model (DSpark / DFlash2) shared by all slots. Its context follows one slot at a time
+    // (draft_slot_); while that request is the only one decoding (nothing queued or prefilling), it decodes
+    // speculatively.
     BatchScheduler(InklingEngine& engine, const InklingTokenizer& tok, int prefix_slots,
                    InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr,
                    ServerMetrics* metrics = nullptr, DraftModel* draft = nullptr);

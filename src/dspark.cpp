@@ -16,51 +16,8 @@
 
 namespace inkling {
 
-namespace {
-
-uint16_t f32_to_f16_bits(float f) {
-    const half h = __float2half(f);
-    uint16_t b;
-    std::memcpy(&b, &h, 2);
-    return b;
-}
-
-float bf16_to_f32(uint16_t b) {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-std::vector<float> tensor_to_f32(const GGUFTensorInfo* t) {
-    int64_t n = 1;
-    for (uint32_t i = 0; i < t->n_dims; ++i) n *= t->dims[i];
-    std::vector<float> out(static_cast<size_t>(n));
-    if (t->type == QuantType::F32) {
-        std::memcpy(out.data(), t->data, static_cast<size_t>(n) * 4);
-    } else if (t->type == QuantType::BF16) {
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(t->data);
-        for (int64_t i = 0; i < n; ++i) out[static_cast<size_t>(i)] = bf16_to_f32(p[i]);
-    } else if (t->type == QuantType::F16) {
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(t->data);
-        for (int64_t i = 0; i < n; ++i) out[static_cast<size_t>(i)] = host_fp16_to_fp32(p[i]);
-    } else {
-        throw std::runtime_error("DSpark: unsupported dense tensor type for " + t->name);
-    }
-    return out;
-}
-
-} // namespace
-
-void* DSparkDraft::alloc(size_t bytes) {
-    void* p = nullptr;
-    CUDA_CHECK(cudaMalloc(&p, align_up(std::max<size_t>(bytes, 16), 256)));
-    allocs_.push_back(p);
-    return p;
-}
-
 DSparkDraft::DSparkDraft(const std::string& path, InklingEngine& target, const DSparkOptions& opts)
-    : tgt_(target), opts_(opts) {
+    : tgt_(target), opts_(opts), arena_("DSpark", target.stream()) {
     stream_ = tgt_.stream();
     GGUFFile g(path);
     load(g);
@@ -81,7 +38,6 @@ DSparkDraft::~DSparkDraft() {
     if (owns_tap_) tgt_.set_final_hidden_tap(false);
     free_graphs();
     if (h_out_) cudaFreeHost(h_out_);
-    for (void* p : allocs_) cudaFree(p);
 }
 
 void DSparkDraft::free_graphs() {
@@ -153,68 +109,14 @@ void DSparkDraft::load(const GGUFFile& g) {
     opts_.max_draft = std::clamp(opts_.max_draft, 1, block_size_ - 1);
     opts_.rescore_k = std::clamp(opts_.rescore_k, 0, kCand);
 
-    auto f32_dev = [&](const std::string& name) -> float* {
-        const GGUFTensorInfo* t = g.get_tensor(name);
-        if (!t) throw std::runtime_error("DSpark: missing tensor " + name);
-        std::vector<float> h = tensor_to_f32(t);
-        float* d = reinterpret_cast<float*>(alloc(h.size() * 4));
-        CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
-        return d;
-    };
-    auto f16_dev = [&](const std::string& name) -> half* {
-        const GGUFTensorInfo* t = g.get_tensor(name);
-        if (!t) throw std::runtime_error("DSpark: missing tensor " + name);
-        std::vector<float> h = tensor_to_f32(t);
-        std::vector<uint16_t> hb(h.size());
-        for (size_t i = 0; i < h.size(); ++i) hb[i] = f32_to_f16_bits(h[i]);
-        half* d = reinterpret_cast<half*>(alloc(hb.size() * 2));
-        CUDA_CHECK(cudaMemcpy(d, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice));
-        return d;
-    };
-    void* staging = nullptr;
-    size_t staging_cap = 0;
-    // Q8_0 tensors sharing K, stacked along M into one SoA weight (rows are independent, so one GEMV over the
-    // stack equals the separate GEMVs row for row).
-    auto q8_soa = [&](const std::vector<std::string>& names) -> PackedWeight {
-        std::vector<const GGUFTensorInfo*> ts;
-        PackedWeight w;
-        w.type = QuantType::SOA_Q8_0;
-        for (const auto& name : names) {
-            const GGUFTensorInfo* t = g.get_tensor(name);
-            if (!t) throw std::runtime_error("DSpark: missing tensor " + name);
-            if (t->type != QuantType::Q8_0) throw std::runtime_error("DSpark: expected Q8_0 for " + name);
-            if (w.K && w.K != t->dims[0]) throw std::runtime_error("DSpark: stacked tensors differ in K: " + name);
-            w.K = t->dims[0];
-            w.M += t->dims[1];
-            ts.push_back(t);
-        }
-        w.qs_row_bytes = static_cast<int64_t>(align_up(static_cast<size_t>(w.K), 16));
-        w.d_row_bytes = static_cast<int64_t>(align_up(static_cast<size_t>(w.K / 32) * 2, 4));
-        w.qs_slice_bytes = static_cast<size_t>(w.qs_row_bytes) * w.M;
-        w.d_slice_bytes = static_cast<size_t>(w.d_row_bytes) * w.M;
-        w.qs = alloc(w.qs_slice_bytes);
-        w.scales = alloc(w.d_slice_bytes);
-        int64_t row = 0;
-        for (const GGUFTensorInfo* t : ts) {
-            if (t->n_bytes > staging_cap) {
-                if (staging) cudaFree(staging);
-                staging_cap = t->n_bytes;
-                CUDA_CHECK(cudaMalloc(&staging, staging_cap));
-            }
-            CUDA_CHECK(cudaMemcpy(staging, t->data, t->n_bytes, cudaMemcpyHostToDevice));
-            cuda::launch_repack_q8_0_to_soa(staging, static_cast<int8_t*>(w.qs) + row * w.qs_row_bytes,
-                                            static_cast<uint8_t*>(w.scales) + row * w.d_row_bytes, t->dims[1], w.K,
-                                            w.qs_row_bytes, w.d_row_bytes, stream_);
-            CUDA_CHECK(cudaStreamSynchronize(stream_));
-            row += t->dims[1];
-        }
-        return w;
-    };
+    auto f32_dev = [&](const std::string& name) { return arena_.f32(g, name); };
+    auto f16_dev = [&](const std::string& name) { return arena_.f16(g, name); };
+    auto q8_soa = [&](const std::vector<std::string>& names) { return arena_.q8_soa(g, names); };
 
     {
         const GGUFTensorInfo* t = g.get_tensor("dspark_fuse.weight");
         if (!t) throw std::runtime_error("DSpark: missing dspark_fuse.weight");
-        std::vector<float> h = tensor_to_f32(t);
+        std::vector<float> h = draft_tensor_to_f32(t, "DSpark");
         if (h.size() != 16) throw std::runtime_error("DSpark: dspark_fuse must be 4x4");
         std::memcpy(fuse_, h.data(), sizeof(fuse_));
     }
@@ -254,7 +156,7 @@ void DSparkDraft::load(const GGUFFile& g) {
         L.k_cache = reinterpret_cast<half*>(alloc(kv_bytes));
         L.v_cache = reinterpret_cast<half*>(alloc(kv_bytes));
     }
-    if (staging) cudaFree(staging);
+    arena_.drop_staging();
 
     const int kv_dim = n_head_kv_ * head_dim_;
     const int q_dim = n_head_ * head_dim_;
@@ -302,8 +204,8 @@ void DSparkDraft::build_lowrank_head(const GGUFFile& g) {
     const PackedWeight& lm = tgt_.weights().output;
     const int R = markov_rank_, R1 = markov_rank_ + 1, E = n_embd_;
     const int64_t V = lm.M;
-    std::vector<float> who = tensor_to_f32(g.get_tensor("dspark_hidden_out.weight")); // [E][R]
-    std::vector<float> bho = tensor_to_f32(g.get_tensor("dspark_hidden_out.bias"));   // [E]
+    std::vector<float> who = draft_tensor_to_f32(arena_.tensor(g, "dspark_hidden_out.weight"), "DSpark"); // [E][R]
+    std::vector<float> bho = draft_tensor_to_f32(arena_.tensor(g, "dspark_hidden_out.bias"), "DSpark"); // [E]
     std::vector<float> bext(static_cast<size_t>(E) * R1);
     for (int e = 0; e < E; ++e) {
         std::copy(who.begin() + static_cast<size_t>(e) * R, who.begin() + static_cast<size_t>(e + 1) * R, bext.begin() + static_cast<size_t>(e) * R1);

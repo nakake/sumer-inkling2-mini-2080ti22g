@@ -12,7 +12,7 @@ Mainline 形式（`inkling2_loop`）・Unsloth 形式（`inkling2` + `num_loops`
 
 - **モデルフォーマット統合対応**: `inkling2_loop`（Mainline）、`inkling2`（Unsloth 形式：`loop_res_query` / `loop_kv_res_query` の自動リマップ対応）、および非ループモデルの 3 形式に対応。
 - **SoA リパック＋融合 CUDA カーネル**: ロード時に `Q8_0` / `NVFP4` を Struct-of-Arrays へ変換し、FlashAttention・ループ制御・MoE・プリフィル GEMM・確率サンプラを融合カーネルで実行します。起動数は約 800 → 536 回/トークンです（[詳細](docs/optimizations.md#融合-cuda-カーネル)）。
-- **DSpark 投機的デコード**（`--draft-model`、`run` / `serve` 両対応）: greedy は非投機と 100% トークン一致し、`temp > 0` は厳密な投機的棄却サンプリングです。適応ドラフト長と低ランク Markov ヘッドを備えます（[詳細](docs/optimizations.md#dspark-投機的デコード)）。
+- **DSpark 投機的デコード**（`--draft-model`、`run` / `serve` 両対応）: greedy は非投機と 100% トークン一致し、`temp > 0` は厳密な投機的棄却サンプリングです。適応ドラフト長と低ランク Markov ヘッドを備えます（[詳細](docs/optimizations.md#dspark-投機的デコード)）。DFlash2 ドラフト（`tools/hf_to_inkling_gguf.py --arch dflash2` で変換した GGUF）も同じ `--draft-model` で使え、GGUF の `general.architecture` で自動判別します（既定は最大 D=7・確信度 0.45 で打ち切り。文脈 K/V は 4096 スロットのリングで SWA 2048 を保持し、文脈長に依らず一定）。
 - **OpenAI 互換 HTTP/1.1 + SSE サーバ**: POSIX ソケットのみで `/v1/chat/completions` などを提供します。任意長プレフィックスキャッシュ（`--prefix-cache-slots`, 既定 4）で共通の接頭辞を再利用します（[詳細](docs/optimizations.md#openai-互換サーバとプレフィックスキャッシュ)）。
 - **連続バッチ処理（Stage 4B, `--max-batch N`, N ≤ 32）**: 最大 32 系列を 1 フォワードでデコードし、`B=32` で 500+ t/s を達成します。`max_batch = 1` は従来経路のままです（[詳細](docs/optimizations.md#連続バッチ処理)）。
 - **Packed Prefill（`InklingEngine::prefill_slots_packed`）**: 複数スロットの prefill チャンクを 1 フォワードにまとめます（[詳細](docs/optimizations.md#packed-prefill)）。
@@ -42,7 +42,7 @@ CUDA_VISIBLE_DEVICES=1 ctest --test-dir build --output-on-failure
 ctest --test-dir build -L host --output-on-failure
 
 # 単体カーネル精度・帯域テスト
-CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 278 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / Paged K/V / 長文脈ビット一致 / DSpark（Graph・ペナルティ・logprobs・json_schema 整合性・Paged K/V・連続バッチ併用）/ Tensor Core ViT Attention・量子化 mmproj 統合テストも実行）
+CUDA_VISIBLE_DEVICES=1 ./build/test_kernels   # 53 テスト・344 項目（実モデルがあれば prefill 競合 / verify logits / プレフィックス復元（512 境界・任意長・DSpark 文脈） / 連続バッチ / Packed Prefill / KV 量子化 / Paged K/V / 長文脈ビット一致 / DSpark（Graph・ペナルティ・logprobs・json_schema 整合性・Paged K/V・連続バッチ併用）/ DFlash2（リング SWA・conv・top-16 セレクタ・文脈チェックポイント・Paged K/V・サーバ経路）/ Tensor Core ViT Attention・量子化 mmproj 統合テストも実行）
 # テスト名の一覧と、名前の部分文字列での個別実行（各テストは自分の乱数を使うので、単独でも全件と同じ入力になる）
 ./build/test_kernels --list
 CUDA_VISIBLE_DEVICES=1 ./build/test_kernels dspark paged_kv
@@ -52,7 +52,7 @@ CUDA_VISIBLE_DEVICES=1 ./build/test_kernels dspark paged_kv
 python3 -m unittest -v tests/test_hf_to_inkling_gguf.py   # 27 項目: MXFP8/NVFP4 パック済みエキスパート変換・BF16 回帰・エラー検証
 ```
 
-テストが読むモデルは、環境変数 `INKLING_TEST_MODEL`（無ければ `INKLING_MODEL`）・`INKLING_TEST_DRAFT`・`INKLING_TEST_MMPROJ` を優先し、未設定なら CMake のキャッシュ変数 `INKLING_TEST_MODEL_DIR`（既定 `~/models/Inkling-2-Mini`。`cmake -B build -DINKLING_TEST_MODEL_DIR=...` で変更）の `Inkling-2-Mini-UD-Q4_K_XL.gguf`・`dspark-Inkling-2-Mini-Q8_0.gguf`・`mmproj-F16.gguf` を使う。ファイルが無いテストは SKIP と表示し、最後の集計行にスキップ件数を出す。
+テストが読むモデルは、環境変数 `INKLING_TEST_MODEL`（無ければ `INKLING_MODEL`）・`INKLING_TEST_DRAFT`・`INKLING_TEST_DFLASH2`・`INKLING_TEST_MMPROJ` を優先し、未設定なら CMake のキャッシュ変数 `INKLING_TEST_MODEL_DIR`（既定 `~/models/Inkling-2-Mini`。`cmake -B build -DINKLING_TEST_MODEL_DIR=...` で変更）の `Inkling-2-Mini-UD-Q4_K_XL.gguf`・`dspark-Inkling-2-Mini-Q8_0.gguf`・`dflash2-Inkling-2-Mini-Q8_0.gguf`・`mmproj-F16.gguf` を使う。ファイルが無いテストは SKIP と表示し、最後の集計行にスキップ件数を出す。
 
 ---
 
@@ -61,7 +61,7 @@ python3 -m unittest -v tests/test_hf_to_inkling_gguf.py   # 27 項目: MXFP8/NVF
 ### 1. テキスト生成 (`--mode run`)
 ```bash
 MAINLINE="/path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf_file"
-DSPARK="/path/to/dspark-Inkling-2-Mini-Q8_0.gguf"
+DSPARK="/path/to/dspark-Inkling-2-Mini-Q8_0.gguf"   # または DFlash2: dflash2-Inkling-2-Mini-Q8_0.gguf
 
 # 通常の高速デコード（--ctrl-dtype fp16 でループ制御重みを半精度化）
 CUDA_VISIBLE_DEVICES=1 ./build/inkling-engine \
@@ -81,11 +81,11 @@ CUDA_VISIBLE_DEVICES=1 ./build/inkling-engine \
   --chat --ctrl-dtype fp16 --temp 0.7 --top-p 0.9 -n 128 --prompt "..."
 ```
 
-DSpark 関連オプション:
+ドラフト関連オプション（`--dspark-*` は DSpark 専用。DFlash2 で効くのは `--draft-*` と `--dspark-no-graph`）:
 
 | オプション | 既定 | 説明 |
 |---|---|---|
-| `--draft-n <int>` | 3 | 1 ブロックの最大ドラフト数 |
+| `--draft-n <int>` | 3（DFlash2: 7） | 1 ブロックの最大ドラフト数 |
 | `--draft-adaptive` / `--no-draft-adaptive` | on | 確信度による打ち切り＋通常デコードへの退避 |
 | `--draft-conf <float>` | 0.45 | 確信度の累積積がこの値以上のスロットまで検証 |
 | `--draft-probe <int>` | 8 | 退避中、何ステップ毎に投機を試すか（0 で退避しない。退避は実測速度で決まるので、同じ `--seed` の出力を実行ごとに揃えたいときは 0） |

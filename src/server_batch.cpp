@@ -142,6 +142,8 @@ void BatchScheduler::note_draft(int pos, const int32_t* toks, int n, bool images
 bool BatchScheduler::draft_covers(const Job& j) const {
     if (j.prefilled == 0) return true;
     if (draft_hist_images_ || static_cast<size_t>(j.prefilled) > draft_hist_.size()) return false;
+    // A ring-buffered draft (DFlash2) may have overwritten those positions since, decoding past them.
+    if (!draft_->context_intact(j.prefilled)) return false;
     for (const ImageSpanTag& t : j.pi.image_tags) {
         if (t.offset < j.prefilled) return false;
     }

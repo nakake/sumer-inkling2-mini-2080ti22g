@@ -43,18 +43,22 @@ void launch_set_draft_ctl(DraftCtl* dst, const DraftCtl& v, cudaStream_t stream)
 
 // Per (row, head) of in[row][in_stride] = [Q heads | K heads | V heads] (n_qh may be 0):
 // Q: RMSNorm(q_norm) + RoPE -> q_out[row][n_qh*128]; K: RMSNorm(k_norm) + RoPE -> k_cache slot; V -> v_cache slot.
-// Position of row r is ctl->pos0 + pos_add + r (the cache slot too).
+// Position of row r is ctl->pos0 + pos_add + r. Its cache slot is the position, or position & ring_mask for a
+// power-of-two ring of 2^k slots (ring_mask = 2^k - 1; 0 = linear cache).
 void launch_head_post(const float* in, int n_rows, int in_stride, int n_qh, int n_kvh, const float* q_norm,
                       const float* k_norm, float eps, float rope_base, int rope_mode, const DraftCtl* ctl, int pos_add,
-                      float* q_out, half* k_cache, half* v_cache, cudaStream_t stream);
-// Non-causal block attention of n_q query rows over cache slots [k_lo, pos0 + n_k) with
-// k_lo = is_swa ? max(0, pos0 - n_swa + 1) : 0 (pos0 from ctl). Writes f32 and Q8_1 outputs. head_dim 128,
-// n_head / n_head_kv in 1..4. The keys are cut into n_split fixed splits (graph-safe: independent of pos0) whose
-// partials go to part [n_q][n_head][n_split][128] / meta [n_q][n_head][n_split].
+                      float* q_out, half* k_cache, half* v_cache, cudaStream_t stream, int ring_mask = 0);
+// Non-causal block attention of n_q query rows over key positions [k_lo, pos0 + n_k) (pos0 from ctl). Writes f32
+// and Q8_1 outputs. head_dim 128, n_head / n_head_kv in 1..4. The keys are cut into n_split fixed splits
+// (graph-safe: independent of pos0) whose partials go to part [n_q][n_head][n_split][128] / meta [n_q][n_head][n_split].
+//   q_row0 < 0 (DSpark): one window for the block, k_lo = is_swa ? max(0, pos0 - n_swa + 1) : 0.
+//   q_row0 >= 0: query qi is block row q_row0 + qi at position pos0 + q_row0 + qi and sees the keys within n_swa
+//                of it, k_lo = is_swa ? max(0, pos0 + q_row0 + qi - n_swa + 1) : 0 (HF sliding_window |q - k| < n_swa).
+// ring_mask != 0: key position j is read from cache slot j & ring_mask (launch_head_post's ring).
 constexpr int kDraftAttnSplits = 4;
 void launch_draft_attn_dev(const float* Q, const half* K, const half* V, float* out, block_q8_1* out_q8, float* part,
                            float2* meta, int n_split, int n_q, int n_k, int n_head, int n_head_kv, const DraftCtl* ctl,
-                           bool is_swa, int n_swa, cudaStream_t stream);
+                           bool is_swa, int n_swa, cudaStream_t stream, int q_row0 = -1, int ring_mask = 0);
 // x += o (o may be null); h = RMSNorm(x) * w; hq = Q8_1(h)
 void launch_add_rms_norm_q8_1(float* x, const float* o, const float* w, float* h, block_q8_1* hq, int n_embd, int n_rows,
                               float eps, cudaStream_t stream);

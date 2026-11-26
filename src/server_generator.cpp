@@ -93,10 +93,13 @@ GenResult Generator::run(const PromptInput& pi, const GenParams& gp,
     res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     // Store the full-prompt checkpoint at the end of the request (off the time-to-first-token path) unless
-    // decoding could overwrite the kept SWA K/V by then. Either way the conv state is BusyGuard's snapshot at L.
+    // decoding could overwrite the kept SWA K/V (the target's, or a ring-buffered draft's) by then. Either way the
+    // conv state is BusyGuard's snapshot at L.
     const std::vector<int32_t>& cp_tokens = prompt;
     const std::vector<ImageSpanTag>& cp_tags = pi.image_tags;
-    const bool defer = plan.keep_full && engine_.kept_kv_intact(L, L + max_new + InklingEngine::kMaxVerify);
+    const int last_written = L + max_new + InklingEngine::kMaxVerify;
+    const bool defer = plan.keep_full && engine_.kept_kv_intact(L, last_written) &&
+                       (!draft_ || draft_->context_intact(L, last_written));
     if (plan.keep_full && !defer) try_store_checkpoint(cp_tokens, cp_tags, &draft_extra, true, &cp_logits);
     DeferredCapture deferred{*this, cp_tokens, cp_tags, draft_extra, cp_logits, defer, std::uncaught_exceptions()};
 

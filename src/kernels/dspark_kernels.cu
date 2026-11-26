@@ -293,19 +293,21 @@ __device__ __forceinline__ float block128_sum(float v, float* s_red) {
 __global__ void k_head_post(const float* __restrict__ in, int in_stride, int n_qh, int n_kvh,
                             const float* __restrict__ q_norm, const float* __restrict__ k_norm, float eps,
                             float rope_base, int rope_mode, const DraftCtl* __restrict__ ctl, int pos_add,
-                            float* __restrict__ q_out, half* __restrict__ k_cache, half* __restrict__ v_cache) {
+                            float* __restrict__ q_out, half* __restrict__ k_cache, half* __restrict__ v_cache,
+                            int ring_mask) {
     constexpr int HD = 128;
     const int row = blockIdx.x;
     const int h = blockIdx.y;
     const int t = threadIdx.x;
     const int kv_dim = n_kvh * HD;
     const int pos = ctl->pos0 + pos_add + row;
+    const int slot = ring_mask ? (pos & ring_mask) : pos;
     __shared__ float s_v[HD];
     __shared__ float s_red[4];
     const float* src = in + static_cast<int64_t>(row) * in_stride + static_cast<int64_t>(h) * HD;
     float v = src[t];
     if (h >= n_qh + n_kvh) { // V head
-        v_cache[static_cast<int64_t>(pos) * kv_dim + (h - n_qh - n_kvh) * HD + t] = __float2half(v);
+        v_cache[static_cast<int64_t>(slot) * kv_dim + (h - n_qh - n_kvh) * HD + t] = __float2half(v);
         return;
     }
     const bool is_q = h < n_qh;
@@ -327,16 +329,16 @@ __global__ void k_head_post(const float* __restrict__ in, int in_stride, int n_q
     if (is_q) {
         q_out[(static_cast<int64_t>(row) * n_qh + h) * HD + t] = v;
     } else {
-        k_cache[static_cast<int64_t>(pos) * kv_dim + (h - n_qh) * HD + t] = __float2half(v);
+        k_cache[static_cast<int64_t>(slot) * kv_dim + (h - n_qh) * HD + t] = __float2half(v);
     }
 }
 
 void launch_head_post(const float* in, int n_rows, int in_stride, int n_qh, int n_kvh, const float* q_norm,
                       const float* k_norm, float eps, float rope_base, int rope_mode, const DraftCtl* ctl, int pos_add,
-                      float* q_out, half* k_cache, half* v_cache, cudaStream_t stream) {
+                      float* q_out, half* k_cache, half* v_cache, cudaStream_t stream, int ring_mask) {
     dim3 grid(static_cast<unsigned int>(n_rows), static_cast<unsigned int>(n_qh + 2 * n_kvh));
     k_head_post<<<grid, 128, 0, stream>>>(in, in_stride, n_qh, n_kvh, q_norm, k_norm, eps, rope_base, rope_mode, ctl,
-                                          pos_add, q_out, k_cache, v_cache);
+                                          pos_add, q_out, k_cache, v_cache, ring_mask);
 }
 
 // Draft block attention, one CTA per (kv head, query row, key split) serving all G query heads of the kv head, so
@@ -350,7 +352,7 @@ __global__ void __launch_bounds__(128) k_draft_attn_dev(const float* __restrict_
                                                         const half* __restrict__ V, float* __restrict__ part,
                                                         float2* __restrict__ meta, int n_k, int n_head, int n_head_kv,
                                                         const DraftCtl* __restrict__ ctl, bool is_swa, int n_swa,
-                                                        float scale) {
+                                                        float scale, int q_row0, int ring_mask) {
     constexpr int HD = 128;
     constexpr int NGRP = 16;
     const int hk = blockIdx.x;
@@ -359,7 +361,8 @@ __global__ void __launch_bounds__(128) k_draft_attn_dev(const float* __restrict_
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int gidx = warp * 4 + (lane >> 3), sl = lane & 7;
     const int pos0 = ctl->pos0;
-    const int k_lo = is_swa ? max(0, pos0 - n_swa + 1) : 0;
+    const int q_pos = q_row0 < 0 ? pos0 : pos0 + q_row0 + qi;
+    const int k_lo = is_swa ? max(0, q_pos - n_swa + 1) : 0;
     const int k_hi = pos0 + n_k;
     const int chunk = (k_hi - k_lo + n_split - 1) / n_split;
     const int j0 = k_lo + split * chunk;
@@ -383,7 +386,8 @@ __global__ void __launch_bounds__(128) k_draft_attn_dev(const float* __restrict_
     for (int jw = j0 + warp * 4; jw < j1; jw += NGRP) {
         const bool valid = jw + (lane >> 3) < j1;
         const int j = valid ? jw + (lane >> 3) : j0;
-        const int64_t off = (static_cast<int64_t>(j) * n_head_kv + hk) * HD + sl * 16;
+        const int slot = ring_mask ? (j & ring_mask) : j;
+        const int64_t off = (static_cast<int64_t>(slot) * n_head_kv + hk) * HD + sl * 16;
         const uint4 k0 = *reinterpret_cast<const uint4*>(K + off), k1 = *reinterpret_cast<const uint4*>(K + off + 8);
         const uint4 v0 = *reinterpret_cast<const uint4*>(V + off), v1 = *reinterpret_cast<const uint4*>(V + off + 8);
         float kf[16], vf[16];
@@ -470,15 +474,15 @@ __global__ void k_draft_attn_combine(const float* __restrict__ part, const float
 
 void launch_draft_attn_dev(const float* Q, const half* K, const half* V, float* out, block_q8_1* out_q8, float* part,
                            float2* meta, int n_split, int n_q, int n_k, int n_head, int n_head_kv, const DraftCtl* ctl,
-                           bool is_swa, int n_swa, cudaStream_t stream) {
+                           bool is_swa, int n_swa, cudaStream_t stream, int q_row0, int ring_mask) {
     const int G = n_head / n_head_kv;
     dim3 grid(static_cast<unsigned int>(n_head_kv), static_cast<unsigned int>(n_q), static_cast<unsigned int>(n_split));
     const float scale = rsqrtf(128.0f) * 1.4426950408889634f;
     switch (n_head % n_head_kv == 0 ? G : 0) {
-        case 1: k_draft_attn_dev<1><<<grid, 128, 0, stream>>>(Q, K, V, part, meta, n_k, n_head, n_head_kv, ctl, is_swa, n_swa, scale); break;
-        case 2: k_draft_attn_dev<2><<<grid, 128, 0, stream>>>(Q, K, V, part, meta, n_k, n_head, n_head_kv, ctl, is_swa, n_swa, scale); break;
-        case 3: k_draft_attn_dev<3><<<grid, 128, 0, stream>>>(Q, K, V, part, meta, n_k, n_head, n_head_kv, ctl, is_swa, n_swa, scale); break;
-        case 4: k_draft_attn_dev<4><<<grid, 128, 0, stream>>>(Q, K, V, part, meta, n_k, n_head, n_head_kv, ctl, is_swa, n_swa, scale); break;
+        case 1: k_draft_attn_dev<1><<<grid, 128, 0, stream>>>(Q, K, V, part, meta, n_k, n_head, n_head_kv, ctl, is_swa, n_swa, scale, q_row0, ring_mask); break;
+        case 2: k_draft_attn_dev<2><<<grid, 128, 0, stream>>>(Q, K, V, part, meta, n_k, n_head, n_head_kv, ctl, is_swa, n_swa, scale, q_row0, ring_mask); break;
+        case 3: k_draft_attn_dev<3><<<grid, 128, 0, stream>>>(Q, K, V, part, meta, n_k, n_head, n_head_kv, ctl, is_swa, n_swa, scale, q_row0, ring_mask); break;
+        case 4: k_draft_attn_dev<4><<<grid, 128, 0, stream>>>(Q, K, V, part, meta, n_k, n_head, n_head_kv, ctl, is_swa, n_swa, scale, q_row0, ring_mask); break;
         default: throw std::runtime_error("launch_draft_attn_dev: unsupported GQA ratio");
     }
     k_draft_attn_combine<<<dim3(static_cast<unsigned int>(n_head), static_cast<unsigned int>(n_q)), 128, 0, stream>>>(

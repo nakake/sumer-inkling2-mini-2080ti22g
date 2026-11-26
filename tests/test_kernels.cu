@@ -1,4 +1,5 @@
 #include "inkling/config.hpp"
+#include "inkling/dflash2.hpp"
 #include "inkling/dspark.hpp"
 #include "inkling/engine.hpp"
 #include "inkling/image_decode.hpp"
@@ -11,6 +12,7 @@
 #include "inkling/types.hpp"
 #include "inkling/vision.hpp"
 #include "inkling/weights.hpp"
+#include "dflash2_kernels.cuh"
 #include "dspark_kernels.cuh"
 #include "kernels.cuh"
 #include "kv_quant.cuh"
@@ -26,6 +28,7 @@
 #include <fstream>
 #include <limits>
 #include <functional>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -2135,6 +2138,256 @@ static void test_dspark_rescore_finalize(std::mt19937& rng, std::uniform_real_di
     for (void* p : std::initializer_list<void*>{draw, dqs, dsc, dci, dcv, dwb, db, dtok, dids, dq, dconf, dctl, dsc2}) cudaFree(p);
 }
 
+// DFlash2 ring SWA: head_post into a 4096-slot ring equals the linear cache slot for slot (bitwise), and the
+// per-row-window attention over the ring equals a CPU reference over linear positions, with windows past
+// n_swa = 2048, a block straddling slot 4095 -> 0 and a window wrapping the ring. n_q = 7 is rows 1..7 (q_row0 = 1).
+static void test_dflash2_ring_swa(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
+    cudaStream_t st = 0;
+    const int B = 8, nq = 32, nkv = 8, HD = 128, qd = nq * HD, kvd = nkv * HD, stride = qd + 2 * kvd;
+    const int ring = 4096, mask = ring - 1, n_swa = 2048;
+    for (int pos0 : {100, 3000, 4093, 9000}) {
+        const int n_pos = pos0 + B;
+        // head_post: ring vs linear (rope_mode 0, the DFlash2 RoPE)
+        std::vector<float> hin(B * stride), hqn(HD), hkn(HD);
+        for (auto& v : hin) v = dist(rng);
+        for (auto& v : hqn) v = 1.0f + 0.3f * dist(rng);
+        for (auto& v : hkn) v = 1.0f + 0.3f * dist(rng);
+        float* din = dev_upload(hin);
+        float* dqn = dev_upload(hqn);
+        float* dkn = dev_upload(hkn);
+        float *dq1, *dq2;
+        half *kr, *vr, *kl, *vl;
+        CUDA_CHECK(cudaMalloc(&dq1, B * qd * 4)); CUDA_CHECK(cudaMalloc(&dq2, B * qd * 4));
+        CUDA_CHECK(cudaMalloc(&kr, static_cast<size_t>(ring) * kvd * 2)); CUDA_CHECK(cudaMalloc(&vr, static_cast<size_t>(ring) * kvd * 2));
+        CUDA_CHECK(cudaMalloc(&kl, static_cast<size_t>(n_pos) * kvd * 2)); CUDA_CHECK(cudaMalloc(&vl, static_cast<size_t>(n_pos) * kvd * 2));
+        cuda::DraftCtl c; c.pos0 = pos0;
+        cuda::DraftCtl* dctl; CUDA_CHECK(cudaMalloc(&dctl, sizeof(c)));
+        cuda::launch_set_draft_ctl(dctl, c, st);
+        // context positions: random K/V, the ring holding the newest position of every slot
+        std::vector<float> lk(static_cast<size_t>(n_pos) * kvd), lv(lk.size());
+        for (auto& v : lk) v = dist(rng);
+        for (auto& v : lv) v = dist(rng);
+        std::vector<uint16_t> lk16(lk.size()), lv16(lv.size()), rk16(static_cast<size_t>(ring) * kvd, 0), rv16(rk16.size(), 0);
+        for (size_t i = 0; i < lk.size(); ++i) { lk16[i] = f32_to_f16(lk[i]); lv16[i] = f32_to_f16(lv[i]); }
+        for (int p = std::max(0, n_pos - ring); p < pos0; ++p) {
+            std::copy_n(lk16.begin() + static_cast<size_t>(p) * kvd, kvd, rk16.begin() + static_cast<size_t>(p & mask) * kvd);
+            std::copy_n(lv16.begin() + static_cast<size_t>(p) * kvd, kvd, rv16.begin() + static_cast<size_t>(p & mask) * kvd);
+        }
+        CUDA_CHECK(cudaMemcpy(kr, rk16.data(), rk16.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(vr, rv16.data(), rv16.size() * 2, cudaMemcpyHostToDevice));
+        cuda::launch_head_post(din, B, stride, nq, nkv, dqn, dkn, 1e-6f, 1e4f, 0, dctl, 0, dq1, kr, vr, st, mask);
+        cuda::launch_head_post(din, B, stride, nq, nkv, dqn, dkn, 1e-6f, 1e4f, 0, dctl, 0, dq2, kl, vl, st);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        // the block rows' keys / values (from head_post) join the linear reference arrays
+        auto kl_h = dev_download(reinterpret_cast<uint16_t*>(kl), static_cast<size_t>(n_pos) * kvd);
+        auto vl_h = dev_download(reinterpret_cast<uint16_t*>(vl), static_cast<size_t>(n_pos) * kvd);
+        auto kr_h = dev_download(reinterpret_cast<uint16_t*>(kr), static_cast<size_t>(ring) * kvd);
+        auto vr_h = dev_download(reinterpret_cast<uint16_t*>(vr), static_cast<size_t>(ring) * kvd);
+        bool hp_ok = dev_download(dq1, B * qd) == dev_download(dq2, B * qd);
+        for (int r = 0; r < B; ++r) {
+            const size_t lo = static_cast<size_t>(pos0 + r) * kvd, ro = static_cast<size_t>((pos0 + r) & mask) * kvd;
+            hp_ok &= std::equal(kl_h.begin() + lo, kl_h.begin() + lo + kvd, kr_h.begin() + ro) &&
+                     std::equal(vl_h.begin() + lo, vl_h.begin() + lo + kvd, vr_h.begin() + ro);
+            std::copy_n(kl_h.begin() + lo, kvd, lk16.begin() + lo);
+            std::copy_n(vl_h.begin() + lo, kvd, lv16.begin() + lo);
+        }
+        const std::vector<float> q = dev_download(dq1, B * qd);
+        for (int q_row0 : {0, 1}) {
+            const int n_q = B - q_row0;
+            float *o, *part; block_q8_1* oq; float2* meta;
+            CUDA_CHECK(cudaMalloc(&o, n_q * qd * 4)); CUDA_CHECK(cudaMalloc(&oq, n_q * qd / 32 * sizeof(block_q8_1)));
+            CUDA_CHECK(cudaMalloc(&part, static_cast<size_t>(n_q) * qd * cuda::kDraftAttnSplits * 4));
+            CUDA_CHECK(cudaMalloc(&meta, static_cast<size_t>(n_q) * nq * cuda::kDraftAttnSplits * sizeof(float2)));
+            cuda::launch_draft_attn_dev(dq1 + q_row0 * qd, kr, vr, o, oq, part, meta, cuda::kDraftAttnSplits, n_q, B, nq, nkv,
+                                        dctl, true, n_swa, st, q_row0, mask);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const std::vector<float> got = dev_download(o, n_q * qd);
+            double err = 0.0;
+            for (int qi = 0; qi < n_q; ++qi) {
+                const int qpos = pos0 + q_row0 + qi, lo = std::max(0, qpos - n_swa + 1);
+                for (int h = 0; h < nq; ++h) {
+                    const int hk = h / (nq / nkv);
+                    const float* qv = q.data() + (static_cast<size_t>(q_row0 + qi) * nq + h) * HD;
+                    std::vector<double> s(n_pos - lo);
+                    double mx = -1e300;
+                    for (int j = lo; j < n_pos; ++j) {
+                        double a = 0.0;
+                        for (int d = 0; d < HD; ++d) a += qv[d] * host_fp16_to_fp32(lk16[(static_cast<size_t>(j) * nkv + hk) * HD + d]);
+                        s[j - lo] = a / std::sqrt(static_cast<double>(HD));
+                        mx = std::max(mx, s[j - lo]);
+                    }
+                    double z = 0.0;
+                    for (double& x : s) { x = std::exp(x - mx); z += x; }
+                    for (int d = 0; d < HD; ++d) {
+                        double a = 0.0;
+                        for (int j = lo; j < n_pos; ++j) a += s[j - lo] * host_fp16_to_fp32(lv16[(static_cast<size_t>(j) * nkv + hk) * HD + d]);
+                        err = std::max(err, std::fabs(a / z - got[(static_cast<size_t>(qi) * nq + h) * HD + d]));
+                    }
+                }
+            }
+            const bool ok = hp_ok && err < 1e-4;
+            printf("[Test DFlash2 ring SWA pos0=%d q_row0=%d] head_post ring==linear=%d attn max_abs=%.2e %s\n", pos0, q_row0,
+                   (int)hp_ok, err, pass_fail(ok));
+            for (void* p : std::initializer_list<void*>{o, oq, part, meta}) cudaFree(p);
+        }
+        for (void* p : std::initializer_list<void*>{din, dqn, dkn, dq1, dq2, kr, vr, kl, vl, dctl}) cudaFree(p);
+    }
+}
+
+// GroupedDynamicCausalConv (prepare and finish stages) vs a CPU FP32 reference, Q8_1 output bitwise equal to
+// quantize_q8_1 of its f32 output
+static void test_dflash2_dyn_conv(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
+    cudaStream_t st = 0;
+    const int B = 8, E = 2304, group = 16, G = E / group, G4 = 4 * G;
+    std::vector<float> hin(B * E), hdyn(B * G4), hbase(4 * E);
+    for (auto& v : hin) v = 2.0f * dist(rng);
+    for (auto& v : hdyn) v = 0.5f * dist(rng);
+    for (auto& v : hbase) v = 0.5f * dist(rng);
+    float* din = dev_upload(hin);
+    float* ddyn = dev_upload(hdyn);
+    float* dbase = dev_upload(hbase);
+    float* dout; block_q8_1 *q1, *q2;
+    CUDA_CHECK(cudaMalloc(&dout, B * E * 4));
+    CUDA_CHECK(cudaMalloc(&q1, B * E / 32 * sizeof(block_q8_1))); CUDA_CHECK(cudaMalloc(&q2, B * E / 32 * sizeof(block_q8_1)));
+    for (int stage = 0; stage < 2; ++stage) {
+        cuda::launch_dyn_conv(din, ddyn + stage * 2 * G, G4, dbase + stage * 2 * E, B, E, group, dout, q1, st);
+        cuda::launch_quantize_q8_1(dout, q2, E, B, st);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const std::vector<float> got = dev_download(dout, B * E);
+        double err = 0.0;
+        for (int r = 0; r < B; ++r) {
+            for (int e = 0; e < E; ++e) {
+                double o = 0.0;
+                for (int tap = 0; tap < 2; ++tap) {
+                    if (r - tap < 0) continue;
+                    const double k = hbase[(stage * 2 + tap) * E + e] + hdyn[r * G4 + stage * 2 * G + tap * G + e / group];
+                    o += k * hin[(r - tap) * E + e];
+                }
+                err = std::max(err, std::fabs(o - got[r * E + e]));
+            }
+        }
+        auto b1 = dev_download(reinterpret_cast<uint8_t*>(q1), B * E / 32 * sizeof(block_q8_1));
+        auto b2 = dev_download(reinterpret_cast<uint8_t*>(q2), B * E / 32 * sizeof(block_q8_1));
+        printf("[Test DFlash2 dyn_conv %s] max_abs=%.2e q8_bitwise=%d %s\n", stage ? "finish" : "prepare", err, (int)(b1 == b2),
+               pass_fail(err < 1e-5 && b1 == b2));
+    }
+    for (void* p : std::initializer_list<void*>{din, ddyn, dbase, dout, q1, q2}) cudaFree(p);
+}
+
+// Exact top-16 over the real vocab (rows padded to 201024) vs a CPU sort, with the winners crowded into one segment
+// (where the per-slice top-4 launch_topk_rows loses most of them) and tied values; then the CandidateSelector walk
+// (after_correction, softcap 30) over 7 slots, each slot's predecessor being the previous slot's pick, vs CPU.
+static void test_dflash2_topk16_selector(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
+    cudaStream_t st = 0;
+    const int rows = 7, V = 200058, stride = 201024, K = 16, R = 256, nseg = cuda::kTopk16Seg;
+    std::vector<float> lg(static_cast<size_t>(rows) * stride, 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        float* x = lg.data() + static_cast<size_t>(r) * stride;
+        for (int i = 0; i < V; ++i) x[i] = 8.0f * dist(rng);
+        for (int i = V; i < stride; ++i) x[i] = 1000.0f; // padding beyond n must never be picked
+        if (r % 2 == 0) for (int i = 0; i < 20; ++i) x[5000 + 7 * i] = 20.0f + 0.25f * i;  // one crowded segment
+        if (r == 1) for (int i = 0; i < 6; ++i) x[100 + 31 * i * 1000] = 30.0f;               // ties across segments
+        if (r == 3) x[V - 1] = 40.0f;                                                        // last valid id
+    }
+    float* dl = dev_upload(lg);
+    float *cv, *ov, *cv4; int32_t *ci, *oi, *ci4, *oi4; float* ov4;
+    CUDA_CHECK(cudaMalloc(&cv, rows * nseg * 16 * 4)); CUDA_CHECK(cudaMalloc(&ci, rows * nseg * 16 * 4));
+    CUDA_CHECK(cudaMalloc(&ov, rows * K * 4)); CUDA_CHECK(cudaMalloc(&oi, rows * K * 4));
+    CUDA_CHECK(cudaMalloc(&cv4, rows * 512 * 4)); CUDA_CHECK(cudaMalloc(&ci4, rows * 512 * 4));
+    CUDA_CHECK(cudaMalloc(&ov4, rows * K * 4)); CUDA_CHECK(cudaMalloc(&oi4, rows * K * 4));
+    cuda::launch_topk16_rows(dl, stride, rows, V, K, cv, ci, oi, ov, st);
+    cuda::launch_topk_rows(dl, stride, rows, V, K, cv4, ci4, oi4, ov4, st);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto gi = dev_download(oi, rows * K), gi4 = dev_download(oi4, rows * K);
+    const auto gv = dev_download(ov, rows * K);
+    bool top_ok = true;
+    int approx_miss = 0;
+    std::vector<int32_t> ref_i(rows * K);
+    for (int r = 0; r < rows; ++r) {
+        std::vector<int32_t> ord(V);
+        std::iota(ord.begin(), ord.end(), 0);
+        const float* x = lg.data() + static_cast<size_t>(r) * stride;
+        std::partial_sort(ord.begin(), ord.begin() + K, ord.end(), [&](int a, int b) { return x[a] > x[b] || (x[a] == x[b] && a < b); });
+        for (int k = 0; k < K; ++k) {
+            ref_i[r * K + k] = ord[k];
+            top_ok &= gi[r * K + k] == ord[k] && gv[r * K + k] == x[ord[k]];
+        }
+        std::vector<int32_t> a(gi4.begin() + r * K, gi4.begin() + (r + 1) * K), b(ord.begin(), ord.begin() + K);
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        std::vector<int32_t> common;
+        std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(common));
+        approx_miss += K - static_cast<int>(common.size());
+    }
+    printf("[Test DFlash2 topk16 exact (7 rows of %d, crowded segment + ties)] exact=%d (per-slice top-4 topk_rows misses "
+           "%d of %d) %s\n", V, (int)top_ok, approx_miss, rows * K, pass_fail(top_ok));
+
+    // selector over a small codebook vocabulary (ids < Vc), unary = the rows' candidates rescaled into the softcap range
+    const int Vc = 4096;
+    std::vector<uint16_t> pc(static_cast<size_t>(Vc) * R), sc(pc.size());
+    for (auto& v : pc) v = f32_to_f16(dist(rng));
+    for (auto& v : sc) v = f32_to_f16(dist(rng));
+    std::vector<float> hp(rows * R), unary(rows * K);
+    std::vector<int32_t> cand(rows * K);
+    for (auto& v : hp) v = 1.5f * dist(rng);
+    for (int i = 0; i < rows * K; ++i) { cand[i] = (ref_i[i] * 7 + i) % Vc; unary[i] = 10.0f + 6.0f * dist(rng); }
+    half* dpc = reinterpret_cast<half*>(dev_upload(pc));
+    half* dsc = reinterpret_cast<half*>(dev_upload(sc));
+    float* dhp = dev_upload(hp);
+    float* dun = dev_upload(unary);
+    int32_t* dcand = dev_upload(cand);
+    const int32_t anchor = 1234;
+    cuda::DraftCtl c; c.anchor = anchor;
+    cuda::DraftCtl* dctl; CUDA_CHECK(cudaMalloc(&dctl, sizeof(c)));
+    cuda::launch_set_draft_ctl(dctl, c, st);
+    float *dscores, *dq, *dconf; int32_t *dtok, *dids;
+    CUDA_CHECK(cudaMalloc(&dscores, K * 4)); CUDA_CHECK(cudaMalloc(&dq, rows * K * 4)); CUDA_CHECK(cudaMalloc(&dconf, rows * 4));
+    CUDA_CHECK(cudaMalloc(&dtok, rows * 4)); CUDA_CHECK(cudaMalloc(&dids, rows * K * 4));
+    PackedWeight unused;
+    for (int s = 0; s < rows; ++s) {
+        const int32_t* prev = s == 0 ? reinterpret_cast<const int32_t*>(dctl) : dtok + s - 1;
+        cuda::launch_selector_scores(dpc, dsc, dhp + s * R, R, prev, dcand + s * K, dun + s * K, K, dscores, st);
+        cuda::launch_rescore_finalize(unused, dcand + s * K, dscores, K, nullptr, true, 30.0f, dctl, s, nullptr, dtok + s,
+                                      dids + s * K, dq + s * K, dconf + s, st);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto gtok = dev_download(dtok, rows), gids = dev_download(dids, rows * K);
+    const auto gq = dev_download(dq, rows * K), gconf = dev_download(dconf, rows);
+    bool sel_ok = true;
+    double qerr = 0.0;
+    int32_t prev = anchor;
+    for (int s = 0; s < rows; ++s) {
+        std::vector<double> score(K);
+        for (int k = 0; k < K; ++k) {
+            double corr = 0.0;
+            for (int r = 0; r < R; ++r) {
+                corr += static_cast<double>(host_fp16_to_fp32(pc[static_cast<size_t>(prev) * R + r])) * hp[s * R + r] *
+                        host_fp16_to_fp32(sc[static_cast<size_t>(cand[s * K + k]) * R + r]);
+            }
+            score[k] = 30.0 * std::tanh((unary[s * K + k] + corr) / 30.0);
+        }
+        std::vector<int> ord(K);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return score[a] > score[b]; });
+        double z = 0.0;
+        for (int k = 0; k < K; ++k) z += std::exp(score[k] - score[ord[0]]);
+        const int32_t pick = cand[s * K + ord[0]];
+        sel_ok &= gtok[s] == pick;
+        for (int j = 0; j < K; ++j) {
+            sel_ok &= gids[s * K + j] == cand[s * K + ord[j]];
+            qerr = std::max(qerr, std::fabs(gq[s * K + j] - std::exp(score[ord[j]] - score[ord[0]]) / z));
+        }
+        qerr = std::max(qerr, std::fabs(gconf[s] - 1.0 / z));
+        prev = gtok[s]; // the walk continues from the GPU's pick (equal to the reference's when sel_ok)
+    }
+    printf("[Test DFlash2 CandidateSelector after_correction softcap=30 (7-slot walk)] tokens+order=%d q/conf max_err=%.2e %s\n",
+           (int)sel_ok, qerr, pass_fail(sel_ok && qerr < 1e-5));
+    for (void* p : std::initializer_list<void*>{dl, cv, ci, ov, oi, cv4, ci4, ov4, oi4, dpc, dsc, dhp, dun, dcand, dctl, dscores,
+                                                dq, dconf, dtok, dids}) {
+        cudaFree(p);
+    }
+}
+
 // build_target_dist == full-sort sample_host semantics
 static void test_build_target_dist() {
     std::mt19937_64 r64(7);
@@ -3008,6 +3261,7 @@ struct RealModel {
     std::vector<int32_t> toks;
     int nv = 0;
     std::string draft_path;
+    std::string dflash2_path = inkling_test::test_dflash2_path();
 
     RealModel(const std::string& model_path, const std::string& draft) : mg(model_path), draft_path(draft) {
         mc = InklingConfig::from_gguf(mg);
@@ -3685,6 +3939,118 @@ static void test_dspark_context_checkpoint(const RealModel& m, InklingEngine& en
     } else {
         print_skip("Test DSpark context checkpoint at arbitrary L", "draft", draft_path);
     }
+}
+
+// (p3c) DFlash2 context checkpoint: the ring K/V of the last min(L, 2048) positions captured live at L (as the server's
+//       shared-prefix split does) and restored after clobbering both models give the drafts (tokens and confidences,
+//       bitwise) of the uninterrupted split prefill, and the tokens of the cold prefill. L = 700 (< window),
+//       2500 (> window) and, on an 8192-context engine, 4300 (the saved window straddles ring slot 4095 -> 0).
+//       context_intact follows the ring: positions overwritten by a later wrap (or that would be) are reported.
+//       The CUDA Graph and eager draft paths agree bitwise.
+static void test_dflash2_context_checkpoint(const RealModel& m, InklingEngine& eng) {
+    const std::string& path = m.dflash2_path;
+    if (!std::ifstream(path).good()) {
+        print_skip("Test DFlash2 context checkpoint", "dflash2 draft", path);
+        return;
+    }
+    auto run = [&](InklingEngine& e, int L) {
+        std::vector<int32_t> lt;
+        while (static_cast<int>(lt.size()) < L + 150) lt.insert(lt.end(), m.toks.begin(), m.toks.end());
+        lt.resize(L + 150);
+        const std::vector<int32_t> head(lt.begin(), lt.begin() + L), tail(lt.begin() + L, lt.end());
+        e.set_final_hidden_tap(false);
+        DSparkOptions o;
+        o.probe_interval = 0;
+        o.max_draft = DFlash2Draft::kDefaultMaxDraft;
+        DFlash2Draft dsp(path, e, o);
+        const bool tap_on = e.final_hidden_tap();
+        e.set_chunk_callback([&](int pos0, int n) { dsp.inject(pos0, 0, n); });
+        struct Out { std::vector<int32_t> t; std::vector<float> c; };
+        auto draft_after = [&](const std::vector<float>& lg) {
+            const DraftBlock& b = dsp.draft_block(static_cast<int32_t>(argmax(lg)), e.current_pos());
+            return Out{b.tokens, b.conf};
+        };
+        std::vector<float> lg_cold, lg_split, lg_warm;
+        e.reset();
+        e.prefill(lt, &lg_cold);
+        const Out d_cold = draft_after(lg_cold);
+        e.reset();
+        e.prefill(head);
+        // The longer lt prefill wrote [L, L + 150); a fresh prefill must not count those slots as intact
+        const bool fresh_trimmed = dsp.context_intact(L) && !dsp.context_intact(L + 50);
+        PrefixCheckpoint cp;
+        e.capture_checkpoint(head, cp);
+        dsp.capture_context(L, cp.draft, nullptr);
+        e.prefill(tail, &lg_split);
+        const Out d_split = draft_after(lg_split);
+        e.reset();
+        e.prefill(std::vector<int32_t>(lt.rbegin(), lt.rend())); // clobbers the draft context too
+        e.restore_checkpoint(cp);
+        dsp.restore_context(L, cp.draft);
+        const bool restored_trimmed = dsp.context_intact(L) && !dsp.context_intact(L + 50);
+        e.prefill(tail, &lg_warm);
+        const Out d_warm = draft_after(lg_warm);
+        DSparkOptions eager = dsp.options();
+        eager.use_graph = false;
+        dsp.set_options(eager);
+        const Out d_eager = draft_after(lg_warm);
+        e.set_chunk_callback(nullptr);
+        const int end = e.current_pos();
+        // [L - 2048, L) is intact now (nothing wrapped onto it), not after writes reaching L - 2048 + 4096
+        const int p0 = std::max(0, L - dsp.sliding_window());
+        bool intact_ok = fresh_trimmed && restored_trimmed && dsp.context_intact(L) && dsp.context_intact(end) && !dsp.context_intact(L, p0 + dsp.ring_len());
+        if (end > dsp.ring_len()) intact_ok &= !dsp.context_intact(end - dsp.ring_len() + 100); // its slots were rewritten
+        e.reset();
+        const size_t want_bytes = 2ull * 5 * std::min(L, dsp.sliding_window()) * 8 * 128 * sizeof(half);
+        const bool same_split = d_warm.t == d_split.t && d_warm.c == d_split.c;
+        const bool ok = tap_on && same_split && max_abs_diff(lg_split, lg_warm) == 0.0f && d_warm.t == d_cold.t &&
+                        argmax(lg_warm) == argmax(lg_cold) && d_eager.t == d_warm.t && d_eager.c == d_warm.c &&
+                        cp.draft.size() == want_bytes && intact_ok && d_warm.t.size() == 7;
+        printf("[Test DFlash2 context checkpoint at L=%d of %zu (%.1f MB draft)] draft==split=%d (tokens+conf) draft==cold=%d "
+               "graph==eager=%d context_intact=%d tap=%d %s\n",
+               L, lt.size(), cp.draft.size() / 1048576.0, (int)same_split, (int)(d_warm.t == d_cold.t),
+               (int)(d_eager.t == d_warm.t && d_eager.c == d_warm.c), (int)intact_ok, (int)tap_on, pass_fail(ok));
+    };
+    run(eng, 700);
+    run(eng, 2500);
+    EngineOptions eo;
+    eo.max_context = 8192;
+    InklingEngine big(m.mw, eo);
+    run(big, 4300);
+}
+
+// load_draft_model picks the draft class from general.architecture: DSpark keeps its default D = 3, DFlash2 gets 7
+// unless --draft-n was given, and anything else is refused before loading a tensor.
+static void test_load_draft_model(const RealModel& m, InklingEngine& eng) {
+    if (!std::ifstream(m.draft_path).good() || !std::ifstream(m.dflash2_path).good()) {
+        print_skip("Test load_draft_model", "draft", m.draft_path + " / " + m.dflash2_path);
+        return;
+    }
+    DSparkOptions o;
+    bool ok = true;
+    {
+        auto d = load_draft_model(m.draft_path, eng, o);
+        ok &= dynamic_cast<DSparkDraft*>(d.get()) != nullptr && d->max_draft() == 3;
+    }
+    {
+        auto d = load_draft_model(m.dflash2_path, eng, o);
+        auto* f = dynamic_cast<DFlash2Draft*>(d.get());
+        ok &= f && d->max_draft() == 7 && d->adaptive() && d->conf_threshold() == 0.45f && f->ring_len() == 4096 &&
+              f->sliding_window() == 2048 && f->block_size() == 8 && f->target_layers() == std::vector<int>{5, 23, 41, 48};
+    }
+    {
+        o.max_draft = 4;
+        o.conf_threshold = 0.3f;
+        auto d = load_draft_model(m.dflash2_path, eng, o, true);
+        ok &= d->max_draft() == 4 && d->conf_threshold() == 0.3f;
+    }
+    bool refused = false;
+    try {
+        (void)load_draft_model(inkling_test::test_model_path(), eng, o);
+    } catch (const std::runtime_error& e) {
+        refused = std::string(e.what()).find("unsupported general.architecture") != std::string::npos;
+    }
+    printf("[Test load_draft_model dspark / dflash2 / --draft-n / target GGUF refused] %s\n", pass_fail(ok && refused));
 }
 
 // (b) verify_tokens_logits: same argmax as verify_tokens, rows equal to decode_step logits
@@ -4587,15 +4953,15 @@ static void test_paged_kv(const RealModel& m) {
     }
 }
 
-// (r) Wave 3B: DSpark speculative verify on paged K/V and on any slot of a multi-slot engine. Greedy
-//     speculative output must equal non-speculative contiguous decode of the same sequence token for
-//     token: verify writes (and copy-on-writes) blocks for every drafted row, rejected rows give their
+// (r) Wave 3B: draft-model (DSpark, DFlash2) speculative verify on paged K/V and on any slot of a multi-slot
+//     engine. Greedy speculative output must equal non-speculative contiguous decode of the same sequence token
+//     for token: verify writes (and copy-on-writes) blocks for every drafted row, rejected rows give their
 //     blocks back (truncate_slot) and the slot's short conv rolls back. Prompts end past n_swa, so verify
 //     blocks cross the SWA window recycling.
-static void test_dspark_paged_multislot(const RealModel& m) {
+static void run_draft_paged_multislot(const RealModel& m, const char* label, const std::string& draft_path,
+                                      const std::function<std::unique_ptr<DraftModel>(InklingEngine&)>& make) {
     const InklingWeights& mw = m.mw;
     const std::vector<int32_t>& toks = m.toks;
-    const std::string& draft_path = m.draft_path;
     if (std::ifstream(draft_path).good()) {
         auto argmax = [](const std::vector<float>& v) {
             return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
@@ -4627,7 +4993,8 @@ static void test_dspark_paged_multislot(const RealModel& m) {
             eo.paged_kv = true;
             eo.kv_pool_mb = 384;
             InklingEngine e(mw, eo);
-            DSparkDraft dsp(draft_path, e, dspark_without_speed_gate());
+            const std::unique_ptr<DraftModel> draft = make(e);
+            DraftModel& dsp = *draft;
             e.set_chunk_callback([&](int pos0, int n) { dsp.inject(pos0, 0, n); });
             std::vector<float> lg;
             e.prefill(pa, &lg);
@@ -4646,8 +5013,8 @@ static void test_dspark_paged_multislot(const RealModel& m) {
             const PagedKVStats st0 = e.paged_kv_stats();
             const bool clean = st0.full_used == 0 && st0.swa_used == 0 && e.paged_check_invariants();
             const bool ok = got == ref && st.steps > 0 && st.accepted > 0 && inv && blocks_ok && clean;
-            printf("[Test DSpark + paged K/V kv=%s max_batch=1 (prompt %zu, 96 greedy tokens)] identical=%d steps=%lld "
-                   "accepted=%lld decode_steps=%lld full_used=%d invariants=%d no_leak=%d %s\n",
+            printf("[Test %s + paged K/V kv=%s max_batch=1 (prompt %zu, 96 greedy tokens)] identical=%d steps=%lld "
+                   "accepted=%lld decode_steps=%lld full_used=%d invariants=%d no_leak=%d %s\n", label,
                    kv_cache_type_name(kvt), pa.size(), (int)(got == ref), (long long)st.steps, (long long)st.accepted,
                    (long long)st.decode_steps, used.full_used, (int)inv, (int)clean, pass_fail(ok));
             if (!inv) printf("  invariants: %s\n", why.c_str());
@@ -4669,7 +5036,8 @@ static void test_dspark_paged_multislot(const RealModel& m) {
             eo.kv_pool_mb = 512;
             eo.enable_speculative = true;
             InklingEngine e(mw, eo);
-            DSparkDraft dsp(draft_path, e, dspark_without_speed_gate());
+            const std::unique_ptr<DraftModel> draft = make(e);
+            DraftModel& dsp = *draft;
             std::vector<float> lg;
             e.prefill_slot(0, pb, &lg);
             std::vector<int32_t> got_b{argmax(lg)};
@@ -4716,9 +5084,9 @@ static void test_dspark_paged_multislot(const RealModel& m) {
             const PagedKVStats st0 = e.paged_kv_stats();
             const bool clean = st0.full_used == 0 && st0.swa_used == 0 && st0.full_cached == 0 && e.paged_check_invariants();
             const bool ok = a_ok && bc_ok && st.steps > 0 && st.accepted > 0 && inv && clean;
-            printf("[Test DSpark on slot 2 of max_batch=4, paged int8 (%d greedy tokens, interleaved with "
+            printf("[Test %s on slot 2 of max_batch=4, paged int8 (%d greedy tokens, interleaved with "
                    "decode_batch of 3 slots)] slot2 identical=%d slots0/1 identical=%d (%zu / %zu tokens) steps=%lld "
-                   "accepted=%lld invariants=%d no_leak=%d %s\n",
+                   "accepted=%lld invariants=%d no_leak=%d %s\n", label,
                    n_gen, (int)a_ok, (int)bc_ok, got_b.size(), got_c.size(), (long long)st.steps,
                    (long long)st.accepted, (int)inv, (int)clean, pass_fail(ok));
             if (!inv) printf("  invariants: %s\n", why.c_str());
@@ -4732,7 +5100,8 @@ static void test_dspark_paged_multislot(const RealModel& m) {
             eo.max_batch = 4;
             eo.enable_speculative = true;
             InklingEngine e(mw, eo);
-            DSparkDraft dsp(draft_path, e, dspark_without_speed_gate());
+            const std::unique_ptr<DraftModel> draft = make(e);
+            DraftModel& dsp = *draft;
             std::vector<float> lg;
             e.prefill_slot(0, pb, nullptr);
             for (int p = 0; p < static_cast<int>(pa.size());) {
@@ -4752,13 +5121,28 @@ static void test_dspark_paged_multislot(const RealModel& m) {
                 }, go);
             }
             const bool ok = got == ref_a && ss.stats().accepted > 0 && e.slot_pos(0) == static_cast<int>(pb.size());
-            printf("[Test DSpark on slot 3 of contiguous max_batch=4 (%d greedy tokens)] identical=%d steps=%lld "
-                   "accepted=%lld %s\n", n_gen, (int)(got == ref_a), (long long)ss.stats().steps,
+            printf("[Test %s on slot 3 of contiguous max_batch=4 (%d greedy tokens)] identical=%d steps=%lld "
+                   "accepted=%lld %s\n", label, n_gen, (int)(got == ref_a), (long long)ss.stats().steps,
                    (long long)ss.stats().accepted, pass_fail(ok));
         }
     } else {
-        print_skip("Test DSpark + paged K/V / multi-slot", "draft", draft_path);
+        print_skip((std::string("Test ") + label + " + paged K/V / multi-slot").c_str(), "draft", draft_path);
     }
+}
+
+static void test_dspark_paged_multislot(const RealModel& m) {
+    run_draft_paged_multislot(m, "DSpark", m.draft_path, [&](InklingEngine& e) {
+        return std::make_unique<DSparkDraft>(m.draft_path, e, dspark_without_speed_gate());
+    });
+}
+
+// (r') the same on DFlash2 (D = 7 adaptive at 0.45, ring K/V): the slot 2 run injects batched decode rows (row0 = 1).
+static void test_dflash2_paged_multislot(const RealModel& m) {
+    run_draft_paged_multislot(m, "DFlash2", m.dflash2_path, [&](InklingEngine& e) {
+        DSparkOptions o = dspark_without_speed_gate();
+        o.max_draft = DFlash2Draft::kDefaultMaxDraft;
+        return std::make_unique<DFlash2Draft>(m.dflash2_path, e, o);
+    });
 }
 
 // The server's request paths on the real model: the single-sequence Generator, and the BatchScheduler with paged and
@@ -4767,12 +5151,17 @@ struct ServerPath {
     const char* name;
     int max_batch;
     bool paged;
-    bool draft;
+    int draft; // 0: none, 1: DSpark, 2: DFlash2
 };
 static const ServerPath kServerPaths[] = {
-    {"generator", 1, false, false},  {"generator+draft", 1, false, true}, {"batch paged", 4, true, false},
-    {"batch paged+draft", 4, true, true}, {"batch contiguous", 4, false, false}, {"batch contiguous+draft", 4, false, true},
+    {"generator", 1, false, 0},          {"generator+draft", 1, false, 1},          {"generator+dflash2", 1, false, 2},
+    {"batch paged", 4, true, 0},         {"batch paged+draft", 4, true, 1},         {"batch paged+dflash2", 4, true, 2},
+    {"batch contiguous", 4, false, 0},   {"batch contiguous+draft", 4, false, 1},   {"batch contiguous+dflash2", 4, false, 2},
 };
+
+static const std::string& server_path_draft(const RealModel& m, const ServerPath& sp) {
+    return sp.draft == 2 ? m.dflash2_path : m.draft_path;
+}
 
 struct ServerOut {
     std::vector<int32_t> toks;
@@ -4789,10 +5178,10 @@ static void with_server_path(const RealModel& m, const ServerPath& sp,
     eo.max_batch = sp.max_batch;
     eo.paged_kv = sp.paged;
     if (sp.paged) eo.kv_pool_mb = 1024;
-    eo.enable_speculative = sp.draft;
+    eo.enable_speculative = sp.draft != 0;
     InklingEngine e(m.mw, eo);
-    std::unique_ptr<DSparkDraft> dsp;
-    if (sp.draft) dsp = std::make_unique<DSparkDraft>(m.draft_path, e);
+    std::unique_ptr<DraftModel> dsp;
+    if (sp.draft) dsp = load_draft_model(server_path_draft(m, sp), e, DSparkOptions{});
     auto emit_into = [](ServerOut& o) {
         return [&o](int32_t t, const TokenLogprob* lp) {
             o.toks.push_back(t);
@@ -4842,10 +5231,9 @@ static GenParams seeded_params(float temperature, bool logprobs, int max_tokens)
 //     the whole prompt from the checkpoint the first send took (cached_tokens == prompt length) and sample the first
 //     token from its stored logits, on every server path, greedy and temp 0.7.
 static void test_server_seeded_resend(const RealModel& m) {
-    const bool have_draft = std::ifstream(m.draft_path).good();
     for (const ServerPath& sp : kServerPaths) {
-        if (sp.draft && !have_draft) {
-            print_skip("Test seeded resend", "draft", m.draft_path);
+        if (sp.draft && !std::ifstream(server_path_draft(m, sp)).good()) {
+            print_skip("Test seeded resend", "draft", server_path_draft(m, sp));
             continue;
         }
         with_server_path(m, sp, [&](const auto& run) {
@@ -4871,7 +5259,6 @@ static void test_server_seeded_resend(const RealModel& m) {
 //     what each gets sent alone to a fresh scheduler; sent together again (now restoring their checkpoints), the
 //     same. A seed-less request rides along.
 static void test_server_seeded_concurrent(const RealModel& m) {
-    const bool have_draft = std::ifstream(m.draft_path).good();
     // m.toks has fewer tokens than off + n for some of these: wrap around, as text_prompt does in (r)
     auto text = [&](int off, int n) {
         std::vector<int32_t> p;
@@ -4889,8 +5276,8 @@ static void test_server_seeded_concurrent(const RealModel& m) {
     const std::vector<int32_t> blocker = text(400, 100), rider = text(700, 80);
     for (const ServerPath& sp : kServerPaths) {
         if (sp.max_batch == 1) continue;
-        if (sp.draft && !have_draft) {
-            print_skip("Test seeded concurrent", "draft", m.draft_path);
+        if (sp.draft && !std::ifstream(server_path_draft(m, sp)).good()) {
+            print_skip("Test seeded concurrent", "draft", server_path_draft(m, sp));
             continue;
         }
         std::vector<ServerOut> solo;
@@ -5547,6 +5934,10 @@ static const TestCase kTests[] = {
      [](RealModelFixture&) { Seeded s; test_dspark_fused_norm_and_swiglu(s.rng, s.dist); }, false},
     {"dspark_rescore_finalize",
      [](RealModelFixture&) { Seeded s; test_dspark_rescore_finalize(s.rng, s.dist); }, false},
+    {"dflash2_ring_swa", [](RealModelFixture&) { Seeded s; test_dflash2_ring_swa(s.rng, s.dist); }, false},
+    {"dflash2_dyn_conv", [](RealModelFixture&) { Seeded s; test_dflash2_dyn_conv(s.rng, s.dist); }, false},
+    {"dflash2_topk16_selector",
+     [](RealModelFixture&) { Seeded s; test_dflash2_topk16_selector(s.rng, s.dist); }, false},
     {"build_target_dist", [](RealModelFixture&) { test_build_target_dist(); }, false},
     {"vectorized_dequant", [](RealModelFixture&) { test_vectorized_dequant(); }, false},
     {"gpu_stochastic_sampler", [](RealModelFixture&) { test_gpu_stochastic_sampler(); }, false},
@@ -5566,6 +5957,9 @@ static const TestCase kTests[] = {
      [](RealModelFixture& f) { test_prefix_checkpoint_at_arbitrary_position(f.model(), f.engine()); }, true},
     {"dspark_context_checkpoint",
      [](RealModelFixture& f) { test_dspark_context_checkpoint(f.model(), f.engine()); }, true},
+    {"dflash2_context_checkpoint",
+     [](RealModelFixture& f) { test_dflash2_context_checkpoint(f.model(), f.engine()); }, true},
+    {"load_draft_model", [](RealModelFixture& f) { test_load_draft_model(f.model(), f.engine()); }, true},
     {"verify_tokens_logits", [](RealModelFixture& f) { test_verify_tokens_logits(f.model(), f.engine()); }, true},
     {"dspark_graph_on_off", [](RealModelFixture& f) { test_dspark_graph_on_off(f.model(), f.engine()); }, true},
     {"dspark_host_rows", [](RealModelFixture& f) { test_dspark_host_rows(f.model(), f.engine()); }, true},
@@ -5573,6 +5967,7 @@ static const TestCase kTests[] = {
     {"packed_prefill", [](RealModelFixture& f) { test_packed_prefill(f.model()); }, true},
     {"paged_kv", [](RealModelFixture& f) { test_paged_kv(f.model()); }, true},
     {"dspark_paged_multislot", [](RealModelFixture& f) { test_dspark_paged_multislot(f.model()); }, true},
+    {"dflash2_paged_multislot", [](RealModelFixture& f) { test_dflash2_paged_multislot(f.model()); }, true},
     {"final_hidden_tap", [](RealModelFixture& f) { test_final_hidden_tap(f.model(), f.engine()); }, true},
     {"dspark_final_hidden_checkpoint",
      [](RealModelFixture& f) { test_dspark_final_hidden_checkpoint(f.model(), f.engine()); }, true},

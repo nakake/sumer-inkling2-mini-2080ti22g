@@ -1,6 +1,6 @@
 #pragma once
 
-#include "dspark.hpp"
+#include "draft_provider.hpp"
 #include "engine.hpp"
 #include "image_fetch.hpp"
 #include "tokenizer.hpp"
@@ -16,7 +16,7 @@ namespace inkling {
 // With engine.max_batch() == 1, generation is serialized by an internal mutex (one KV/conv state). With
 // max_batch > 1, a continuous-batching scheduler decodes up to max_batch requests together (one GPU worker
 // thread; requests beyond that queue) and /health reports max_batch, active_slots, queued, prefix_cache_slots.
-// With a DSpark `draft`, every request decodes speculatively (greedy and temperature > 0, penalties, logprobs and
+// With a `draft` model (DSpark or DFlash2, load_draft_model), every request decodes speculatively (greedy and temperature > 0, penalties, logprobs and
 // TokenPolicy rows processed on the host); with max_batch > 1 the one draft serves whichever request decodes alone
 // (the engine needs EngineOptions::enable_speculative). With a `vision` encoder (--mmproj), /v1/chat/completions accepts image_url / input_image /
 // image data URIs. prefix_cache_slots > 0 keeps that many host checkpoints of prompt prefixes (see PrefixCheckpoint)
@@ -28,7 +28,7 @@ int run_http_server(InklingEngine& engine,
                     const std::string& model_name,
                     int port,
                     const std::string& host = "127.0.0.1",
-                    DSparkDraft* draft = nullptr,
+                    DraftModel* draft = nullptr,
                     int prefix_cache_slots = 4,
                     InklingVision* vision = nullptr,
                     const std::string& api_key = "",
