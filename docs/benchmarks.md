@@ -258,3 +258,50 @@ HTTP 16 同時リクエスト（`--max-batch 16 --kv-dtype int8 --ctx 4096 --ctr
 - **量子化 `mmproj`**（`Inkling-2-Mini`, `llama-quantize b12588` vs `mmproj-F16`）:
   - `Q8_0`: VRAM **`609.7 → 327.5 MiB`**（−46%）、`640×640` 埋め込み cos **`0.999845`**（max_abs `0.036`）、ウォームエンコード `640×640` `28.9 → 31.7 ms` / `1600×1200` `138 → 140.3 ms`、`verify-logits`（prefill + 16 ステップ、2 画像）prefill cos `0.999893` / `0.999885`・decode top1 **16/16**・max KL `2.9e-3` / `5.6e-3`。
   - 参考: `Q6_K` `254.6 MiB`（cos `0.99844`）、`Q4_K_M` `203.6 MiB`（cos `0.98351`、混在 QKV 経路）。
+
+## 他エンジンとの比較（公開値、2026-11-26 調べ）
+
+`llama.cpp`・[Strata](https://github.com/Niko1221/Strata)・[octoling](https://github.com/mikan-919/octoling) が公開している Inkling 2 Mini の値との比較です。GPU も重みも揃っていないので、各エンジンの最速値を並べています。他エンジンの値はこちらでは再計測していません。
+
+### 各エンジンの最速値（t/s）
+
+| エンジン | GPU / 重み | 単発・投機なし | 単発・投機あり | prefill | 同時実行の合計 |
+|---|---|---:|---:|---:|---:|
+| `inkling-engine` | RTX 2080 Ti 22 GB / UD-Q4_K_XL | 99.4 | 141.7（HTTP の tool calling で 143〜149） | 2462 | 512（B=32） |
+| octoling（`2354069` / `969c383`） | RTX 5060 Ti 16 GB / SQ-10 | 98.3 | 142.1（合成入力では 311.5） | 約 2060 | 非対応 |
+| Strata（0.2.19 時点） | RTX 5090 32 GB / SQ-10・SQ-20 | 公開値なし | 250.3（SQ-10）、198.9（SQ-20） | 11306（SQ-20） | 4089.7（64 並列、SQ-20） |
+| `llama.cpp` master（`2d5b3ddde`） | RTX PRO 6000 Blackwell / IQ4_NL | 102.9 | 90.9（RTX 5070 Ti、AD-IQ3_S） | 4994（pp512） | 公開値なし |
+| `llama.cpp` + PR #33060（未マージ） | 同上 | 132.4 | — | 5930（pp512） | — |
+
+- `inkling-engine` の 512 t/s は `INKLING_BATCH_MOE_GROUPED_MIN_B=24` を指定した値で、既定設定は約 500 t/s、HTTP 実負荷（32 並列）は 330 t/s。
+- octoling の prefill は 1,000 トークン 485 ms からの換算。
+- Strata の 250.3 t/s はコード生成の値。同じ表の RTX PRO 5000 では chat 154.4 に対し math 214.5 で、入力の種類で大きく変わる。
+
+### 条件が近い比較
+
+| 相手 | 相手の値 | `inkling-engine` |
+|---|---|---|
+| Strata、RTX 2080 Ti 11 GB、SQ-10 hybrid | 単発 42.8 / prefill 1304 / 16 並列 145+ | 単発 99〜142 / prefill 2462 / 16 並列 419 |
+| Strata 0.2.21、RTX 4090、UD-Q4_K_XL、32K プロンプト後 | 92 | 73.6（`-p 32768`、f16、投機なし） |
+| Strata 0.2.21、RTX 5090、UD-Q4_K_XL の prefill | 6967 | 2462 |
+| `llama.cpp`、同じ RTX 2080 Ti（自前計測、[README](../README.md#全体比較-p-512--n-128--r-3-等)） | master 37.28 / `06f94e6` 67.42、pp512 1501 | tg128 88.02、pp512 2456 |
+| Strata 0.1.66、RTX 5060 Ti、SQ-10（octoling による計測） | 投機あり 78〜114 | —（octoling は同条件で 100〜142） |
+| Maya（Strata とは別のエンジン）、RTX 3090、UD-Q4_K_XL | 投機なし 128.7 / prefill 2742（4K） | 投機なし 99.4 / prefill 2278（4K） |
+
+Strata の RTX 2080 Ti は VRAM 11 GB で expert の一部を RAM に置く構成なので、22 GB に全部載せているこちらとは対等ではありません。
+
+### 読むときの注意
+
+- **GPU の世代差**: デコードはメモリ帯域で頭打ちになる。公称仕様からの概算で、RTX 5090 と RTX PRO 6000 Blackwell は約 1792 GB/s、RTX 3090 は 936 GB/s、RTX 2080 Ti は 616 GB/s、RTX 5060 Ti は 448 GB/s。
+- **重みの違い**: SQ-10 は 10.5 GB、UD-Q4_K_XL は 16.4 GB で、1 トークンあたりに読む量が違う。SQ-10 は Strata の公開値で WikiText-2 の perplexity が +0.320（6.141 → 6.461）。
+- **投機ありの値**: コードや繰り返しで伸び、散文では伸びない。エンジンごとに測った入力が違う。
+- **出力の一致**: `inkling-engine` は greedy で投機なしと 100% 一致する。octoling と Strata は、投機ありの出力が投機なしと変わりうると明記している。
+- **`llama.cpp` の値**: 公式のベンチ表はなく、PR・issue のコメントから拾った。Inkling 2 向けの高速化 PR は多くが未マージ。
+- **Strata の値の時点**: Hugging Face の表は 0.2.19 時点。0.2.21 で小さいカードが大きく速くなったとあるので、RTX 2080 Ti の 42.8 t/s は古い可能性がある。
+
+### 出典
+
+- octoling: [README](https://github.com/mikan-919/octoling#性能)
+- Strata: リリースノート [v0.2.19](https://github.com/Niko1221/Strata/releases/tag/v0.2.19)・[v0.2.21](https://github.com/Niko1221/Strata/releases/tag/v0.2.21)、[Hugging Face のモデルカード](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)
+- Maya: [UnbiasedStrata の `bench/inkling/README.md`](https://github.com/robertkarl/UnbiasedStrata/blob/main/bench/inkling/README.md)
+- `llama.cpp`: [PR #33060](https://github.com/ggml-org/llama.cpp/pull/33060)（master と PR の tg128 / pp512）、[PR #32218](https://github.com/ggml-org/llama.cpp/pull/32218)（DSpark、RTX 5070 Ti）
