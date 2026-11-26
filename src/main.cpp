@@ -3,6 +3,7 @@
 #include "inkling/engine.hpp"
 #include "inkling/gguf.hpp"
 #include "inkling/image_decode.hpp"
+#include "inkling/ngram_eval.hpp"
 #include "inkling/openai_api.hpp"
 #include "inkling/sampling.hpp"
 #include "inkling/server.hpp"
@@ -39,7 +40,7 @@ void print_usage(const char* prog) {
     std::printf(
         "Usage: %s [options]\n"
         "  --model <path>            Mainline / Unsloth / Custom Inkling 2 GGUF path\n"
-        "  --mode <run|bench|bench-batch|verify-logits|compare-models|dspark-eval|serve>\n"
+        "  --mode <run|bench|bench-batch|verify-logits|compare-models|dspark-eval|ngram-eval|serve>\n"
         "  --host <addr>             HTTP server bind host (default: 127.0.0.1)\n"
         "  --port <int>              HTTP server bind port (default: 8089)\n"
         "  --model2 <path>           Second GGUF for compare-models logit verification\n"
@@ -104,6 +105,7 @@ void print_usage(const char* prog) {
         "  --dspark-prenorm          RMS-normalize target features before fusing\n"
         "  --dspark-embnorm          Apply target tok_norm to the anchor embedding\n"
         "  --eval-dump <path>        dspark-eval: write one JSON line per draft block\n"
+        "  --ngram-dump <path>       ngram-eval: write one JSON line per target step\n"
         "  --mmproj <path>           Vision projector GGUF path (mmproj-F16.gguf)\n"
         "  --image <path>            Input image file for multimodal run / verify-logits (repeatable)\n"
         "  --vision-fp16-accum       Enable FP16 accumulation for ViT block GEMMs (default: FP32)\n"
@@ -151,6 +153,7 @@ struct CliArgs {
     std::string draft_model;
     DSparkOptions dspark;
     std::string eval_dump;
+    std::string ngram_dump;
     std::string host = "127.0.0.1";
     int port = 8089;
     std::string mmproj;
@@ -213,6 +216,7 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--verify-decode") a.verify_decode = std::stoi(next());
         else if (k == "--quiet") a.quiet = true;
         else if (k == "--draft-model") a.draft_model = next();
+        else if (k == "--ngram-dump") a.ngram_dump = next();
         else if (k == "--draft-n") a.dspark.max_draft = std::stoi(next());
         else if (k == "--dspark-fuse") a.dspark.fuse_mode = std::stoi(next());
         else if (k == "--dspark-markov") a.dspark.markov_mode = std::stoi(next());
@@ -591,6 +595,33 @@ int run_dspark_eval(LoadedModel& m, InklingEngine& engine, const CliArgs& args) 
             for (char& c : gt) if (c == '\n') c = ' ';
             std::printf("  block %zu: draft='%s' | target='%s'\n", i, pr.c_str(), gt.c_str());
         }
+    }
+    return 0;
+}
+
+// Offline suffix-lookup draft quality: the target generates greedily (the same tokens as `--mode run --temp 0
+// -n N`, so [ids] matches), then NgramEval scores every (m, d) prompt-lookup drafter against it.
+int run_ngram_eval(LoadedModel& m, InklingEngine& engine, const CliArgs& args) {
+    const std::string full_prompt = args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt;
+    std::vector<int32_t> prompt_toks = args.raw_tokens.empty() ? m.tok.encode(full_prompt) : parse_csv_tokens(args.raw_tokens);
+    std::vector<float> logits;
+    engine.reset();
+    engine.prefill(prompt_toks, &logits);
+    SamplerParams sp = args.sampler;
+    sp.temperature = 0.0f;
+    const auto is_end = [&](int32_t t) { return t == m.tok.eos_id() || t == m.tok.eot_id(); };
+    std::vector<int32_t> gen{argmax_vec(logits)};
+    while (!is_end(gen.back()) && static_cast<int>(gen.size()) < args.max_tokens) {
+        gen.push_back(engine.decode_step(gen.back(), sp, nullptr));
+    }
+    const ChatTokenIds ids = ChatTokenIds::from(m.tok);
+    const NgramChannelIds ch{ids.thinking, ids.text, ids.model, ids.end_msg};
+    const auto steps = NgramEval::evaluate(prompt_toks, gen, args.chat, ch, [&](int32_t t) { return m.tok.decode_token(t); });
+    std::printf("[Ngram eval] prompt=%zu gen=%zu\n", prompt_toks.size(), gen.size());
+    NgramEval::print_report(stdout, steps);
+    print_ids_digest(std::vector<int32_t>(gen.begin(), gen.end() - (is_end(gen.back()) ? 1 : 0)));
+    if (!args.ngram_dump.empty() && !NgramEval::write_jsonl(args.ngram_dump, steps)) {
+        throw std::runtime_error("cannot write --ngram-dump " + args.ngram_dump);
     }
     return 0;
 }
@@ -1004,6 +1035,7 @@ int main(int argc, char** argv) {
             if (args.draft_model.empty()) throw std::runtime_error("--draft-model required for dspark-eval");
             return run_dspark_eval(m, engine, args);
         }
+        if (args.mode == "ngram-eval") return run_ngram_eval(m, engine, args);
 
         if (args.mode == "serve") return run_serve(ctx);
         if (args.mode == "verify-logits") return run_verify_logits(ctx);

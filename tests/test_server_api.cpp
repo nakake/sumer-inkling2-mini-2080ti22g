@@ -9,6 +9,7 @@
 #include "inkling/json.hpp"
 #include "inkling/json_grammar.hpp"
 #include "inkling/logprobs.hpp"
+#include "inkling/ngram_eval.hpp"
 #include "inkling/openai_api.hpp"
 #include "inkling/sampling.hpp"
 #include "inkling/server_auth.hpp"
@@ -1206,6 +1207,156 @@ void test_speculative_accept_boundary() {
     }
 }
 
+// n-gram (prompt-lookup) draft evaluation: include/inkling/ngram_eval.hpp
+NgramMatcher matcher_of(const std::vector<int32_t>& toks) {
+    NgramMatcher mt;
+    mt.push_batch(toks.data(), static_cast<int>(toks.size()));
+    return mt;
+}
+
+// Reference: scan every earlier end position, longest match of length >= m, newest wins ties.
+NgramMatcher::MatchResult brute_longest_at_least(const std::vector<int32_t>& h, int m, int max_lookback) {
+    NgramMatcher::MatchResult best;
+    const int cur = static_cast<int>(h.size()) - 1;
+    for (int cand = cur - 1; cand >= 0; --cand) {
+        int len = 0;
+        while (len < max_lookback && cand - len >= 0 && h[cur - len] == h[cand - len]) ++len;
+        if (len > best.match_len) {
+            best.match_len = len;
+            best.match_end = cand;
+        }
+    }
+    if (best.match_len < std::max(m, 2)) return {};
+    best.dist = best.avail = cur - best.match_end;
+    return best;
+}
+
+void test_ngram_matcher() {
+    std::printf("[ngram matcher]\n");
+    check(NgramMatcher().find_longest().match_len == 0, "ngram: empty history has no match");
+    check(matcher_of({7}).find_longest().match_len == 0, "ngram: one token has no match");
+    check(matcher_of({1, 2, 3, 4}).find_longest().match_len == 0, "ngram: no repeated 2-gram, no match");
+
+    // older occurrence matches 4 tokens (9 1 2 3), the newer only 3 (5 1 2 3): the longer one wins
+    {
+        const auto mt = matcher_of({9, 1, 2, 3, 40, 41, 5, 1, 2, 3, 50, 9, 1, 2, 3});
+        const auto mr = mt.find_longest();
+        check(mr.match_len == 4 && mr.match_end == 3, "ngram: longer older match beats shorter newer match");
+        check(mr.dist == 11 && mr.avail == 11, "ngram: avail = cur - match_end");
+        int32_t out[16];
+        const int k = mt.draft_from(mr, 16, out);
+        check(k == 11 && out[0] == 40 && out[1] == 41 && out[2] == 5 && out[10] == 3,
+              "ngram: d = 16 drafts the committed continuation, capped by avail");
+        check(mt.draft_from(mr, 2, out) == 2 && out[0] == 40 && out[1] == 41, "ngram: draft_from honours max_d");
+        check(mt.find_longest(5).match_len == 0, "ngram: k_min above the longest match gives no match");
+        check(mt.find_longest(4).match_end == 3, "ngram: k_min equal to the longest match keeps it");
+    }
+    // two equal-length matches: the most recent position wins
+    {
+        const auto mr = matcher_of({1, 2, 10, 1, 2, 20, 1, 2}).find_longest();
+        check(mr.match_len == 2 && mr.match_end == 4 && mr.avail == 3, "ngram: tie goes to the most recent match");
+    }
+    // the newest occurrence ends right before cur: one token of continuation, never read past cur
+    {
+        const auto mt = matcher_of({3, 3, 3});
+        const auto mr = mt.find_longest();
+        int32_t out[16];
+        check(mr.match_len == 2 && mr.match_end == 1 && mr.avail == 1 && mt.draft_from(mr, 16, out) == 1 && out[0] == 3,
+              "ngram: adjacent repeat gives avail = 1 (no periodic self-extension)");
+    }
+    // max_lookback caps the reported length
+    {
+        std::vector<int32_t> h;
+        for (int r = 0; r < 3; ++r) for (int i = 0; i < 20; ++i) h.push_back(100 + i);
+        const auto mt = matcher_of(h);
+        const auto mr = mt.find_longest(2, 8);
+        check(mr.match_len == 8 && mr.match_end == 39, "ngram: max_lookback caps match_len, newest kept");
+        check(mt.find_longest(2, 128).match_len == 40, "ngram: full-length periodic match");
+    }
+    // single global lookup reproduces a per-threshold brute-force search for every m
+    {
+        std::mt19937 rng(1234);
+        bool same = true;
+        for (int trial = 0; trial < 200 && same; ++trial) {
+            std::vector<int32_t> h;
+            const int n = 2 + static_cast<int>(rng() % 60);
+            for (int i = 0; i < n; ++i) h.push_back(static_cast<int32_t>(rng() % 4));
+            const auto g = matcher_of(h).find_longest(2, 16);
+            for (int m : {2, 3, 4, 5, 6, 8}) {
+                const auto b = brute_longest_at_least(h, m, 16);
+                const auto from_global = g.match_len >= m ? g : NgramMatcher::MatchResult{};
+                same = same && b.match_len == from_global.match_len && b.match_end == from_global.match_end &&
+                       b.avail == from_global.avail;
+            }
+        }
+        check(same, "ngram: one k_min = 2 lookup equals brute force at every m");
+    }
+    // the bounded bucket keeps the newest kMaxBuckets positions and still finds the newest match
+    {
+        std::vector<int32_t> h;
+        for (int i = 0; i < 3 * NgramMatcher::kMaxBuckets; ++i) { h.push_back(1); h.push_back(2); h.push_back(1000 + i); }
+        h.push_back(1);
+        h.push_back(2);
+        const auto mr = matcher_of(h).find_longest();
+        check(mr.match_len == 2 && mr.match_end == static_cast<int>(h.size()) - 4, "ngram: full ring returns the newest match");
+    }
+}
+
+void test_ngram_eval_runner() {
+    std::printf("[ngram eval runner]\n");
+    const NgramChannelIds ch{900, 901, 902, 903};
+    // prompt holds "1 2 3 4 5 6"; the answer channel repeats it
+    const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 902};
+    const std::vector<int32_t> gen{900, 50, 903, 902, 901, 1, 2, 3, 4, 5, 9};
+    const auto steps = NgramEval::evaluate(prompt, gen, true, ch, [](int32_t t) {
+        return t == 4 ? std::string("\xE3\x81\x82") : std::string("x");
+    });
+    check(steps.size() == gen.size() - 1, "ngram eval: one step per predicted token");
+    check(steps[0].pos == 8 && steps[0].target == 50 && steps[0].rem == 10 && !steps[0].content,
+          "ngram eval: step 0 sits after gen[0] and predicts gen[1]");
+    check(!steps[3].content && steps[4].content && steps.back().content,
+          "ngram eval: content starts after <|content_text|>");
+    // step 6: history ends "... 1 2", which occurred in the prompt ending at index 1; draft 3 4 5 6 7 ..
+    const auto& s6 = steps[6];
+    check(s6.target == 3 && s6.best_len == 2 && s6.avail == static_cast<int>(prompt.size() + 6) - 1,
+          "ngram eval: lookup at step 6 matches the prompt 2-gram");
+    check(s6.accepted16 == 3, "ngram eval: accepts 3 4 5 and stops at the 9 / 6 mismatch");
+    check(s6.accepted(2, 2) == 2 && s6.accepted(2, 16) == 3 && s6.accepted(3, 16) == 0 && s6.drafted(2, 4) == 4,
+          "ngram eval: accepted(m, d) = min(accepted16, d) on hits only");
+    check(steps[7].ja && !steps[6].ja, "ngram eval: ja flag follows the decoded target token");
+    const auto& s9 = steps[9];
+    check(s9.rem == 1 && s9.accepted16 <= 1, "ngram eval: acceptance never runs past the end of gen");
+    const auto c = NgramEval::aggregate(steps, 2, 4, nullptr);
+    int64_t acc = 0;
+    for (const auto& s : steps) acc += s.accepted(2, 4);
+    check(c.steps == static_cast<int64_t>(steps.size()) && c.accepted == acc && c.hist.size() == 5,
+          "ngram eval: aggregate sums the per-step records");
+    const auto none = NgramEval::evaluate(prompt, {}, true, ch, nullptr);
+    check(none.empty(), "ngram eval: empty generation yields no steps");
+    const auto plain = NgramEval::evaluate({}, {5, 5, 5, 5}, false, ch, nullptr);
+    check(plain.size() == 3 && plain[0].content && plain[1].best_len == 0 && plain[2].best_len == 2 &&
+              plain[2].avail == 1 && plain[2].accepted16 == 1,
+          "ngram eval: non-chat steps are content; a run of one token drafts one copy");
+}
+
+void test_contains_ja_cjk() {
+    std::printf("[contains_ja_cjk]\n");
+    check(!contains_ja_cjk("hello, world"), "ja: ASCII is not Japanese");
+    check(!contains_ja_cjk(""), "ja: empty string");
+    check(contains_ja_cjk("\xE3\x81\x82"), "ja: hiragana U+3042");
+    check(contains_ja_cjk("\xE3\x82\xAB"), "ja: katakana U+30AB");
+    check(contains_ja_cjk("x\xE6\xBC\xA2"), "ja: kanji U+6F22");
+    check(contains_ja_cjk("\xE3\x80\x82"), "ja: ideographic full stop U+3002");
+    check(contains_ja_cjk("\xEF\xBC\x81"), "ja: fullwidth exclamation U+FF01");
+    check(contains_ja_cjk("\xF0\xA0\x80\x8B"), "ja: CJK Extension B U+2000B");
+    check(!contains_ja_cjk("\xF0\x9F\x98\x80"), "ja: emoji U+1F600 is not Japanese");
+    check(!contains_ja_cjk("\xC3\xA9\xE2\x82\xAC"), "ja: latin-1 / euro sign are not Japanese");
+    check(!contains_ja_cjk("\xE3\x81"), "ja: truncated sequence is ignored");
+    check(!contains_ja_cjk("\xE3"), "ja: lone lead byte is ignored");
+    check(!contains_ja_cjk("\x81\x82\xFF"), "ja: stray continuation / invalid bytes are ignored");
+    check(contains_ja_cjk("\xE3\xE3\x81\x82"), "ja: valid kana after a broken lead byte is still found");
+}
+
 // ---- Step 4: DraftProvider / ModelProvider (keep this section last) ----
 
 struct MockDraftModel final : DraftModel {
@@ -1370,6 +1521,9 @@ int main(int argc, char** argv) {
         }
     });
 
+    test_ngram_matcher();
+    test_ngram_eval_runner();
+    test_contains_ja_cjk();
     test_model_provider(); // Step 4 section: keep last
 
     std::printf("\ntest_server_api: %d / %d PASS, %d skipped\n", g_pass, g_pass + g_fail, skipped);
