@@ -64,9 +64,21 @@ DSparkDraft::DSparkDraft(const std::string& path, InklingEngine& target, const D
     stream_ = tgt_.stream();
     GGUFFile g(path);
     load(g);
+    // The engine writes the final hidden of prefill chunks only while its tap is on. Another draft on the same engine
+    // may also need it, so a draft turns it off only if it turned it on.
+    for (int k = 0; k < 4; ++k) {
+        if (uses_final_hidden(k)) {
+            if (!tgt_.final_hidden_tap()) {
+                tgt_.set_final_hidden_tap(true);
+                owns_tap_ = true;
+            }
+            break;
+        }
+    }
 }
 
 DSparkDraft::~DSparkDraft() {
+    if (owns_tap_) tgt_.set_final_hidden_tap(false);
     free_graphs();
     if (h_out_) cudaFreeHost(h_out_);
     for (void* p : allocs_) cudaFree(p);
@@ -89,6 +101,12 @@ void DSparkDraft::set_options(const DSparkOptions& o) {
     upload_fuse();
 }
 
+// The target's last layer (n_layer_logical) feature is the final hidden (output depth attention + output_norm), not
+// the raw last-layer output: Step 2 A/B, JA content&ja acceptance +0.25 at D=3 (EN content +0.05).
+bool DSparkDraft::uses_final_hidden(int k) const {
+    return target_layers_[k] == tgt_.config().n_layer_logical;
+}
+
 std::string DSparkDraft::summary() const {
     std::ostringstream os;
     os << "DSpark draft: layers=" << n_layer_ << " d=" << n_embd_ << " heads=" << n_head_ << "/" << n_head_kv_
@@ -96,7 +114,7 @@ std::string DSparkDraft::summary() const {
     for (size_t i = 0; i < target_layers_.size(); ++i) os << (i ? "," : "") << target_layers_[i];
     os << "] D=" << opts_.max_draft << " rescore_k=" << opts_.rescore_k << " rows=" << (opts_.block_rows ? "D+1" : "block")
        << " lowrank=" << (opts_.lowrank && lm_ho_.is_valid() ? 1 : 0) << " graph=" << (opts_.use_graph ? 1 : 0) << " adaptive=" << (opts_.adaptive ? 1 : 0)
-       << " conf=" << opts_.conf_threshold;
+       << " conf=" << opts_.conf_threshold << " extra=" << opts_.joint_extra;
     return os.str();
 }
 
@@ -360,7 +378,8 @@ void DSparkDraft::inject_body(int row0, int n) {
         const int m = std::min(max_rows_, n - off);
         cuda::FeaturePtrs4 fp{};
         for (int k = 0; k < 4; ++k) {
-            fp.p[k] = tgt_.layer_output_ptr(feature_steps_[k]) + static_cast<int64_t>(row0 + off) * n_embd_;
+            const float* base = uses_final_hidden(k) ? tgt_.final_hidden_ptr() : tgt_.layer_output_ptr(feature_steps_[k]);
+            fp.p[k] = base + static_cast<int64_t>(row0 + off) * n_embd_;
         }
         cuda::launch_dspark_fuse(fp, d_fuse_w_, d_feat_, m, n_embd_, opts_.norm_features, eps_, stream_);
         for (int il = 0; il < n_layer_; ++il) {
@@ -400,6 +419,10 @@ void DSparkDraft::capture_context(int L, PinnedBytes& out, const std::vector<flo
     } else {
         CUDA_CHECK(cudaMemcpy(dst, d_extra_, static_cast<size_t>(n_embd_) * sizeof(float), cudaMemcpyDeviceToHost));
     }
+}
+
+void DSparkDraft::clear_extra() {
+    CUDA_CHECK(cudaMemsetAsync(d_extra_, 0, static_cast<size_t>(n_embd_) * sizeof(float), stream_));
 }
 
 void DSparkDraft::restore_context(int L, const PinnedBytes& in) {

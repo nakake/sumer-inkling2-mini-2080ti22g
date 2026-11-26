@@ -223,6 +223,7 @@ InklingEngine::InklingEngine(const InklingWeights& weights, const EngineOptions&
     for (int s = 0; s < n_steps; ++s) {
         d_layer_out_[s] = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_embd * sizeof(float)));
     }
+    d_final_hidden_ = reinterpret_cast<float*>(alloc_gpu(static_cast<size_t>(B_max_) * cfg.n_embd * sizeof(float)));
 
     const int64_t nb_embd = (cfg.n_embd + 31) / 32;
     const int64_t nb_q = (q_dim + 31) / 32;
@@ -1291,6 +1292,22 @@ void InklingEngine::run_layer(
     }
 }
 
+// All B rows of output depth attention + output_norm into d_final_hidden_, with the same kernel and arguments as
+// the main LM-head path's launch_depth_attn (dst_q8 only adds the quantized copy, so the f32 rows are bitwise the
+// same). Runs before any logits work of its forward: the fallback borrows d_attn_inp_q8_ as the fused kernel's
+// Q8_1 output, which the logits paths overwrite afterwards.
+void InklingEngine::tap_final_hidden(const std::vector<const float*>& out_states, int64_t B) {
+    const auto& cfg = weights_.cfg;
+    if (cuda::launch_depth_attn_v2(out_states.data(), static_cast<int>(out_states.size()), weights_.output_res_query, 1,
+                                   weights_.output_norm, nullptr, nullptr, /*do_norm=*/true, d_final_hidden_,
+                                   /*dst_q8=*/nullptr, cfg.n_embd, B, cfg.f_norm_rms_eps, stream_)) {
+        return;
+    }
+    cuda::launch_depth_attn(out_states.data(), static_cast<int>(out_states.size()), weights_.output_res_query,
+                            d_final_hidden_, weights_.output_norm, d_attn_inp_q8_, cfg.n_embd, 1, B, cfg.f_norm_rms_eps,
+                            stream_);
+}
+
 void InklingEngine::run_forward_internal(
         int64_t B, int max_ctx_hint, const SamplerParams* decode_sampler,
         bool compute_logits, bool only_last_logits) {
@@ -1366,14 +1383,20 @@ void InklingEngine::run_forward_internal(
         }
     }
 
-    if (!compute_logits && !decode_sampler) return;
+    if (!compute_logits && !decode_sampler && !final_hidden_tap_) return;
 
     // Final output depth_attn + output_norm + LM Head
     std::vector<const float*> out_states(blocks.rbegin(), blocks.rend());
     out_states.push_back(cur);
 
+    if (!compute_logits && !decode_sampler) {
+        tap_final_hidden(out_states, B);
+        return;
+    }
+
     const int64_t nb_embd = (cfg.n_embd + 31) / 32;
     if (packed_segs_ != nullptr) {
+        if (final_hidden_tap_) tap_final_hidden(out_states, B);
         // Packed prefill: the last row of each segment that asked for logits, as rows 0.. of d_logits_.
         int n_rows = 0;
         std::vector<const float*> row_states(out_states.size());
@@ -1398,6 +1421,7 @@ void InklingEngine::run_forward_internal(
         return;
     }
     if (only_last_logits && B > 1) {
+        if (final_hidden_tap_) tap_final_hidden(out_states, B);
         std::vector<const float*> last_states(out_states.size());
         for (size_t i = 0; i < out_states.size(); ++i) {
             last_states[i] = out_states[i] + (B - 1) * cfg.n_embd;
@@ -1419,7 +1443,7 @@ void InklingEngine::run_forward_internal(
     } else {
         cuda::launch_depth_attn(
             out_states.data(), static_cast<int>(out_states.size()),
-            weights_.output_res_query, d_attn_inp_f32_,
+            weights_.output_res_query, d_final_hidden_,
             weights_.output_norm, d_attn_inp_q8_,
             cfg.n_embd, 1, B, cfg.f_norm_rms_eps, stream_);
 
@@ -1430,7 +1454,7 @@ void InklingEngine::run_forward_internal(
             int64_t chunk = std::min<int64_t>(lm_rows, B - b0);
             cuda::launch_linear(
                 weights_.output,
-                d_attn_inp_f32_ + b0 * cfg.n_embd,
+                d_final_hidden_ + b0 * cfg.n_embd,
                 d_attn_inp_q8_ + b0 * nb_embd,
                 d_logits_ + b0 * cfg.n_vocab,
                 chunk, nullptr, nullptr, stream_);

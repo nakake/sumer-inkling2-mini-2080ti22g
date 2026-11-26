@@ -134,9 +134,14 @@ void build_masked_target_dist(const float* logits, int n, const std::vector<int3
 bool speculative_accept_token(const SparseDist& p, const SparseDist& q, int32_t x, std::mt19937_64& rng, int32_t* out) {
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     const double px = p.prob_of(x), qx = q.prob_of(x);
-    if (qx > 0.0 && uni(rng) * qx <= px) {
-        *out = x;
-        return true;
+    if (qx > 0.0) {
+        // px > 0 keeps u == 0 from accepting a token the target cannot emit; the draw stays unconditional so the
+        // RNG advances the same way as before.
+        const double u = uni(rng);
+        if (px > 0.0 && u * qx <= px) {
+            *out = x;
+            return true;
+        }
     }
     // residual max(0, p - q) lives on p's support
     std::vector<double> r(p.ids.size());

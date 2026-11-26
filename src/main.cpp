@@ -3,6 +3,7 @@
 #include "inkling/engine.hpp"
 #include "inkling/gguf.hpp"
 #include "inkling/image_decode.hpp"
+#include "inkling/openai_api.hpp"
 #include "inkling/sampling.hpp"
 #include "inkling/server.hpp"
 #include "inkling/tokenizer.hpp"
@@ -102,6 +103,7 @@ void print_usage(const char* prog) {
         "  --dspark-extra <0|1>      Markov joint 4th input (0 dspark feature, 1 anchor embedding)\n"
         "  --dspark-prenorm          RMS-normalize target features before fusing\n"
         "  --dspark-embnorm          Apply target tok_norm to the anchor embedding\n"
+        "  --eval-dump <path>        dspark-eval: write one JSON line per draft block\n"
         "  --mmproj <path>           Vision projector GGUF path (mmproj-F16.gguf)\n"
         "  --image <path>            Input image file for multimodal run / verify-logits (repeatable)\n"
         "  --vision-fp16-accum       Enable FP16 accumulation for ViT block GEMMs (default: FP32)\n"
@@ -148,6 +150,7 @@ struct CliArgs {
     bool quiet = false;
     std::string draft_model;
     DSparkOptions dspark;
+    std::string eval_dump;
     std::string host = "127.0.0.1";
     int port = 8089;
     std::string mmproj;
@@ -227,6 +230,7 @@ CliArgs parse_args(int argc, char** argv) {
             a.dspark.block_rows = (v == "d1") ? 1 : 0;
         }
         else if (k == "--dspark-no-graph") a.dspark.use_graph = false;
+        else if (k == "--eval-dump") a.eval_dump = next();
         else if (k == "--dspark-no-lowrank") a.dspark.lowrank = false;
         else if (k == "--draft-adaptive") a.dspark.adaptive = true;
         else if (k == "--no-draft-adaptive") a.dspark.adaptive = false;
@@ -411,11 +415,99 @@ int run_speculative(LoadedModel& m, InklingEngine& engine, const CliArgs& args, 
     return 0;
 }
 
+// True when the UTF-8 text holds a code point >= U+3040 (kana, CJK, fullwidth, ...). Malformed sequences are skipped
+// byte by byte and a truncated one ends the scan, so a token piece holding only part of a character counts as non-ja.
+bool has_ja_codepoint(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        int len = 0;
+        uint32_t cp = 0;
+        if (c < 0x80) { ++i; continue; }
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1Fu; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0Fu; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07u; }
+        else { ++i; continue; }
+        if (i + len > s.size()) return false;
+        bool ok = true;
+        for (int k = 1; k < len; ++k) {
+            const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) { ok = false; break; }
+            cp = (cp << 6) | (cc & 0x3Fu);
+        }
+        if (!ok) { ++i; continue; }
+        if (cp >= 0x3040) return true;
+        i += len;
+    }
+    return false;
+}
+
+// Channel of the chat format a token is generated in (ChannelSplitter's modes, openai_api.cpp): the prompt's
+// <|message_model|> opens a header, <|content_thinking|> / <|content_text|> switch to thinking / content, and
+// <|message_model|> / <|end_message|> / the tool-invoke tokens leave both ("other"). A prompt without any of these
+// (no --chat) stays in content.
+struct EvalPhaseTracker {
+    enum Phase { Thinking = 0, Content = 1, Other = 2 };
+    ChatTokenIds ids;
+    Phase phase = Content;
+    void feed(int32_t t) {
+        if (t == ids.thinking) phase = Thinking;
+        else if (t == ids.text) phase = Content;
+        else if (t == ids.model || t == ids.end_msg || t == ids.invoke_json || t == ids.invoke_text) phase = Other;
+    }
+    static const char* name(Phase p) { return p == Thinking ? "thinking" : (p == Content ? "content" : "other"); }
+};
+
+struct EvalBucket {
+    int64_t n = 0, sum = 0, sum3 = 0;
+    int64_t hist[16] = {};
+    void add(int a) {
+        ++n;
+        sum += a;
+        sum3 += std::min(a, 3);
+        ++hist[a];
+    }
+    void add(const EvalBucket& o) {
+        n += o.n;
+        sum += o.sum;
+        sum3 += o.sum3;
+        for (int i = 0; i < 16; ++i) hist[i] += o.hist[i];
+    }
+    void print(const char* name, int D) const {
+        std::printf("[DSpark eval bucket] %-16s blocks=%lld mean=%.4f mean_d3=%.4f hist:", name, static_cast<long long>(n),
+                    n ? static_cast<double>(sum) / n : 0.0, n ? static_cast<double>(sum3) / n : 0.0);
+        for (int a = 0; a <= D; ++a) std::printf(" %d:%lld", a, static_cast<long long>(hist[a]));
+        std::printf("\n");
+    }
+};
+
+void json_escape_into(std::string& out, const std::string& s) {
+    for (const char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c == '"' || c == '\\') { out += '\\'; out += ch; }
+        else if (c < 0x20) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+            out += buf;
+        } else {
+            out += ch;
+        }
+    }
+}
+
 // Offline draft quality: the target generates greedily; before every target step the draft proposes a
 // block from the same context, and each proposal is scored against the tokens the target then produced.
+// Block i (anchor gen[i] at position pos[i]) is bucketed by the target token gen[i + 1] it first has to match:
+// its phase (the channel gen[i + 1] is generated in) and whether its text holds a code point >= U+3040. The greedy
+// target sequence does not depend on the draft options, so --eval-dump files of two option sets pair block by block.
 int run_dspark_eval(LoadedModel& m, InklingEngine& engine, const CliArgs& args) {
     DSparkDraft dsp(args.draft_model, engine, args.dspark);
     std::printf("[DSpark] %s\n", dsp.summary().c_str());
+    std::ofstream dump;
+    if (!args.eval_dump.empty()) {
+        dump.open(args.eval_dump, std::ios::binary | std::ios::trunc);
+        if (!dump) throw std::runtime_error("--eval-dump: cannot open " + args.eval_dump);
+    }
     engine.set_chunk_callback([&](int pos0, int n) { dsp.inject(pos0, 0, n); });
     const std::string full_prompt = args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt;
     std::vector<int32_t> prompt_toks = args.raw_tokens.empty() ? m.tok.encode(full_prompt) : parse_csv_tokens(args.raw_tokens);
@@ -425,30 +517,71 @@ int run_dspark_eval(LoadedModel& m, InklingEngine& engine, const CliArgs& args) 
     int32_t anchor = argmax_vec(logits);
     std::vector<int32_t> gen{anchor};
     std::vector<std::vector<int32_t>> proposals;
+    std::vector<int> block_pos;
     for (int step = 0; step < args.max_tokens; ++step) {
         const int pos = engine.current_pos();
+        block_pos.push_back(pos);
         proposals.push_back(dsp.draft(anchor, pos));
         anchor = engine.decode_step(anchor, args.sampler, nullptr);
         dsp.inject(pos, 0, 1);
         gen.push_back(anchor);
         if (anchor == m.tok.eos_id() || anchor == m.tok.eot_id()) break;
     }
+    engine.set_chunk_callback(nullptr);
     std::vector<int32_t> flat;
     for (const auto& pr : proposals) flat.insert(flat.end(), pr.begin(), pr.end());
     std::printf("[DSpark eval] proposals ");
     print_ids_digest(flat);
-    int64_t total = 0, hist[16] = {};
+    std::printf("[DSpark eval] target ");
+    print_ids_digest(gen);
+
+    EvalPhaseTracker tracker;
+    tracker.ids = ChatTokenIds::from(m.tok);
+    for (int32_t t : prompt_toks) tracker.feed(t);
+    tracker.feed(gen[0]);
+    EvalBucket all, buckets[3][2]; // [phase][ja]
     const int D = dsp.options().max_draft;
+    std::string line;
     for (size_t i = 0; i < proposals.size(); ++i) {
         int a = 0;
         while (a < D && i + 1 + a < gen.size() && proposals[i][a] == gen[i + 1 + a]) ++a;
-        total += a;
-        hist[a]++;
+        const EvalPhaseTracker::Phase ph = tracker.phase; // after gen[0..i]: the channel gen[i + 1] is generated in
+        const int32_t tgt = i + 1 < gen.size() ? gen[i + 1] : -1;
+        const bool ja = tgt >= 0 && has_ja_codepoint(m.tok.decode_token(tgt));
+        all.add(a);
+        buckets[ph][ja ? 1 : 0].add(a);
+        if (dump.is_open()) {
+            line.clear();
+            line += "{\"idx\":" + std::to_string(i) + ",\"pos\":" + std::to_string(block_pos[i]) + ",\"bucket\":\"";
+            json_escape_into(line, std::string(EvalPhaseTracker::name(ph)) + (ja ? "/ja" : "/non-ja"));
+            line += "\",\"phase\":\"" + std::string(EvalPhaseTracker::name(ph)) + "\",\"ja\":" + (ja ? "true" : "false") +
+                    ",\"accepted\":" + std::to_string(a) + ",\"accepted_d3\":" + std::to_string(std::min(a, 3)) +
+                    ",\"target_tok\":" + std::to_string(tgt) +
+                    ",\"draft_tok0\":" + std::to_string(proposals[i].empty() ? -1 : proposals[i][0]) + "}\n";
+            dump << line;
+        }
+        if (tgt >= 0) tracker.feed(tgt);
     }
-    const double mean = proposals.empty() ? 0.0 : static_cast<double>(total) / proposals.size();
+    if (dump.is_open()) {
+        dump.flush();
+        if (!dump) throw std::runtime_error("--eval-dump: write failed for " + args.eval_dump);
+    }
+    const double mean = all.n ? static_cast<double>(all.sum) / all.n : 0.0;
     std::printf("[DSpark eval] blocks=%zu mean_accepted_drafts=%.3f (tokens/verify=%.3f) hist:", proposals.size(), mean, mean + 1.0);
-    for (int a = 0; a <= D; ++a) std::printf(" %d:%lld", a, static_cast<long long>(hist[a]));
+    for (int a = 0; a <= D; ++a) std::printf(" %d:%lld", a, static_cast<long long>(all.hist[a]));
     std::printf("\n");
+    std::printf("[DSpark eval] mean_d3=%.4f (accepted capped at 3)\n", all.n ? static_cast<double>(all.sum3) / all.n : 0.0);
+    all.print("all", D);
+    buckets[EvalPhaseTracker::Thinking][0].print("thinking/non-ja", D);
+    buckets[EvalPhaseTracker::Thinking][1].print("thinking/ja", D);
+    buckets[EvalPhaseTracker::Content][0].print("content/non-ja", D);
+    buckets[EvalPhaseTracker::Content][1].print("content/ja", D);
+    EvalBucket content = buckets[EvalPhaseTracker::Content][0];
+    content.add(buckets[EvalPhaseTracker::Content][1]);
+    content.print("content", D);
+    EvalBucket other = buckets[EvalPhaseTracker::Other][0];
+    other.add(buckets[EvalPhaseTracker::Other][1]);
+    other.print("other", D);
     if (!args.quiet) {
         for (size_t i = 0; i < std::min<size_t>(proposals.size(), 6); ++i) {
             std::string pr, gt;

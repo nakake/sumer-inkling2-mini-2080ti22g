@@ -9,6 +9,7 @@
 #include "inkling/json_grammar.hpp"
 #include "inkling/logprobs.hpp"
 #include "inkling/openai_api.hpp"
+#include "inkling/sampling.hpp"
 #include "inkling/server_auth.hpp"
 #include "inkling/server_common.hpp"
 #include "inkling/server_metrics.hpp"
@@ -37,6 +38,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -1114,6 +1116,94 @@ void test_prefix_checkpoint_cache() {
     check(!cache.find(prompt(30)), "cache: no prefix of a short prompt");
     check(checkpoint(64, 8).bytes() == 64 * sizeof(int32_t) + 8 * sizeof(float), "cache: bytes() counts the logits row");
 }
+
+// An mt19937_64 whose next output is 0, so the next uniform_real_distribution<double>(0, 1) draw is exactly 0.0:
+// libstdc++ streams the 312 state words and then the index, and an index below 312 returns the tempered word
+// without a twist (tempering maps 0 to 0). Callers check the result, since another library may stream it otherwise.
+std::mt19937_64 rng_next_zero() {
+    std::ostringstream os;
+    for (size_t i = 0; i < std::mt19937_64::state_size; ++i) os << (i == 0 ? 0 : 1) << ' ';
+    os << 0;
+    std::mt19937_64 r;
+    std::istringstream is(os.str());
+    is >> r;
+    return r;
+}
+
+// speculative_accept_token (sampling.cpp): a draft token with p = 0 is never accepted, not even when the uniform
+// draw is exactly 0, and every call draws as many uniforms as before the px > 0 guard: one for the accept test when
+// q(x) > 0, then one for the residual (or, with an empty residual, the fallback sample of p).
+void test_speculative_accept_boundary() {
+    std::printf("[speculative accept boundary]\n");
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    SparseDist p, q;
+    p.ids = {1, 2, 3};
+    p.probs = {0.5f, 0.3f, 0.2f};
+    q.ids = {7, 1, 2};
+    q.probs = {0.6f, 0.3f, 0.1f}; // 7 has p = 0
+    {
+        std::mt19937_64 r = rng_next_zero();
+        std::mt19937_64 probe = r;
+        if (probe() != 0) {
+            std::printf("  SKIP: cannot build an mt19937_64 whose next output is 0 on this standard library\n");
+        } else {
+            std::mt19937_64 u0 = r;
+            check(uni(u0) == 0.0, "u == 0 state draws exactly 0.0");
+            int32_t out = -1;
+            const bool acc = speculative_accept_token(p, q, 7, r, &out);
+            check(!acc && out != 7, "p = 0 draft is not accepted at u == 0");
+            check(std::find(p.ids.begin(), p.ids.end(), out) != p.ids.end(), "u == 0: the residual sample is in p's support");
+        }
+    }
+    bool never = true, in_support = true, rng_parity = true;
+    for (uint64_t seed = 1; seed <= 2000; ++seed) {
+        std::mt19937_64 r(seed), ref(seed);
+        int32_t out = -1;
+        const bool acc = speculative_accept_token(p, q, 7, r, &out);
+        never = never && !acc && out != 7;
+        in_support = in_support && std::find(p.ids.begin(), p.ids.end(), out) != p.ids.end();
+        uni(ref);
+        uni(ref);
+        rng_parity = rng_parity && r == ref;
+    }
+    check(never, "p = 0 draft is never accepted (2000 seeds)");
+    check(in_support, "rejected p = 0 draft: the output is always in p's support");
+    check(rng_parity, "p = 0, q > 0, residual > 0: two uniform draws");
+
+    // empty residual (q covers p and more, unnormalized): the fallback samples p, still two draws
+    SparseDist pe, qe;
+    pe.ids = {1};
+    pe.probs = {1.0f};
+    qe.ids = {1, 7};
+    qe.probs = {1.0f, 0.5f};
+    {
+        std::mt19937_64 r(99), ref(99);
+        int32_t out = -1;
+        const bool acc = speculative_accept_token(pe, qe, 7, r, &out);
+        uni(ref);
+        uni(ref);
+        check(!acc && out == 1, "p = 0, empty residual: falls back to a sample of p");
+        check(r == ref, "p = 0, q > 0, empty residual: two uniform draws");
+    }
+    {
+        // q(x) == 0: no accept test, one draw for the residual
+        std::mt19937_64 r(7), ref(7);
+        int32_t out = -1;
+        const bool acc = speculative_accept_token(p, q, 3, r, &out);
+        uni(ref);
+        check(!acc && out >= 1 && out <= 3, "q(x) = 0: x is not accepted outright");
+        check(r == ref, "q(x) = 0: one uniform draw");
+    }
+    {
+        // p(x) >= q(x) > 0: always accepted, one draw
+        std::mt19937_64 r(5), ref(5);
+        int32_t out = -1;
+        const bool acc = speculative_accept_token(p, q, 1, r, &out); // p = 0.5 >= q = 0.3
+        uni(ref);
+        check(acc && out == 1, "p >= q: accepted");
+        check(r == ref, "accepted: one uniform draw");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1160,6 +1250,7 @@ int main(int argc, char** argv) {
     std::printf("[prefix checkpoint planning]\n");
     test_prefix_plan(check);
     test_prefix_checkpoint_cache();
+    test_speculative_accept_boundary();
     std::printf("[paged K/V block manager]\n");
     test_paged_kv(check);
 

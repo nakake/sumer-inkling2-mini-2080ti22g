@@ -102,6 +102,9 @@ public:
     void capture_context(int L, PinnedBytes& out, const std::vector<float>* extra = nullptr);
     std::vector<float> extra_feature();
     void restore_context(int L, const PinnedBytes& in);
+    // Zeroes the extra feature (joint_extra == 0): a request that restores its whole prompt injects nothing, so the
+    // value left by an earlier request must not reach its first draft.
+    void clear_extra();
     const DSparkOptions& options() const { return opts_; }
 
 private:
@@ -129,6 +132,8 @@ private:
     float eps_ = 1e-6f, rope_base_ = 1e6f, softcap_ = 30.0f;
     std::vector<int> target_layers_;
     std::vector<int> feature_steps_; // engine step index whose output is each target feature
+    bool owns_tap_ = false;          // this draft turned the engine's final-hidden tap on
+    bool uses_final_hidden(int k) const;
 
     float fuse_[16] = {};
     float* d_fuse_w_ = nullptr;     // [4 out][4 in] effective mixing weights

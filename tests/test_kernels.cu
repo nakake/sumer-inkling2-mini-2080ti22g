@@ -3414,6 +3414,227 @@ static void test_quantized_kv_real_model(const RealModel& m) {
     }
 }
 
+// (p4) final-hidden tap (engine final_hidden_ptr): the rows after output depth attention + output_norm of every
+//      prefill path. Tap off or on, the logits do not change. With the same chunk shapes the tapped rows of the
+//      no-logits and last-logits paths equal, bit for bit, the rows the LM-head path writes (all-logits prefill,
+//      chunk 64 == logits rows); chunk 8 equals decode_step; chunk 512, a 100-token prompt and packed segments
+//      track decode_step row by row (cublas prefill GEMMs, not bitwise).
+static void test_final_hidden_tap(const RealModel& m, InklingEngine& eng) {
+    const int E = m.mc.n_embd;
+    std::vector<int32_t> lt;
+    while (lt.size() < 600) lt.insert(lt.end(), m.toks.begin(), m.toks.end());
+    lt.resize(600);
+    const std::vector<int32_t> t100(lt.begin(), lt.begin() + 100);
+    auto read_rows = [&](InklingEngine& e, int n, float* dst) {
+        CUDA_CHECK(cudaStreamSynchronize(e.stream()));
+        CUDA_CHECK(cudaMemcpy(dst, e.final_hidden_ptr(), static_cast<size_t>(n) * E * sizeof(float), cudaMemcpyDeviceToHost));
+    };
+    // every chunk's rows, read by the chunk callback while they are resident
+    auto prefill_rows = [&](InklingEngine& e, const std::vector<int32_t>& t, std::vector<float>* last,
+                            std::vector<float>* all) {
+        std::vector<float> rows(t.size() * E, std::numeric_limits<float>::quiet_NaN());
+        e.set_chunk_callback([&](int pos0, int n) { read_rows(e, n, rows.data() + static_cast<size_t>(pos0) * E); });
+        e.reset();
+        e.prefill(t, last, all);
+        e.set_chunk_callback(nullptr);
+        return rows;
+    };
+    auto decode_rows = [&](InklingEngine& e, const std::vector<int32_t>& t) {
+        std::vector<float> rows(t.size() * E);
+        e.reset();
+        for (size_t i = 0; i < t.size(); ++i) {
+            e.decode_step(t[i], SamplerParams{}, nullptr);
+            read_rows(e, 1, rows.data() + i * E);
+        }
+        return rows;
+    };
+    struct RowCmp {
+        double min_cos = 1.0, mean_cos = 0.0;
+        float max_abs = 0.0f;
+        bool argmax_ok = true;
+    };
+    // rows [a0, a0 + n) of a against rows [b0, b0 + n) of b
+    auto cmp_rows = [&](const std::vector<float>& a, size_t a0, const std::vector<float>& b, size_t b0, size_t n) {
+        RowCmp r;
+        for (size_t i = 0; i < n; ++i) {
+            const std::vector<float> x(a.begin() + (a0 + i) * E, a.begin() + (a0 + i + 1) * E);
+            const std::vector<float> y(b.begin() + (b0 + i) * E, b.begin() + (b0 + i + 1) * E);
+            float mabs = 0.0f;
+            const double c = cosine(x, y, &mabs);
+            const bool finite = std::all_of(x.begin(), x.end(), [](float v) { return std::isfinite(v); });
+            r.min_cos = std::min(r.min_cos, finite ? c : -1.0);
+            r.mean_cos += c / static_cast<double>(n);
+            r.max_abs = finite ? std::max(r.max_abs, mabs) : std::numeric_limits<float>::infinity();
+            r.argmax_ok = r.argmax_ok && argmax(x) == argmax(y);
+        }
+        return r;
+    };
+    // Bitwise (chunk 64 / 8) is what proves the tap rows are the LM-head input. Against decode_step the other chunk
+    // shapes drift on this repetitive prompt no matter the tap: the untapped all-logits path at chunk 64 is itself at
+    // min/mean cos 0.767/0.969 over 600 tokens (chunk 256: 0.788/0.969), so those bounds only catch garbage or
+    // misplaced rows. Measured (RTX 2080 Ti): 600 tokens 0.800/0.967, 100 tokens 0.886/0.9945, packed seg0
+    // 0.920/0.9942, seg1 0.985/0.9973.
+    auto report = [](const char* what, const RowCmp& r, bool bitwise, double min_lo = 0.0, double mean_lo = 0.0) {
+        const bool ok = bitwise ? (r.max_abs == 0.0f) : (r.min_cos > min_lo && r.mean_cos > mean_lo);
+        printf("[Test final hidden tap %s] min_cos=%.7f mean_cos=%.7f max_abs=%.3e argmax_all=%d%s %s\n", what, r.min_cos,
+               r.mean_cos, r.max_abs, (int)r.argmax_ok, bitwise ? " (bitwise)" : "", pass_fail(ok));
+    };
+
+    // fixture engine (chunk 512): logits unchanged by the tap; 600 = a full no-logits chunk + an 88-row last-logits
+    // chunk; 100 = one last-logits chunk
+    {
+        const bool tap0 = eng.final_hidden_tap();
+        std::vector<float> lg_off, lg_on, lg100;
+        eng.set_final_hidden_tap(false);
+        eng.reset();
+        eng.prefill(lt, &lg_off);
+        eng.set_final_hidden_tap(true);
+        const std::vector<float> r600 = prefill_rows(eng, lt, &lg_on, nullptr);
+        const std::vector<float> r100 = prefill_rows(eng, t100, &lg100, nullptr);
+        eng.set_final_hidden_tap(false);
+        const std::vector<float> dec = decode_rows(eng, lt);
+        const float e_lg = max_abs_diff(lg_off, lg_on);
+        printf("[Test final hidden tap: prefill logits tap off == on (600 tokens)] tap0=%d max_abs=%.3e %s\n", (int)tap0,
+               e_lg, pass_fail(!tap0 && lg_off.size() == lg_on.size() && e_lg == 0.0f));
+        report("chunk 512, 600 tokens vs decode_step", cmp_rows(r600, 0, dec, 0, lt.size()), false, 0.75, 0.95);
+        report("chunk 512, 100 tokens vs decode_step", cmp_rows(r100, 0, dec, 0, t100.size()), false, 0.85, 0.99);
+        eng.reset();
+    }
+    // chunk 64 (== logits rows): tapped no-logits / last-logits rows == the all-logits LM-head path rows
+    {
+        EngineOptions eo;
+        eo.max_context = 1024;
+        eo.prefill_chunk = 64;
+        InklingEngine e(m.mw, eo);
+        std::vector<float> all;
+        const std::vector<float> r_main = prefill_rows(e, t100, nullptr, &all);
+        e.set_final_hidden_tap(true);
+        std::vector<float> last;
+        const std::vector<float> r_tap = prefill_rows(e, t100, &last, nullptr);
+        e.set_final_hidden_tap(false);
+        report("chunk 64, 100 tokens, tap == LM-head path", cmp_rows(r_tap, 0, r_main, 0, t100.size()), true);
+    }
+    // chunk 8: 12 no-logits chunks + a 4-row last-logits chunk == decode_step
+    {
+        EngineOptions eo;
+        eo.max_context = 1024;
+        eo.prefill_chunk = 8;
+        InklingEngine e(m.mw, eo);
+        e.set_final_hidden_tap(true);
+        std::vector<float> last;
+        const std::vector<float> r8 = prefill_rows(e, t100, &last, nullptr);
+        e.set_final_hidden_tap(false);
+        const std::vector<float> dec = decode_rows(e, t100);
+        report("chunk 8, 100 tokens vs decode_step", cmp_rows(r8, 0, dec, 0, t100.size()), true);
+    }
+    // packed: segment rows are row_off .. row_off + n_tokens - 1 of the batch, whichever segment wants logits
+    {
+        EngineOptions eo;
+        eo.max_context = 1024;
+        eo.max_batch = 2;
+        InklingEngine e(m.mw, eo);
+        const std::vector<int32_t> s0(lt.begin() + 3, lt.begin() + 40), s1(lt.begin() + 200, lt.begin() + 250);
+        auto slot_decode_rows = [&](int slot, const std::vector<int32_t>& t) {
+            std::vector<float> rows(t.size() * E);
+            for (size_t i = 0; i < t.size(); ++i) {
+                std::vector<int32_t> out;
+                e.decode_batch({slot}, {t[i]}, {SamplerParams{}}, out);
+                read_rows(e, 1, rows.data() + i * E);
+            }
+            return rows;
+        };
+        e.reset();
+        const std::vector<float> d0 = slot_decode_rows(0, s0);
+        const std::vector<float> d1 = slot_decode_rows(1, s1);
+        e.set_final_hidden_tap(true);
+        for (int variant = 0; variant < 2; ++variant) {
+            const bool want0 = variant == 0; // variant 0: packed logits path; 1: no segment wants logits
+            std::vector<PrefillSegment> segs(2);
+            segs[0].slot = 0; segs[0].tokens = s0.data(); segs[0].n_tokens = static_cast<int>(s0.size());
+            segs[0].want_last_logits = want0;
+            segs[1].slot = 1; segs[1].tokens = s1.data(); segs[1].n_tokens = static_cast<int>(s1.size());
+            segs[1].want_last_logits = false;
+            e.reset();
+            std::vector<std::vector<float>> lg;
+            e.prefill_slots_packed(segs, &lg);
+            std::vector<float> rows((s0.size() + s1.size()) * E);
+            read_rows(e, static_cast<int>(s0.size() + s1.size()), rows.data());
+            report(want0 ? "packed seg0 (logits) vs decode" : "packed seg0 (no logits) vs decode",
+                   cmp_rows(rows, 0, d0, 0, s0.size()), false, 0.9, 0.99);
+            report(want0 ? "packed seg1 (no logits, logits batch) vs decode" : "packed seg1 (no-logits batch) vs decode",
+                   cmp_rows(rows, s0.size(), d1, 0, s1.size()), false, 0.9, 0.99);
+        }
+        e.set_final_hidden_tap(false);
+    }
+}
+
+// (p3b) DSpark (layer 48 feature = final hidden) with the DSpark-head extra (joint_extra 0): the draft turns the tap on
+//       while it lives, context checkpoints restore the same drafts and extra feature as (p3), and clear_extra()
+//       zeroes the extra feature.
+static void test_dspark_final_hidden_checkpoint(const RealModel& m, InklingEngine& eng) {
+    const std::vector<int32_t>& toks = m.toks;
+    const std::string& draft_path = m.draft_path;
+    if (!std::ifstream(draft_path).good()) {
+        print_skip("Test DSpark final-hidden context checkpoint", "draft", draft_path);
+        return;
+    }
+    std::vector<int32_t> lt;
+    while (lt.size() < 850) lt.insert(lt.end(), toks.begin(), toks.end());
+    lt.resize(850);
+    const int K = 700;
+    const std::vector<int32_t> head(lt.begin(), lt.begin() + K), tail(lt.begin() + K, lt.end());
+    eng.set_final_hidden_tap(false);
+    bool tap_on = false, extra_nonzero = false, cleared = false;
+    bool ok = false;
+    {
+        DSparkOptions o;
+        o.max_draft = 3;
+        o.joint_extra = 0;
+        DSparkDraft dsp(draft_path, eng, o);
+        tap_on = eng.final_hidden_tap();
+        eng.set_chunk_callback([&](int pos0, int n) { dsp.inject(pos0, 0, n); });
+        auto draft_after = [&](const std::vector<float>& lg) {
+            const int32_t a = static_cast<int32_t>(argmax(lg));
+            return dsp.draft_block(a, eng.current_pos()).tokens;
+        };
+        std::vector<float> lg_cold, lg_split, lg_warm;
+        eng.reset();
+        eng.prefill(lt, &lg_cold);
+        const auto d_cold = draft_after(lg_cold);
+        eng.reset();
+        eng.prefill(head);
+        PrefixCheckpoint cp;
+        eng.capture_checkpoint(head, cp);
+        dsp.capture_context(K, cp.draft, nullptr);
+        eng.prefill(tail, &lg_split);
+        const auto d_split = draft_after(lg_split);
+        const auto extra_split = dsp.extra_feature();
+        eng.reset();
+        eng.prefill(std::vector<int32_t>(lt.rbegin(), lt.rend()));  // clobbers the draft context too
+        eng.restore_checkpoint(cp);
+        dsp.restore_context(K, cp.draft);
+        eng.prefill(tail, &lg_warm);
+        const auto d_warm = draft_after(lg_warm);
+        const auto extra_warm = dsp.extra_feature();
+        extra_nonzero = std::any_of(extra_warm.begin(), extra_warm.end(), [](float v) { return v != 0.0f; });
+        dsp.clear_extra();
+        const auto extra_cleared = dsp.extra_feature();
+        cleared = std::all_of(extra_cleared.begin(), extra_cleared.end(), [](float v) { return v == 0.0f; });
+        eng.set_chunk_callback(nullptr);
+        eng.reset();
+        ok = d_warm == d_split && max_abs_diff(extra_split, extra_warm) == 0.0f && max_abs_diff(lg_split, lg_warm) == 0.0f &&
+             d_warm == d_cold && argmax(lg_warm) == argmax(lg_cold);
+        printf("[Test DSpark final-hidden context checkpoint at L=%d of %zu (extra 0)] draft==split=%d extra max_abs=%.3e "
+               "draft==cold=%d (%zu tokens) %s\n",
+               K, lt.size(), (int)(d_warm == d_split), max_abs_diff(extra_split, extra_warm), (int)(d_warm == d_cold),
+               d_warm.size(), pass_fail(ok));
+    }
+    const bool tap_off = !eng.final_hidden_tap();
+    printf("[Test DSpark final-hidden tap ownership + clear_extra] tap on while drafting=%d off after=%d extra nonzero=%d "
+           "cleared=%d %s\n",
+           (int)tap_on, (int)tap_off, (int)extra_nonzero, (int)cleared, pass_fail(tap_on && tap_off && extra_nonzero && cleared));
+}
+
 // (p3) DSpark context checkpoint at an arbitrary position: draft K/V + extra feature captured live at 700
 //      (as the server's shared-prefix split does), restored after clobbering both models
 static void test_dspark_context_checkpoint(const RealModel& m, InklingEngine& eng) {
@@ -5352,6 +5573,9 @@ static const TestCase kTests[] = {
     {"packed_prefill", [](RealModelFixture& f) { test_packed_prefill(f.model()); }, true},
     {"paged_kv", [](RealModelFixture& f) { test_paged_kv(f.model()); }, true},
     {"dspark_paged_multislot", [](RealModelFixture& f) { test_dspark_paged_multislot(f.model()); }, true},
+    {"final_hidden_tap", [](RealModelFixture& f) { test_final_hidden_tap(f.model(), f.engine()); }, true},
+    {"dspark_final_hidden_checkpoint",
+     [](RealModelFixture& f) { test_dspark_final_hidden_checkpoint(f.model(), f.engine()); }, true},
     {"server_seeded_resend", [](RealModelFixture& f) { test_server_seeded_resend(f.model()); }, true},
     {"server_seeded_concurrent", [](RealModelFixture& f) { test_server_seeded_concurrent(f.model()); }, true},
     {"host_side_guards", [](RealModelFixture&) { test_host_side_guards(); }, false},

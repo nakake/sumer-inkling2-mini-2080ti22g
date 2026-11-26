@@ -287,6 +287,12 @@ public:
 
     // Direct pointers for DSpark target hidden feature extraction after forward/decode
     const float* layer_output_ptr(int logical_step) const { return d_layer_out_[logical_step]; }
+    // Rows of the last forward after the output depth attention + output_norm (the LM head input), [B_max, n_embd].
+    // Decode / verify / decode_batch / all-logits prefill always write every row (the LM head reads it from here);
+    // the last-logits-only and no-logits prefill paths write it only while the tap is on, at one extra launch.
+    const float* final_hidden_ptr() const { return d_final_hidden_; }
+    void set_final_hidden_tap(bool enable) { final_hidden_tap_ = enable; }
+    bool final_hidden_tap() const { return final_hidden_tap_; }
     const float* logits_device_ptr() const { return d_logits_; }
     size_t vram_workspace_bytes() const { return workspace_vram_bytes_; }
 
@@ -334,6 +340,8 @@ private:
     // Static device allocations (all non-aliasing per logical step!)
     float* d_embd_out_ = nullptr;
     std::vector<float*> d_layer_out_; // [n_layer_logical], each [B_max, n_embd]
+    float* d_final_hidden_ = nullptr; // [B_max, n_embd] see final_hidden_ptr()
+    bool final_hidden_tap_ = false;
 
     // Workspaces
     float* d_attn_inp_f32_ = nullptr;      // [3, B_max, n_embd]
@@ -501,6 +509,7 @@ private:
 
     void run_forward_internal(int64_t B, int max_ctx_hint, const SamplerParams* decode_sampler,
                               bool compute_logits, bool only_last_logits);
+    void tap_final_hidden(const std::vector<const float*>& out_states, int64_t B);
     void run_layer(const ExecStep& st, const float* cur_in, float* cur_out,
                    std::vector<const float*>& blocks,
                    const std::vector<const float*>& bank_states_rev,

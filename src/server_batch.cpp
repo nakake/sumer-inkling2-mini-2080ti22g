@@ -225,6 +225,9 @@ void BatchScheduler::admit(const JobPtr& j) {
         if (draft_ && can_claim_draft(*j)) {
             draft_slot_ = j->slot;
             draft_pos_ = j->prefilled;
+            // No inject follows, so the extra feature is still the last one of whatever the draft injected before
+            // (often past this prompt's end).
+            draft_->clear_extra();
         }
         emit_first(j, whole_logits);
     }
