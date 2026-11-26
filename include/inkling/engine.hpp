@@ -346,7 +346,7 @@ private:
     unsigned int* d_ctrl_counter_ = nullptr; // [3, B_max] tickets, self-re-arming
     unsigned int* d_router_counter_ = nullptr; // [B_max] tickets, self-re-arming
     unsigned int* d_moe_counter_ = nullptr;    // [moe_decode_counter_count(.., max(kMaxVerify, max_batch))] tickets, self-re-arming
-    int32_t* d_moe_route_ = nullptr;           // [moe_route_table_ints(max_batch > 1)] expert-dedup route table
+    int32_t* d_moe_route_ = nullptr;           // [moe_route_table_ints()] expert-dedup route table (2561 ints)
 
     float* d_qrgkv_buf_ = nullptr;         // [B_max, 2*q_dim + r_dim + 2*kv_dim]
     float* d_q_ = nullptr;                 // [B_max, q_dim]

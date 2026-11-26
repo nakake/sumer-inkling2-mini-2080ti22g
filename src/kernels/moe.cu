@@ -1049,36 +1049,18 @@ void launch_moe_ffn_fused_decode(
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Expert-deduplicated variant for verify batches (2..16 tokens): one CTA per (row tile, unique expert)
-// loads each weight chunk once and applies it to every token routed to that expert. The per-token
-// arithmetic is copied verbatim from k_moe_gate_up_situ_q8_1_decode / k_moe_down_fused_tok, so results
-// stay bit-identical to B=1 decode while the expert bytes drop to the union of the batch's experts.
-// Route table layout (int32): [0] = n_unique, then for u < n_unique: expert id at 1+u,
-// count at 1+MAXU+u, and slot list (t*top_k+k) at 1+2*MAXU+u*MAXT.
-constexpr int kDedupMaxU = 128;
-constexpr int kDedupMaxT = 16;
-
-__global__ void k_moe_route_unique(const int32_t* __restrict__ topk_ids, int n_slots, int32_t* __restrict__ table) {
-    if (threadIdx.x != 0) return;
-    int n_u = 0;
-    int32_t* ids = table + 1;
-    int32_t* cnt = table + 1 + kDedupMaxU;
-    int32_t* lst = table + 1 + 2 * kDedupMaxU;
-    for (int s = 0; s < n_slots; ++s) {
-        const int e = topk_ids[s];
-        int u = 0;
-        while (u < n_u && ids[u] != e) ++u;
-        if (u == n_u) { ids[u] = e; cnt[u] = 0; ++n_u; }
-        lst[u * kDedupMaxT + cnt[u]++] = s;
-    }
-    table[0] = n_u;
-}
-
-// Multi-sequence decode (up to 32 tokens): a token list per expert would need 32 staged activations per CTA, which
-// starves occupancy. Instead every expert's tokens are cut into entries of at most G (route table with
-// TBL_U = kGroupMaxE, TBL_T = G), so the dedup kernels stage G activations; an expert with more than G tokens is
-// simply read once per entry. Entries are ordered by expert id and token order (deterministic, no atomics in the
-// table itself), and the per-token arithmetic is the dedup kernels' unchanged.
+// Expert-deduplicated variant for 2..32 tokens (verify, packed prefill, multi-sequence decode): one CTA per
+// (row tile, route entry) loads each weight chunk once and applies it to every token of that entry. The per-token
+// arithmetic is copied verbatim from k_moe_gate_up_situ_q8_1_decode / k_moe_down_fused_tok, so results stay
+// bit-identical to B=1 decode while the expert bytes drop to the union of the batch's experts.
+// Route table layout (int32): [0] = n_entries, then for u < n_entries: expert id at 1+u, token count at
+// 1+TBL_U+u, and slot list (t*top_k+k) at 1+2*TBL_U+u*TBL_T.
+//
+// A token list per expert would need up to 32 staged activations per CTA, which starves occupancy (one sequence's
+// 5..8 tokens staged together measured a 1.1 ms step at B = 4 -> 5). Instead every expert's tokens are cut into
+// entries of at most G (TBL_U = kGroupMaxE, TBL_T = G), so the dedup kernels stage G activations; an expert with
+// more than G tokens is simply read once per entry. Entries are ordered by expert id and token order
+// (deterministic, no atomics in the table itself), and the per-token arithmetic is the dedup kernels' unchanged.
 constexpr int kGroupMaxE = 256;
 
 template <int G>
@@ -1124,7 +1106,7 @@ __global__ void __launch_bounds__(256) k_moe_route_groups(const int32_t* __restr
     }
 }
 
-template <int QUANT_MODE, int MAXT, int TPR, int NT, int TBL_U = kDedupMaxU, int TBL_T = kDedupMaxT>
+template <int QUANT_MODE, int MAXT, int TPR, int NT, int TBL_U, int TBL_T>
 __global__ void __launch_bounds__(NT) k_moe_gate_up_dedup(
         const void* __restrict__ w_qs,
         const void* __restrict__ w_d,
@@ -1239,7 +1221,7 @@ __global__ void __launch_bounds__(NT) k_moe_gate_up_dedup(
     }
 }
 
-template <int QUANT_MODE, int TPR, int RW, int MAXT, int TBL_U = kDedupMaxU, int TBL_T = kDedupMaxT>
+template <int QUANT_MODE, int TPR, int RW, int MAXT, int TBL_U, int TBL_T>
 __global__ void __launch_bounds__(TPR * RW) k_moe_down_dedup(
         const void* __restrict__ w_qs,
         const void* __restrict__ w_d,
@@ -1460,7 +1442,8 @@ static void moe_ffn_decode_tokens_impl(
     const float conv_scale = 1.0f / sqrtf(static_cast<float>(n_conv + 1));
     const auto& gu = gate_up_exps;
     const auto& dn = down_exps;
-    if (slot_ids != nullptr && route_table != nullptr && n_tokens >= 2 && n_tokens * top_k <= kGroupMaxE &&
+    const bool multi_seq = slot_ids != nullptr;
+    if (route_table != nullptr && n_tokens >= 2 && n_tokens * top_k <= kGroupMaxE &&
         n_expert_hint <= kGroupMaxE && nb_ff * 32 <= 2048 && nb_ff <= 64) {
         auto run = [&](auto g_tag) {
             constexpr int G = decltype(g_tag)::value;
@@ -1477,58 +1460,15 @@ static void moe_ffn_decode_tokens_impl(
                 gu.qs, gu.scales, gu.expert_scales, x_q8_1, route_table, scratch_moe_q8_1,
                 gu.qs_slice_bytes, gu.d_slice_bytes, gu.qs_row_bytes, gu.d_row_bytes,
                 n_embd, n_ff, top_k, situ_beta, situ_linear_beta);
-            auto run_dn = [&](auto rw_tag) {
-                constexpr int DTPR = kDnTpr, RW = decltype(rw_tag)::value;
+            // 64 rows per CTA: the staged token activations are shared by 4x the rows of the B=1 tiling (measured
+            // 2-3% faster per decode step than 16 / 32 at B = 8 and 16; for one sequence 0.1-0.2 ms per verify
+            // step faster than 16 at B = 2..8).
+            {
+                constexpr int DTPR = kDnTpr, RW = 64;
                 dim3 grid_dn(static_cast<unsigned int>((n_embd + RW - 1) / RW), static_cast<unsigned int>(n_slots));
                 auto kd = (dn.type == QuantType::SOA_NVFP4) ? k_moe_down_dedup<0, DTPR, RW, G, kGroupMaxE, G>
                                                             : k_moe_down_dedup<1, DTPR, RW, G, kGroupMaxE, G>;
                 kd<<<grid_dn, DTPR * RW, smem_dn, stream>>>(
-                    dn.qs, dn.scales, dn.expert_scales, scratch_moe_q8_1, topk_ids, topk_weights, route_table,
-                    scratch_exp_out, counters, post_conv_w, post_conv_state, ffn_inp, dst_out,
-                    dn.qs_slice_bytes, dn.d_slice_bytes, dn.qs_row_bytes, dn.d_row_bytes,
-                    n_embd, n_ff, top_k, static_cast<int>(n_tokens), n_conv, conv_scale, nullptr, slot_ids, slot_stride);
-            };
-            // 64 rows per CTA: the staged token activations are shared by 4x the rows of the B=1 tiling (measured
-            // 2-3% faster per decode step than 16 / 32 at B = 8 and 16).
-            run_dn(std::integral_constant<int, 64>{});
-            return true;
-        };
-        bool done = false;
-        if (slot_group <= 1) done = run(std::integral_constant<int, 1>{});
-        else if (slot_group == 2) done = run(std::integral_constant<int, 2>{});
-        else if (slot_group <= 4) done = run(std::integral_constant<int, 4>{});
-        else done = run(std::integral_constant<int, 8>{});
-        if (done) return;
-    }
-    if (route_table != nullptr && n_tokens >= 2 && n_tokens <= kDedupMaxT && n_tokens * top_k <= kDedupMaxU &&
-        nb_ff * 32 <= 2048 && nb_ff <= 64) {
-        auto run = [&](auto maxt_tag) {
-            constexpr int MAXT = decltype(maxt_tag)::value;
-            bool ok = true;
-            {
-                constexpr int TPR = kGuTpr, NT = 32 * kGuTpr, RPC = 32;
-                const size_t smem_dd = MAXT * gu_stage_bytes(n_embd) + MAXT * RPC * sizeof(float);
-                if (smem_dd > 48 * 1024 || MAXT * down_dedup_stage_bytes(n_ff) > 48 * 1024) ok = false;
-                if (ok) {
-                    k_moe_route_unique<<<1, 32, 0, stream>>>(topk_ids, static_cast<int>(n_tokens * top_k), route_table);
-                    const int max_u = static_cast<int>(n_tokens * top_k);
-                    dim3 grid_gu(static_cast<unsigned int>((n_ff + RPC - 1) / RPC), static_cast<unsigned int>(max_u));
-                    auto k = (gu.type == QuantType::SOA_NVFP4) ? k_moe_gate_up_dedup<0, MAXT, TPR, NT>
-                                                               : k_moe_gate_up_dedup<1, MAXT, TPR, NT>;
-                    k<<<grid_gu, NT, smem_dd, stream>>>(
-                        gu.qs, gu.scales, gu.expert_scales, x_q8_1, route_table, scratch_moe_q8_1,
-                        gu.qs_slice_bytes, gu.d_slice_bytes, gu.qs_row_bytes, gu.d_row_bytes,
-                        n_embd, n_ff, top_k, situ_beta, situ_linear_beta);
-                }
-            }
-            if (!ok) return false;
-            {
-                constexpr int TPR = kDnTpr, RW = kDnRows;
-                const int max_u = static_cast<int>(n_tokens * top_k);
-                dim3 grid_dn(static_cast<unsigned int>((n_embd + RW - 1) / RW), static_cast<unsigned int>(max_u));
-                auto k = (dn.type == QuantType::SOA_NVFP4) ? k_moe_down_dedup<0, TPR, RW, MAXT>
-                                                           : k_moe_down_dedup<1, TPR, RW, MAXT>;
-                k<<<grid_dn, TPR * RW, MAXT * down_dedup_stage_bytes(n_ff), stream>>>(
                     dn.qs, dn.scales, dn.expert_scales, scratch_moe_q8_1, topk_ids, topk_weights, route_table,
                     scratch_exp_out, counters, post_conv_w, post_conv_state, ffn_inp, dst_out,
                     dn.qs_slice_bytes, dn.d_slice_bytes, dn.qs_row_bytes, dn.d_row_bytes,
@@ -1537,10 +1477,14 @@ static void moe_ffn_decode_tokens_impl(
             return true;
         };
         bool done = false;
-        if (n_tokens <= 2) done = run(std::integral_constant<int, 2>{});
-        else if (n_tokens <= 4) done = run(std::integral_constant<int, 4>{});
-        else if (n_tokens <= 8) done = run(std::integral_constant<int, 8>{});
-        else done = run(std::integral_constant<int, 16>{});
+        // One sequence (verify, packed prefill): G = 8 would stage 8 tokens per CTA and halve the residency that
+        // made MAXT = 8 slow; 4 splits an expert's 5..16 tokens into entries of <= 4 instead.
+        if (!multi_seq && n_tokens == 2) done = run(std::integral_constant<int, 2>{});
+        else if (!multi_seq) done = run(std::integral_constant<int, 4>{});
+        else if (slot_group <= 1) done = run(std::integral_constant<int, 1>{});
+        else if (slot_group == 2) done = run(std::integral_constant<int, 2>{});
+        else if (slot_group <= 4) done = run(std::integral_constant<int, 4>{});
+        else done = run(std::integral_constant<int, 8>{});
         if (done) return;
     }
     launch_gate_up_b1(gu, x_q8_1, topk_ids, scratch_moe_q8_1, n_embd, n_ff, top_k, n_tokens,

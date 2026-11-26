@@ -250,7 +250,7 @@ InklingEngine::InklingEngine(const InklingWeights& weights, const EngineOptions&
                                                                             counter_tokens)) * sizeof(unsigned int);
         d_moe_counter_ = reinterpret_cast<unsigned int*>(alloc_gpu(n));
         CUDA_CHECK(cudaMemset(d_moe_counter_, 0, n));
-        d_moe_route_ = reinterpret_cast<int32_t*>(alloc_gpu(cuda::moe_route_table_ints(max_batch_ > 1) * sizeof(int32_t)));
+        d_moe_route_ = reinterpret_cast<int32_t*>(alloc_gpu(cuda::moe_route_table_ints() * sizeof(int32_t)));
     }
 
     const int qrgkv_dim = 2 * q_dim + r_dim + 2 * kv_dim;

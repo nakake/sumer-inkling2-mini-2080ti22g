@@ -367,16 +367,19 @@ void launch_moe_ffn_decode_tokens(
         int n_embd, int n_ff, int top_k, int64_t n_tokens, int n_conv,
         float situ_beta, float situ_linear_beta,
         cudaStream_t stream, float* hist = nullptr,
-        // Scratch [1 + 2*128 + 128*16] int32: enables the expert-deduplicated kernels for 2..16 tokens.
+        // Scratch [moe_route_table_ints()] int32: enables the expert-deduplicated kernels for 2..16 tokens.
         int32_t* route_table = nullptr,
         // Multi-sequence decode: token t advances post_conv_state + slot_ids[t] * slot_stride by one step instead
         // of running the post-conv over the tokens in order (slots must be distinct). With a route table of
-        // moe_route_table_ints() and 2..32 tokens, experts are deduplicated in entries of <= slot_group tokens.
+        // moe_route_table_ints() and 2..32 tokens, experts are deduplicated in entries of <= slot_group tokens
+        // (without slot_ids: <= 2 tokens for 2 tokens, else <= 4; slot_group is ignored).
         const int32_t* slot_ids = nullptr, int64_t slot_stride = 0, int n_expert = 128, int slot_group = 4,
         // Packed prefill (slot_ids == nullptr): the post-conv runs per segment with state + seg.slot * slot_stride.
         // scratch_exp_out then also holds [n_tokens, n_embd] reduced rows after its [n_tokens, top_k, n_embd + n_ff].
         const PackedConvSeg* packed_segs = nullptr, int n_packed_segs = 0);
-inline int moe_route_table_ints(bool multi_seq) { return multi_seq ? 1 + 2 * 256 + 256 * 8 : 1 + 2 * 128 + 128 * 16; }
+// Sized for the largest layout either route kernel writes (256 entries x 8 tokens of k_moe_route_groups<8>), so
+// one engine-wide table serves verify and multi-sequence decode.
+inline int moe_route_table_ints() { return 1 + 2 * 256 + 256 * 8; }
 
 // Grouped tensor-core MoE for prefill batches (device-side routing, no host sync). scratch must hold
 // moe_grouped_scratch_bytes(B, top_k, ...) bytes.

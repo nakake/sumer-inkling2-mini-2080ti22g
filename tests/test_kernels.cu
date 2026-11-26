@@ -1363,7 +1363,7 @@ static void test_fused_moe(std::mt19937& rng, std::uniform_real_distribution<flo
             cuda::launch_quantize_q8_1(dx3, dxq3, n_embd, T, 0);
             cuda::launch_moe_router_topk(pw_router, d_bias, dx3, dids3, dtw3, n_embd, n_expert, top_k, T, w_scale, 0, d_scratch_batch, dcnt_r);
             int32_t* dtable;
-            CUDA_CHECK(cudaMalloc(&dtable, (1 + 2 * 128 + 128 * 16) * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&dtable, cuda::moe_route_table_ints() * sizeof(int32_t)));
             std::vector<float> o_ref(T * n_embd), o_dd(T * n_embd), s_ref(h_cstate.size()), s_dd(h_cstate.size());
             CUDA_CHECK(cudaMemcpy(d_cstate, h_cstate.data(), h_cstate.size() * 4, cudaMemcpyHostToDevice));
             cuda::launch_moe_ffn_decode_tokens(pw_gu, pw_dn, dxq3, dids3, dtw3, d_cw, d_cstate, dinp3, dout3,
@@ -1486,6 +1486,174 @@ static void test_fused_moe(std::mt19937& rng, std::uniform_real_distribution<flo
     cudaFree(d_x); cudaFree(d_inp); cudaFree(d_router); cudaFree(d_bias); cudaFree(d_cw);
     cudaFree(d_cstate); cudaFree(d_out); cudaFree(d_tw); cudaFree(d_tids);
     cudaFree(d_gu_sc); cudaFree(d_dn_sc); cudaFree(d_xq); cudaFree(d_mq);
+}
+
+__global__ void k_test_hash_bytes(uint8_t* p, size_t n, uint32_t seed, int lo, int span) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        uint32_t h = static_cast<uint32_t>(i) * 0x9E3779B1u ^ seed;
+        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+        p[i] = static_cast<uint8_t>(lo + static_cast<int>(h % static_cast<uint32_t>(span)));
+    }
+}
+
+__global__ void k_test_hash_half(half* p, size_t n, uint32_t seed, float lo, float span) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        uint32_t h = static_cast<uint32_t>(i) * 0x85EBCA77u ^ seed;
+        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+        p[i] = __float2half(lo + span * static_cast<float>(h & 0xFFFFu) / 65536.0f);
+    }
+}
+
+// 4a'. Single-sequence expert dedup (verify / packed prefill: k_moe_route_groups with G = 2 for 2 tokens, else 4)
+//      == the same tokens launched one at a time without a route table, bit for bit on every dst row, the post-conv
+//      state and every hist row. Routings: random, all tokens identical (an expert's 5..16 tokens split into
+//      entries of <= 4), even tokens identical with odd ones random. Two back-to-back launches check that the
+//      down tickets re-arm; post_conv_state == nullptr is the packed-prefill shape (hist rows only).
+static void test_moe_verify_groups() {
+    const int n_embd = 2304, n_ff = 1152, n_expert = 128, top_k = 8, n_conv = 4, TMAX = 16;
+    const int nb_in = n_embd / 32, nb_ff = n_ff / 32;
+    const float beta = 4.0f, lbeta = 25.0f;
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    std::vector<float> hx(TMAX * n_embd), hinp(TMAX * n_embd), hcw(n_embd * n_conv), hst0(n_embd * (n_conv - 1));
+    std::vector<float> hesc(n_expert);
+    for (auto& v : hx) v = 0.1f * dist(rng);
+    for (auto& v : hinp) v = dist(rng);
+    for (auto& v : hcw) v = 0.2f * dist(rng);
+    for (auto& v : hst0) v = 0.2f * dist(rng);
+    for (auto& v : hesc) v = 0.75f + 0.25f * dist(rng);
+    float* dx = dev_upload(hx);
+    float* dinp = dev_upload(hinp);
+    float* dcw = dev_upload(hcw);
+    float* desc = dev_upload(hesc);
+    float *dst, *dout, *dhist, *dtw, *dexp;
+    int32_t *dids, *dtable;
+    block_q8_1 *dxq, *dmq;
+    unsigned int* dcnt;
+    const int n_cnt = cuda::moe_decode_counter_count(n_embd, n_ff, top_k, TMAX);
+    CUDA_CHECK(cudaMalloc(&dst, hst0.size() * 4));
+    CUDA_CHECK(cudaMalloc(&dout, TMAX * n_embd * 4));
+    CUDA_CHECK(cudaMalloc(&dhist, TMAX * n_embd * 4));
+    CUDA_CHECK(cudaMalloc(&dtw, TMAX * top_k * 4));
+    CUDA_CHECK(cudaMalloc(&dids, TMAX * top_k * 4));
+    CUDA_CHECK(cudaMalloc(&dexp, static_cast<size_t>(TMAX) * top_k * (n_embd + n_ff) * 4));
+    CUDA_CHECK(cudaMalloc(&dtable, cuda::moe_route_table_ints() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&dxq, TMAX * nb_in * sizeof(block_q8_1)));
+    CUDA_CHECK(cudaMalloc(&dmq, TMAX * top_k * nb_ff * sizeof(block_q8_1)));
+    CUDA_CHECK(cudaMalloc(&dcnt, n_cnt * 4));
+    CUDA_CHECK(cudaMemset(dcnt, 0, n_cnt * 4));
+    cuda::launch_quantize_q8_1(dx, dxq, n_embd, TMAX, 0);
+
+    auto make_w = [&](QuantType qt, int M, int K, uint32_t seed) {
+        PackedWeight pw;
+        pw.type = qt; pw.K = K; pw.M = M; pw.E = n_expert;
+        pw.qs_row_bytes = qt == QuantType::SOA_NVFP4 ? align_up(K / 2, 16) : align_up(K, 16);
+        pw.d_row_bytes = qt == QuantType::SOA_NVFP4 ? align_up(K / 16, 4) : align_up(K / 32 * 2, 4);
+        pw.qs_slice_bytes = pw.qs_row_bytes * M;
+        pw.d_slice_bytes = pw.d_row_bytes * M;
+        pw.expert_scales = desc;
+        const size_t nq = pw.qs_slice_bytes * n_expert, nd = pw.d_slice_bytes * n_expert;
+        CUDA_CHECK(cudaMalloc(&pw.qs, nq));
+        CUDA_CHECK(cudaMalloc(&pw.scales, nd));
+        k_test_hash_bytes<<<1024, 256>>>(static_cast<uint8_t*>(pw.qs), nq, seed, 0, 256);
+        // NVFP4: UE4M3 block scales 0x2C..0x33; Q8_0: fp16 scales 2e-3..6e-3
+        if (qt == QuantType::SOA_NVFP4) k_test_hash_bytes<<<1024, 256>>>(static_cast<uint8_t*>(pw.scales), nd, seed + 1, 0x2C, 8);
+        else k_test_hash_half<<<1024, 256>>>(static_cast<half*>(pw.scales), nd / 2, seed + 1, 2e-3f, 4e-3f);
+        CUDA_CHECK(cudaGetLastError());
+        return pw;
+    };
+
+    const int kTs[] = {2, 3, 4, 5, 7, 8, 9, 13, 16};
+    const char* kPat[] = {"random", "identical", "even-identical"};
+    for (QuantType qt : {QuantType::SOA_NVFP4, QuantType::SOA_Q8_0}) {
+        const PackedWeight gu = make_w(qt, 2 * n_ff, n_embd, 0x1234u + static_cast<uint32_t>(qt));
+        const PackedWeight dn = make_w(qt, n_embd, n_ff, 0x5678u + static_cast<uint32_t>(qt));
+        int cases = 0, bad = 0;
+        for (int T : kTs) {
+            for (int pat = 0; pat < 3; ++pat) {
+                std::vector<int32_t> ids(T * top_k);
+                std::vector<float> tw(T * top_k);
+                std::vector<int32_t> perm(n_expert);
+                auto draw = [&](int t) {
+                    std::iota(perm.begin(), perm.end(), 0);
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    std::copy(perm.begin(), perm.begin() + top_k, ids.begin() + t * top_k);
+                };
+                for (int t = 0; t < T; ++t) {
+                    const bool shared = pat == 1 ? t > 0 : (pat == 2 && t % 2 == 0 && t > 0);
+                    if (shared) std::copy(ids.begin(), ids.begin() + top_k, ids.begin() + t * top_k);
+                    else draw(t);
+                }
+                for (auto& v : tw) v = 0.175f + 0.125f * dist(rng);
+                CUDA_CHECK(cudaMemcpy(dids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dtw, tw.data(), tw.size() * 4, cudaMemcpyHostToDevice));
+                const size_t rows = static_cast<size_t>(T) * n_embd;
+                auto fetch = [&](std::vector<float>& o, std::vector<float>& s, std::vector<float>& h) {
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    o.resize(rows); s.resize(hst0.size()); h.resize(rows);
+                    CUDA_CHECK(cudaMemcpy(o.data(), dout, rows * 4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(s.data(), dst, s.size() * 4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(h.data(), dhist, rows * 4, cudaMemcpyDeviceToHost));
+                };
+                // reference: one token per launch, the conv state carried from token to token
+                CUDA_CHECK(cudaMemcpy(dst, hst0.data(), hst0.size() * 4, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemset(dout, 0, rows * 4));
+                CUDA_CHECK(cudaMemset(dhist, 0, rows * 4));
+                for (int t = 0; t < T; ++t) {
+                    cuda::launch_moe_ffn_decode_tokens(gu, dn, dxq + t * nb_in, dids + t * top_k, dtw + t * top_k, dcw, dst,
+                                                       dinp + t * n_embd, dout + t * n_embd, dmq, dexp, dcnt, n_embd, n_ff,
+                                                       top_k, 1, n_conv, beta, lbeta, 0, dhist + t * n_embd, nullptr);
+                }
+                std::vector<float> o_ref, s_ref, h_ref;
+                fetch(o_ref, s_ref, h_ref);
+
+                bool ok = true;
+                for (int rep = 0; rep < 2; ++rep) {  // back to back: the second launch runs on re-armed tickets
+                    CUDA_CHECK(cudaMemcpy(dst, hst0.data(), hst0.size() * 4, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemset(dout, 0xFF, rows * 4));
+                    CUDA_CHECK(cudaMemset(dhist, 0xFF, rows * 4));
+                    CUDA_CHECK(cudaMemset(dtable, 0xFF, cuda::moe_route_table_ints() * sizeof(int32_t)));
+                    cuda::launch_moe_ffn_decode_tokens(gu, dn, dxq, dids, dtw, dcw, dst, dinp, dout, dmq, dexp, dcnt,
+                                                       n_embd, n_ff, top_k, T, n_conv, beta, lbeta, 0, dhist, dtable,
+                                                       nullptr, 0, n_expert);
+                    std::vector<float> o, s, h;
+                    fetch(o, s, h);
+                    ok &= std::memcmp(o.data(), o_ref.data(), rows * 4) == 0 &&
+                          std::memcmp(s.data(), s_ref.data(), s.size() * 4) == 0 &&
+                          std::memcmp(h.data(), h_ref.data(), rows * 4) == 0;
+                }
+                const int G = T == 2 ? 2 : 4;
+                std::vector<int> cnt(n_expert, 0);
+                for (int32_t e : ids) ++cnt[e];
+                int want_entries = 0;
+                for (int c : cnt) want_entries += (c + G - 1) / G;
+                int n_entries = -1;
+                CUDA_CHECK(cudaMemcpy(&n_entries, dtable, 4, cudaMemcpyDeviceToHost));
+                ok &= n_entries == want_entries;
+                // packed-prefill shape: no conv state, only the reduced rows go to hist
+                CUDA_CHECK(cudaMemset(dhist, 0xFF, rows * 4));
+                cuda::launch_moe_ffn_decode_tokens(gu, dn, dxq, dids, dtw, dcw, nullptr, dinp, dout, dmq, dexp, dcnt,
+                                                   n_embd, n_ff, top_k, T, n_conv, beta, lbeta, 0, dhist, dtable,
+                                                   nullptr, 0, n_expert);
+                std::vector<float> o, s, h;
+                fetch(o, s, h);
+                ok &= std::memcmp(h.data(), h_ref.data(), rows * 4) == 0;
+                ++cases;
+                if (!ok) {
+                    ++bad;
+                    printf("  [moe_verify_groups %s T=%d %s] entries=%d want=%d out_diff=%.3e MISMATCH\n",
+                           qt == QuantType::SOA_NVFP4 ? "nvfp4" : "q8_0", T, kPat[pat], n_entries, want_entries,
+                           max_abs_diff(o_ref, o));
+                }
+            }
+        }
+        printf("[Test MoE single-sequence groups (G=2/4) vs per-token launches %s, T=2..16 x 3 routings] %d/%d bitwise "
+               "(dst, conv state, hist, entries, re-arm, packed) %s\n",
+               qt == QuantType::SOA_NVFP4 ? "SOA_NVFP4" : "SOA_Q8_0", cases - bad, cases, pass_fail(bad == 0));
+        for (void* p : {gu.qs, gu.scales, dn.qs, dn.scales}) cudaFree(p);
+    }
+    for (void* p : std::initializer_list<void*>{dx, dinp, dcw, desc, dst, dout, dhist, dtw, dexp, dids, dtable, dxq, dmq, dcnt}) cudaFree(p);
 }
 
 // 4b. Stage 3A: token-parallel prefill conv kernels vs the sequential (<= 16 token) kernels run in chunks,
@@ -3321,6 +3489,103 @@ static void test_verify_tokens_logits(const RealModel& m, InklingEngine& eng) {
         am &= static_cast<int32_t>(std::max_element(rows.begin() + b * nv, rows.begin() + (b + 1) * nv) - (rows.begin() + b * nv)) == a1[b];
     }
     printf("[Test verify_tokens_logits] argmax_match=%d row0_vs_decode=%.3e %s\n", (int)am, e, pass_fail(am && e == 0.0f));
+
+    // Every row of a B = 2..8 verify == the decode at that position, on a greedy chain (all accepted) and on one
+    // rejected half way, and after accept_verified(n_keep) for n_keep in {1, B/2, B} the next decode continues bit
+    // for bit. Graphed slot 0, eager (CUDA Graph off), paged slot 0 and paged slot 1 of a two-slot engine.
+    const std::vector<int32_t> prompt(toks.begin(), toks.begin() + std::min<size_t>(toks.size(), 256));
+    auto sweep = [&](InklingEngine& en, int slot, const char* name) {
+        auto start = [&](std::vector<float>* lg) {
+            if (slot == 0) { en.reset(); en.prefill(prompt, lg); }
+            else { en.reset_slot(slot); en.prefill_slot(slot, prompt, lg); }
+        };
+        // Slot 0 decodes with decode_step; other slots with a one-row decode_batch (same per-token arithmetic).
+        auto step = [&](int32_t t, std::vector<float>& lg) {
+            if (slot == 0) { en.decode_step(t, SamplerParams{}, &lg); return; }
+            std::vector<int32_t> out;
+            const std::vector<bool> want{true};
+            std::vector<std::vector<float>> lgs;
+            en.decode_batch({slot}, {t}, {SamplerParams{}}, out, &want, &lgs);
+            lg = std::move(lgs[0]);
+        };
+        std::vector<float> lg;
+        start(&lg);
+        std::vector<int32_t> greedy{static_cast<int32_t>(argmax(lg))};
+        for (int i = 0; i < 8; ++i) {
+            step(greedy.back(), lg);
+            greedy.push_back(static_cast<int32_t>(argmax(lg)));
+        }
+        int checked = 0, bad = 0, shape_bad = 0;
+        float worst = 0.0f;
+        for (int B = 2; B <= 8; ++B) {
+            for (int kind = 0; kind < 2; ++kind) {
+                const int m = kind == 0 ? B : B / 2;  // leading greedy tokens; the rest are rejected
+                std::vector<int32_t> blk(greedy.begin(), greedy.begin() + m);
+                for (int j = m; j < B; ++j) blk.push_back(1000 + 37 * j);
+                std::vector<std::vector<float>> ref(B);
+                start(nullptr);
+                for (int b = 0; b < B; ++b) step(blk[b], ref[b]);
+                std::vector<int> keeps{1};
+                if (B / 2 > 1) keeps.push_back(B / 2);
+                keeps.push_back(B);
+                for (int n_keep : keeps) {
+                    std::vector<float> rows;
+                    start(nullptr);
+                    const auto am_v = slot == 0 ? en.verify_tokens_logits(blk, rows) : en.verify_tokens_logits_slot(slot, blk, rows);
+                    for (int b = 0; b < B; ++b) {
+                        const std::vector<float> row(rows.begin() + b * nv, rows.begin() + (b + 1) * nv);
+                        const float d = max_abs_diff(row, ref[b]);
+                        worst = std::max(worst, d);
+                        bad += d != 0.0f;
+                        shape_bad += am_v[b] != static_cast<int32_t>(argmax(ref[b]));
+                    }
+                    // the chain really is accepted up to row m - 1 and rejected at row m (if any)
+                    for (int b = 0; b + 1 < B && b + 1 <= m; ++b) shape_bad += (am_v[b] == blk[b + 1]) != (b + 1 < m);
+                    if (slot == 0) en.accept_verified(n_keep); else en.accept_verified_slot(slot, n_keep);
+                    const int32_t x = am_v[n_keep - 1];
+                    std::vector<float> nxt, nxt_ref, tmp;
+                    step(x, nxt);
+                    start(nullptr);
+                    for (int b = 0; b < n_keep; ++b) step(blk[b], tmp);
+                    step(x, nxt_ref);
+                    const float d = max_abs_diff(nxt, nxt_ref);
+                    worst = std::max(worst, d);
+                    bad += d != 0.0f;
+                    ++checked;
+                }
+            }
+        }
+        printf("[Test verify_tokens_logits B=2..8 vs sequential decode %s] %d verify+accept cases, all rows + next "
+               "decode max_abs=%.3e mismatched=%d accept-shape errors=%d %s\n",
+               name, checked, worst, bad, shape_bad, pass_fail(bad == 0 && shape_bad == 0 && checked > 0));
+    };
+    sweep(eng, 0, "graphed slot 0");
+    {
+        EngineOptions eo;
+        eo.max_context = 1024;
+        eo.use_cuda_graph = false;
+        InklingEngine en(m.mw, eo);
+        sweep(en, 0, "graph off");
+    }
+    {
+        EngineOptions eo;
+        eo.max_context = 1024;
+        eo.paged_kv = true;
+        eo.kv_pool_mb = 512;
+        InklingEngine en(m.mw, eo);
+        sweep(en, 0, "paged slot 0");
+    }
+    {
+        EngineOptions eo;
+        eo.max_context = 1024;
+        eo.max_batch = 2;
+        eo.paged_kv = true;
+        eo.kv_pool_mb = 512;
+        eo.enable_speculative = true;
+        InklingEngine en(m.mw, eo);
+        sweep(en, 1, "paged slot 1 of 2");
+    }
+    eng.reset();
 }
 
 // (c) DSpark CUDA Graph ON vs OFF: identical drafted tokens / candidates (greedy and sampled)
@@ -5050,6 +5315,7 @@ static const TestCase kTests[] = {
      [](RealModelFixture&) { Seeded s; test_gqa_shared_fused_attention(s.rng, s.dist); }, false},
     {"tiled_prefill_attention", [](RealModelFixture&) { test_tiled_prefill_attention(); }, false},
     {"fused_moe", [](RealModelFixture&) { Seeded s; test_fused_moe(s.rng, s.dist); }, false},
+    {"moe_verify_groups", [](RealModelFixture&) { test_moe_verify_groups(); }, false},
     {"prefill_conv_kernels", [](RealModelFixture&) { Seeded s; test_prefill_conv_kernels(s.rng, s.dist); }, false},
     {"loop_controller_kernels",
      [](RealModelFixture&) { Seeded s; test_loop_controller_kernels(s.rng, s.dist); }, false},
