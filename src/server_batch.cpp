@@ -10,7 +10,7 @@ namespace inkling {
 
 BatchScheduler::BatchScheduler(InklingEngine& engine, const InklingTokenizer& tok, int prefix_slots,
                                InklingVision* vision, VisionEmbedCache* vcache,
-                               ServerMetrics* metrics, DSparkDraft* draft)
+                               ServerMetrics* metrics, DraftModel* draft)
     : engine_(engine), tok_(tok), cache_(prefix_slots, metrics), vision_(vision), vcache_(vcache),
       metrics_(metrics), draft_(draft), paged_(engine.is_paged_kv()), slot_free_(engine.max_batch(), true),
       slot_held_(engine.max_batch(), false) {
@@ -184,7 +184,8 @@ void BatchScheduler::admit(const JobPtr& j) {
         so.is_special = [this](int32_t t) { return tok_.is_special(t); };
         so.top_logprobs = j->gp.logprobs ? j->gp.top_logprobs : -1;
         so.timing_independent = j->gp.seeded;
-        j->spec = std::make_unique<SpecSession>(engine_, *draft_, j->slot, sp, so);
+        j->provider = std::make_unique<ModelProvider>(*draft_);
+        j->spec = std::make_unique<SpecSession>(engine_, *j->provider, j->slot, sp, so);
     }
     std::vector<float> whole_logits; // restored the whole prompt: its first-token logits
     if (paged_) {

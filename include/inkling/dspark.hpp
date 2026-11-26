@@ -1,5 +1,6 @@
 #pragma once
 
+#include "draft_provider.hpp"
 #include "engine.hpp"
 #include "gguf.hpp"
 #include "logprobs.hpp"
@@ -53,16 +54,6 @@ struct DSparkOptions {
                               // falls back (the fallback reads wall-clock rates; 0 keeps timing out of the token stream)
 };
 
-// Draft output for one block: tokens[i] (argmax, or a sample from q_i when temperature > 0), conf[i] = max q_i,
-// and q_i as K (id, prob) pairs (ids score-descending; probs sum to 1 over the kept candidates).
-struct DraftBlock {
-    std::vector<int32_t> tokens;
-    std::vector<float> conf;
-    int K = 0;
-    std::vector<int32_t> cand_ids; // [D][K]
-    std::vector<float> cand_q;     // [D][K]
-};
-
 struct DSparkStats {
     int64_t steps = 0;        // drafting steps (one verify each)
     int64_t decode_steps = 0; // plain decode steps (adaptive fallback / no confident draft)
@@ -75,36 +66,41 @@ struct DSparkStats {
     double decode_ms = 0.0;
 };
 
-class DSparkDraft {
+class DSparkDraft : public DraftModel {
 public:
     DSparkDraft(const std::string& path, InklingEngine& target, const DSparkOptions& opts = {});
-    ~DSparkDraft();
+    ~DSparkDraft() override;
     DSparkDraft(const DSparkDraft&) = delete;
     DSparkDraft& operator=(const DSparkDraft&) = delete;
 
     int block_size() const { return block_size_; }
     const std::vector<int>& target_layers() const { return target_layers_; }
-    std::string summary() const;
+    std::string summary() const override;
+    int max_draft() const override { return opts_.max_draft; }
+    bool adaptive() const override { return opts_.adaptive; }
+    float conf_threshold() const override { return opts_.conf_threshold; }
+    int probe_interval() const override { return opts_.probe_interval; }
 
     // Inject the target's features of rows [row0, row0 + n) of its last forward (positions pos0..pos0+n-1)
     // into the draft's context K/V cache.
-    void inject(int pos0, int row0, int n);
+    void inject(int pos0, int row0, int n) override;
 
     // Draft opts.max_draft tokens following `anchor` at position `anchor_pos` (context = positions < anchor_pos
     // must have been injected). sp == nullptr or temperature <= 0: greedy.
-    const DraftBlock& draft_block(int32_t anchor, int anchor_pos, const SamplerParams* sp = nullptr, uint64_t seed = 0);
+    const DraftBlock& draft_block(int32_t anchor, int anchor_pos, const SamplerParams* sp = nullptr,
+                                  uint64_t seed = 0) override;
     std::vector<int32_t> draft(int32_t anchor, int anchor_pos) { return draft_block(anchor, anchor_pos).tokens; }
 
     void set_options(const DSparkOptions& o);
     // Context K/V of positions [0, L) and the extra feature, for engine prefix checkpoints. Drafting only writes
     // positions >= its anchor, so [0, L) stays valid after decoding past L; the extra feature does not, so a later
     // capture passes the one saved by extra_feature() at L.
-    void capture_context(int L, PinnedBytes& out, const std::vector<float>* extra = nullptr);
-    std::vector<float> extra_feature();
-    void restore_context(int L, const PinnedBytes& in);
+    void capture_context(int L, PinnedBytes& out, const std::vector<float>* extra = nullptr) override;
+    std::vector<float> extra_feature() override;
+    void restore_context(int L, const PinnedBytes& in) override;
     // Zeroes the extra feature (joint_extra == 0): a request that restores its whole prompt injects nothing, so the
     // value left by an earlier request must not reach its first draft.
-    void clear_extra();
+    void clear_extra() override;
     const DSparkOptions& options() const { return opts_; }
 
 private:
@@ -206,7 +202,9 @@ private:
 // emits first_tok, then tokens from draft/verify steps until emit() returns false, max_new tokens were emitted
 // or the context is full. temperature <= 0 is greedy and matches decode_step token for token; temperature > 0
 // uses exact speculative rejection sampling against the target distribution (sampling.hpp).
-DSparkStats speculative_generate(InklingEngine& engine, DSparkDraft& draft, int32_t first_tok, int max_new,
+DSparkStats speculative_generate(InklingEngine& engine, DraftProvider& provider, int32_t first_tok, int max_new,
+                                 const SamplerParams& sp, const std::function<bool(int32_t)>& emit);
+DSparkStats speculative_generate(InklingEngine& engine, DraftModel& draft, int32_t first_tok, int max_new,
                                  const SamplerParams& sp, const std::function<bool(int32_t)>& emit);
 
 // Host row processing for speculative_generate (implemented by the server around its TokenPolicy, so this header
@@ -240,17 +238,22 @@ struct SpecOptions {
 // processed exactly as the plain decode loop processes its row (server_generator.cpp Generator::decode_plain), so
 // greedy output still matches the plain loop token for token and sampling stays exact rejection sampling against the
 // processed target distribution.
-DSparkStats speculative_generate(InklingEngine& engine, DSparkDraft& draft, int32_t first_tok, int max_new,
+DSparkStats speculative_generate(InklingEngine& engine, DraftProvider& provider, int32_t first_tok, int max_new,
+                                 const SamplerParams& sp, const SpecOptions& opts,
+                                 const std::function<bool(int32_t, const TokenLogprob*)>& emit);
+DSparkStats speculative_generate(InklingEngine& engine, DraftModel& draft, int32_t first_tok, int max_new,
                                  const SamplerParams& sp, const SpecOptions& opts,
                                  const std::function<bool(int32_t, const TokenLogprob*)>& emit);
 
 // One sequence's speculative decoding, one step at a time: the body of speculative_generate, so a continuous
 // batching scheduler can run it on one slot while that slot decodes alone and fall back to batched decode when
 // others join. Holds the adaptive gate, the RNG / seed schedule and the host penalty counts of the sequence.
-// The draft's context must cover the slot's positions [0, slot_pos) when step() runs.
+// The provider must have observed the slot's positions [0, slot_pos) when step() runs.
 class SpecSession {
 public:
-    SpecSession(InklingEngine& engine, DSparkDraft& draft, int slot, const SamplerParams& sp, const SpecOptions& opts);
+    SpecSession(InklingEngine& engine, DraftProvider& provider, int slot, const SamplerParams& sp, const SpecOptions& opts);
+    // Drafts with the model through a ModelProvider the session owns.
+    SpecSession(InklingEngine& engine, DraftModel& draft, int slot, const SamplerParams& sp, const SpecOptions& opts);
 
     // Counts a token the sequence emitted for the penalties (engine slot counts and host counts) or commits it to
     // the policy's state. Every committed token goes through here exactly once, including ones emitted by a
@@ -267,8 +270,13 @@ public:
     int slot() const { return slot_; }
 
 private:
+    // provider: the one to use; nullptr uses owned.
+    SpecSession(InklingEngine& engine, std::unique_ptr<DraftProvider> owned, DraftProvider* provider, int slot,
+                const SamplerParams& sp, const SpecOptions& opts);
+
     InklingEngine& eng_;
-    DSparkDraft& dsp_;
+    std::unique_ptr<DraftProvider> owned_; // set by the DraftModel constructor; declared before provider_
+    DraftProvider& provider_;
     int slot_;
     SamplerParams sp_, dec_sp_;
     SpecOptions opts_;
@@ -288,6 +296,7 @@ private:
     std::vector<float> logits_, work_, scratch_;
     std::vector<int32_t> out_tok_;
     std::vector<TokenLogprob> out_lp_;
+    DraftBlock prop_; // reused across steps so proposing does not allocate once its capacity is reached
     int32_t decode_row(int32_t anchor, const SamplerParams& s, std::vector<float>* row);
 };
 

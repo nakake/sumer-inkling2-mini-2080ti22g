@@ -14,7 +14,7 @@ namespace inkling {
 
 class Generator {
 public:
-    Generator(InklingEngine& engine, const InklingTokenizer& tok, DSparkDraft* draft, int prefix_slots,
+    Generator(InklingEngine& engine, const InklingTokenizer& tok, DraftModel* draft, int prefix_slots,
               InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr, ServerMetrics* metrics = nullptr)
         : engine_(engine), tok_(tok), draft_(draft), cache_(prefix_slots, metrics),
           vision_(vision), vcache_(vcache) {}
@@ -75,7 +75,7 @@ private:
 
     InklingEngine& engine_;
     const InklingTokenizer& tok_;
-    DSparkDraft* draft_ = nullptr;
+    DraftModel* draft_ = nullptr;
     PrefixCheckpointCache cache_;
     InklingVision* vision_ = nullptr;
     VisionEmbedCache* vcache_ = nullptr;

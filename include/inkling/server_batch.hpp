@@ -34,7 +34,7 @@ public:
     // request is the only one decoding (nothing queued or prefilling), it decodes speculatively.
     BatchScheduler(InklingEngine& engine, const InklingTokenizer& tok, int prefix_slots,
                    InklingVision* vision = nullptr, VisionEmbedCache* vcache = nullptr,
-                   ServerMetrics* metrics = nullptr, DSparkDraft* draft = nullptr);
+                   ServerMetrics* metrics = nullptr, DraftModel* draft = nullptr);
     ~BatchScheduler();
 
     int max_batch() const { return engine_.max_batch(); }
@@ -70,6 +70,7 @@ private:
         std::vector<int> keep_lens; // prompt prefixes to checkpoint once prefilled, increasing
         // With a draft: speculative state (adaptive gate, RNG, penalty counts), used while the job decodes alone.
         std::unique_ptr<PolicyRows> policy_rows;
+        std::unique_ptr<DraftProvider> provider; // spec holds a reference: declared first so spec is destroyed first
         std::unique_ptr<SpecSession> spec;
         std::chrono::steady_clock::time_point t_submit, t_admit, t_first;
         // shared with the connection thread (mu)
@@ -176,7 +177,7 @@ private:
     InklingVision* vision_ = nullptr;
     VisionEmbedCache* vcache_ = nullptr;
     ServerMetrics* metrics_ = nullptr;
-    DSparkDraft* draft_ = nullptr;
+    DraftModel* draft_ = nullptr;
     int draft_slot_ = -1;             // worker thread only: the slot whose positions [0, draft_pos_) the draft holds
     int draft_pos_ = 0;
     std::vector<int32_t> draft_hist_; // worker thread only: tokens of the draft cache's valid rows

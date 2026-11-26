@@ -650,8 +650,17 @@ void SpecSession::Rate::add(double tokens, double ms) {
     ++n;
 }
 
-SpecSession::SpecSession(InklingEngine& eng, DSparkDraft& dsp, int slot, const SamplerParams& sp, const SpecOptions& opts)
-    : eng_(eng), dsp_(dsp), slot_(slot), sp_(sp), dec_sp_(sp), opts_(opts),
+SpecSession::SpecSession(InklingEngine& eng, DraftProvider& provider, int slot, const SamplerParams& sp,
+                         const SpecOptions& opts)
+    : SpecSession(eng, nullptr, &provider, slot, sp, opts) {}
+
+SpecSession::SpecSession(InklingEngine& eng, DraftModel& draft, int slot, const SamplerParams& sp, const SpecOptions& opts)
+    : SpecSession(eng, std::make_unique<ModelProvider>(draft), nullptr, slot, sp, opts) {}
+
+SpecSession::SpecSession(InklingEngine& eng, std::unique_ptr<DraftProvider> owned, DraftProvider* provider, int slot,
+                         const SamplerParams& sp, const SpecOptions& opts)
+    : eng_(eng), owned_(std::move(owned)), provider_(provider ? *provider : *owned_), slot_(slot), sp_(sp),
+      dec_sp_(sp), opts_(opts),
       rng_(sp.seed ^ 0x2545F4914F6CDD1DULL), probe_left_(kProbeSteps) {
     if (slot < 0 || slot >= eng.max_batch()) throw std::runtime_error("SpecSession: slot out of range");
     if (eng.max_batch() == 1 && slot != 0) throw std::runtime_error("SpecSession: single-sequence engine has only slot 0");
@@ -698,7 +707,7 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
                        bool& go) {
     using clk = std::chrono::steady_clock;
     auto ms_since = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    const DSparkOptions& o = dsp_.options();
+    const bool adaptive = provider_.adaptive_gate();
     const int p = eng_.slot_pos(slot_);
     const int room = eng_.max_context() - p; // rows the target can still take
     go = true;
@@ -722,26 +731,20 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
     };
 
     bool drafting = room >= 2 && remaining >= 2;
-    if (drafting && o.adaptive && off_left_ > 0) {
+    if (drafting && adaptive && off_left_ > 0) {
         if (--off_left_ == 0) probe_left_ = kProbeSteps;
         drafting = false;
     }
     const auto t0 = clk::now();
     int d_eff = 0;
-    const DraftBlock* blk = nullptr;
     if (drafting) {
-        blk = &dsp_.draft_block(anchor, p, greedy_ ? nullptr : &sp_, rng_());
-        d_eff = static_cast<int>(blk->tokens.size());
-        if (o.adaptive) {
-            double c = 1.0;
-            d_eff = 0;
-            for (float ci : blk->conf) {
-                c *= ci;
-                if (c < o.conf_threshold) break;
-                ++d_eff;
-            }
+        // Drawn whether or not the provider proposes, so the RNG stream does not depend on the proposal.
+        const uint64_t draw_seed = rng_();
+        // drafting implies remaining >= 2 and room >= 2, so max_d >= 1
+        const int max_d = std::min(remaining - 1, room - 1);
+        if (provider_.propose(anchor, p, max_d, greedy_ ? nullptr : &sp_, draw_seed, prop_)) {
+            d_eff = std::min(static_cast<int>(prop_.tokens.size()), max_d);
         }
-        d_eff = std::min({d_eff, remaining - 1, room - 1});
         // Paged: verify only as many rows as the pool can map now (the plain row always fits, checked above).
         while (paged && d_eff > 0 && !eng_.paged_can_allocate(eng_.paged_need_to_reach(slot_, p + 1 + d_eff))) --d_eff;
     }
@@ -765,7 +768,7 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
             if (!pol) commit(next);
             if (want_lp_) lp = compute_token_logprob(work_, next, opts_.top_logprobs);
         }
-        dsp_.inject(p, 0, 1);
+        provider_.observe(p, 0, &anchor, 1); // row 0 holds the features of anchor, the token just forwarded
         const auto t2 = clk::now();
         st_.decode_ms += ms_since(t1, t2);
         ++st_.decode_steps;
@@ -776,13 +779,14 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
     } else {
         std::vector<int32_t> block(1 + d_eff);
         block[0] = anchor;
-        std::copy(blk->tokens.begin(), blk->tokens.begin() + d_eff, block.begin() + 1);
+        std::copy(prop_.tokens.begin(), prop_.tokens.begin() + d_eff, block.begin() + 1);
         std::vector<SparseDist> q;
         if (!greedy_) {
+            const int K = prop_.K;
             q.resize(d_eff);
             for (int i = 0; i < d_eff; ++i) {
-                q[i].ids.assign(blk->cand_ids.begin() + i * blk->K, blk->cand_ids.begin() + (i + 1) * blk->K);
-                q[i].probs.assign(blk->cand_q.begin() + i * blk->K, blk->cand_q.begin() + (i + 1) * blk->K);
+                q[i].ids.assign(prop_.cand_ids.begin() + i * K, prop_.cand_ids.begin() + (i + 1) * K);
+                q[i].probs.assign(prop_.cand_q.begin() + i * K, prop_.cand_q.begin() + (i + 1) * K);
             }
         }
         int n = 0;
@@ -846,7 +850,8 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
             }
         }
         eng_.accept_verified_slot(slot_, n + 1);
-        dsp_.inject(p, 0, n + 1);
+        provider_.observe(p, 0, block.data(), n + 1);
+        provider_.feedback(d_eff, n);
         const auto t2 = clk::now();
         st_.verify_ms += ms_since(t1, t2);
         ++st_.steps;
@@ -860,24 +865,37 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
     }
     // Drafting is clearly not paying for itself on this span: decode plainly and probe again later.
     if (drafting && probe_left_ > 0) --probe_left_;
-    if (o.adaptive && drafting && probe_left_ == 0 && rate_dec_.n > 0 && rate_spec_.n > 0 &&
+    if (adaptive && drafting && probe_left_ == 0 && rate_dec_.n > 0 && rate_spec_.n > 0 &&
         rate_spec_.rate < kGateMargin * rate_dec_.rate) {
-        off_left_ = opts_.timing_independent ? 0 : o.probe_interval;
+        off_left_ = opts_.timing_independent ? 0 : provider_.probe_interval();
     }
     ++step_;
     return true;
 }
 
-DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t first_tok, int max_new,
+DSparkStats speculative_generate(InklingEngine& eng, DraftProvider& provider, int32_t first_tok, int max_new,
                                  const SamplerParams& sp, const std::function<bool(int32_t)>& emit) {
-    return speculative_generate(eng, dsp, first_tok, max_new, sp, SpecOptions{},
+    return speculative_generate(eng, provider, first_tok, max_new, sp, SpecOptions{},
                                 [&](int32_t t, const TokenLogprob*) { return emit(t); });
 }
 
-DSparkStats speculative_generate(InklingEngine& eng, DSparkDraft& dsp, int32_t first_tok, int max_new,
+DSparkStats speculative_generate(InklingEngine& eng, DraftModel& draft, int32_t first_tok, int max_new,
+                                 const SamplerParams& sp, const std::function<bool(int32_t)>& emit) {
+    ModelProvider mp(draft);
+    return speculative_generate(eng, mp, first_tok, max_new, sp, emit);
+}
+
+DSparkStats speculative_generate(InklingEngine& eng, DraftModel& draft, int32_t first_tok, int max_new,
                                  const SamplerParams& sp, const SpecOptions& opts,
                                  const std::function<bool(int32_t, const TokenLogprob*)>& emit) {
-    SpecSession ss(eng, dsp, 0, sp, opts);
+    ModelProvider mp(draft);
+    return speculative_generate(eng, mp, first_tok, max_new, sp, opts, emit);
+}
+
+DSparkStats speculative_generate(InklingEngine& eng, DraftProvider& provider, int32_t first_tok, int max_new,
+                                 const SamplerParams& sp, const SpecOptions& opts,
+                                 const std::function<bool(int32_t, const TokenLogprob*)>& emit) {
+    SpecSession ss(eng, provider, 0, sp, opts);
     int64_t emitted = 0;
     auto put = [&](int32_t t, const TokenLogprob* lp) {
         ++emitted;

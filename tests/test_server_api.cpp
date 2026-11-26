@@ -3,6 +3,7 @@
 // request validation (non-finite numbers, JSON string edge cases) and HTTP body framing.
 // No GPU use. The tokenizer-backed tests need the model GGUF (argv[1], else tests/test_paths.hpp); without it they SKIP.
 
+#include "inkling/draft_provider.hpp"
 #include "inkling/gguf.hpp"
 #include "inkling/image_decode.hpp"
 #include "inkling/json.hpp"
@@ -1204,6 +1205,94 @@ void test_speculative_accept_boundary() {
         check(r == ref, "accepted: one uniform draw");
     }
 }
+
+// ---- Step 4: DraftProvider / ModelProvider (keep this section last) ----
+
+struct MockDraftModel final : DraftModel {
+    DraftBlock blk;
+    bool adapt = true;
+    float thr = 0.45f;
+    int last_pos0 = -1, last_row0 = -1, last_n = -1, last_anchor = -1, last_anchor_pos = -1;
+    uint64_t last_seed = 0;
+    const SamplerParams* last_sp = nullptr;
+    int max_draft() const override { return static_cast<int>(blk.tokens.size()); }
+    bool adaptive() const override { return adapt; }
+    float conf_threshold() const override { return thr; }
+    int probe_interval() const override { return 8; }
+    std::string summary() const override { return "mock"; }
+    void inject(int pos0, int row0, int n) override { last_pos0 = pos0, last_row0 = row0, last_n = n; }
+    const DraftBlock& draft_block(int32_t anchor, int anchor_pos, const SamplerParams* sp, uint64_t seed) override {
+        last_anchor = anchor, last_anchor_pos = anchor_pos, last_sp = sp, last_seed = seed;
+        return blk;
+    }
+    void capture_context(int, PinnedBytes&, const std::vector<float>*) override {}
+    std::vector<float> extra_feature() override { return {}; }
+    void restore_context(int, const PinnedBytes&) override {}
+};
+
+// The confidence cut moved from SpecSession::step into ModelProvider::propose: double product, float threshold,
+// keep slot i while the product is >= threshold, then the max_d clamp.
+void test_model_provider() {
+    std::printf("[draft provider: ModelProvider]\n");
+    MockDraftModel m;
+    ModelProvider mp(m);
+    const int K = 2;
+    m.blk.K = K;
+    m.blk.tokens = {11, 12, 13};
+    m.blk.cand_ids = {11, 1, 12, 2, 13, 3};
+    m.blk.cand_q = {0.9f, 0.1f, 0.5f, 0.5f, 0.8f, 0.2f};
+    auto cut = [&](std::vector<float> conf, int max_d, DraftBlock& out) {
+        m.blk.conf = std::move(conf);
+        return mp.propose(7, 5, max_d, nullptr, 0, out);
+    };
+    auto ref_cut = [](const std::vector<float>& conf, float thr) {
+        double c = 1.0;
+        int d = 0;
+        for (float ci : conf) {
+            c *= ci;
+            if (c < thr) break;
+            ++d;
+        }
+        return d;
+    };
+
+    DraftBlock out;
+    // double(0.9f) * double(0.5f) is exactly double(0.45f), so slot 1 stays (not < threshold); * 0.8 cuts slot 2.
+    const bool ok = cut({0.9f, 0.5f, 0.8f}, 3, out);
+    check(ok && out.tokens == std::vector<int32_t>{11, 12} && ref_cut(m.blk.conf, m.thr) == 2,
+          "provider: {0.9, 0.5, 0.8} at 0.45 keeps 2, as the double-product loop does");
+    check(cut({0.9f, 0.49f, 0.8f}, 3, out) && out.tokens == std::vector<int32_t>{11}, "provider: {0.9, 0.49, 0.8} keeps 1");
+    check(out.K == K && out.cand_ids == std::vector<int32_t>{11, 1} && out.cand_q == std::vector<float>{0.9f, 0.1f} &&
+              out.conf == std::vector<float>{0.9f},
+          "provider: cand_ids / cand_q / conf sliced to [d_eff][K]");
+    check(!cut({0.40f, 0.9f, 0.9f}, 3, out) && out.tokens.empty() && out.cand_ids.empty() && out.cand_q.empty() &&
+              out.K == K,
+          "provider: no confident slot returns false with an empty block");
+    check(cut({0.99f, 0.99f, 0.99f}, 1, out) && out.tokens == std::vector<int32_t>{11} && out.cand_ids.size() == 2,
+          "provider: max_d clamps a fully confident block");
+    check(!cut({0.99f, 0.99f, 0.99f}, 0, out), "provider: max_d 0 proposes nothing");
+    check(m.last_anchor == 7 && m.last_anchor_pos == 5, "provider: anchor and position reach draft_block");
+
+    SamplerParams sp;
+    sp.temperature = 0.7f;
+    mp.propose(3, 9, 3, &sp, 0xABCDu, out);
+    check(m.last_sp == &sp && m.last_seed == 0xABCDu, "provider: sampler params and seed reach draft_block");
+
+    m.adapt = false;
+    check(cut({0.01f, 0.01f, 0.01f}, 3, out) && out.tokens == std::vector<int32_t>{11, 12, 13} &&
+              out.cand_ids.size() == static_cast<size_t>(3 * K),
+          "provider: without the adaptive gate conf is ignored");
+    check(cut({0.01f, 0.01f, 0.01f}, 2, out) && out.tokens == std::vector<int32_t>{11, 12},
+          "provider: without the adaptive gate max_d still clamps");
+    check(!mp.adaptive_gate() && mp.probe_interval() == 8 && mp.max_draft() == 3,
+          "provider: gate, probe interval and max_draft come from the model");
+    m.adapt = true;
+    check(mp.adaptive_gate(), "provider: adaptive gate follows the model");
+
+    const int32_t toks[3] = {4, 5, 6};
+    mp.observe(10, 2, toks, 3);
+    check(m.last_pos0 == 10 && m.last_row0 == 2 && m.last_n == 3, "provider: observe forwards to inject(pos0, row0, n)");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1280,6 +1369,8 @@ int main(int argc, char** argv) {
             check(d3.in_content && !d3.is_fallback_candidate, "token in content channel sets in_content");
         }
     });
+
+    test_model_provider(); // Step 4 section: keep last
 
     std::printf("\ntest_server_api: %d / %d PASS, %d skipped\n", g_pass, g_pass + g_fail, skipped);
     return g_fail == 0 ? 0 : 1;

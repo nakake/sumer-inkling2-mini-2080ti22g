@@ -15,7 +15,7 @@ struct Generator::BusyGuard {
     BusyGuard(Generator& gen, int snap_pos, std::vector<float>* extra) : g(gen) {
         g.busy_.store(true);
         g.engine_.reset();
-        DSparkDraft* d = g.draft_;
+        DraftModel* d = g.draft_;
         g.engine_.set_chunk_callback([&eng = g.engine_, d, snap_pos, extra](int pos0, int n) {
             // prefill chunks feed the draft's context K/V while their target features are resident
             if (d) d->inject(pos0, 0, n);
@@ -185,7 +185,8 @@ void Generator::decode_speculative(int32_t tok, const std::optional<TokenLogprob
     so.first_lp = first_lp ? &*first_lp : nullptr;
     so.timing_independent = gp.seeded;
     // speculative_generate stops when this returns false; finish_reason records why
-    res.spec = speculative_generate(engine_, *draft_, tok, max_new, sp, so, [&](int32_t t, const TokenLogprob* lp) {
+    ModelProvider provider(*draft_);
+    res.spec = speculative_generate(engine_, provider, tok, max_new, sp, so, [&](int32_t t, const TokenLogprob* lp) {
         if (g_stop.load()) {
             res.finish_reason = "abort";
             return false;
