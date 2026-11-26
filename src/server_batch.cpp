@@ -167,7 +167,7 @@ void BatchScheduler::admit(const JobPtr& j) {
     j->t_admit = std::chrono::steady_clock::now();
     if (j->slot == draft_slot_) drop_draft();
     engine_.reset_slot(j->slot);
-    if (draft_) {
+    if (draft_ && may_speculate(j->gp)) {
         SamplerParams sp;
         sp.temperature = j->gp.temperature;
         sp.top_k = j->gp.top_k;
@@ -192,7 +192,7 @@ void BatchScheduler::admit(const JobPtr& j) {
         if (cache_.slots() > 0) {
             // GPU-resident prefix: the matched blocks are mapped into the slot, only the short-conv state moves.
             const auto t0 = std::chrono::steady_clock::now();
-            const int L = engine_.paged_restore_prefix(j->slot, j->pi.tokens, j->pi.image_tags, &whole_logits);
+            const int L = engine_.paged_restore_prefix(j->slot, j->pi.tokens, j->pi.image_tags, &whole_logits, j->gp.seeded);
             if (metrics_) metrics_->record_prefix_cache(L > 0);
             if (L > 0) {
                 std::lock_guard<std::mutex> lk(j->mu);
@@ -200,7 +200,7 @@ void BatchScheduler::admit(const JobPtr& j) {
                 j->restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             }
         }
-    } else if (const PrefixCheckpoint* cp = cache_.find(j->pi)) {
+    } else if (const PrefixCheckpoint* cp = cache_.find(j->pi, j->gp.seeded)) {
         const auto t0 = std::chrono::steady_clock::now();
         engine_.restore_checkpoint_slot(j->slot, *cp);
         if (cp->tokens.size() == j->pi.tokens.size()) whole_logits = cp->logits;
@@ -228,6 +228,13 @@ void BatchScheduler::admit(const JobPtr& j) {
         }
         emit_first(j, whole_logits);
     }
+}
+
+bool BatchScheduler::may_speculate(const GenParams& gp) { return !(gp.seeded && gp.temperature > 0.0f); }
+
+int BatchScheduler::seeded_chunk(const Job& j, int next_cap) const {
+    const int c = engine_.prefill_chunk();
+    return std::min(next_cap, j.cached + ((j.prefilled - j.cached) / c + 1) * c) - j.prefilled;
 }
 
 void BatchScheduler::emit_first(const JobPtr& j, std::vector<float>& lg) {
@@ -264,8 +271,12 @@ int BatchScheduler::prefill_step(int max_tokens) {
         const int L = static_cast<int>(prompt.size());
         // chunks end at every planned checkpoint, where the slot then holds exactly that prefix's state
         const int next_cap = j->keep_lens.empty() ? L : j->keep_lens.front();
-        const int n = std::min(budget, next_cap - j->prefilled);
-        if (n <= 0) continue;
+        const bool seeded = j->gp.seeded;
+        if (seeded && !segs.empty()) continue;
+        // A seeded request prefills alone, in the chunks it gets when nothing else runs (one chunk per step from
+        // where its prompt starts, cut at its checkpoints), whatever the budget left by others.
+        const int n = seeded ? seeded_chunk(*j, next_cap) : std::min(budget, next_cap - j->prefilled);
+        if (n <= 0 || n > budget) continue;
         if (paged_) {
             // Admission reserved the prompt's blocks, but decoders may have grown past their reservations:
             // oldest first, stop at the first chunk that does not fit (it waits for blocks to come back).
@@ -291,6 +302,7 @@ int BatchScheduler::prefill_step(int max_tokens) {
         segs.push_back(sg);
         picked.push_back({j, j->slot, n, is_end, {}});
         budget -= n;
+        if (seeded) break;
     }
     if (segs.empty()) return 0;
     // The draft context follows one slot from its first prompt token: the slot that holds it, else a fresh
@@ -377,7 +389,7 @@ void BatchScheduler::capture_prefix(const Job& j, int slot, int target, std::vec
         // Zero-copy: the entry references the slot's blocks; only the short-conv state is snapshotted.
         try {
             const auto t0 = std::chrono::steady_clock::now();
-            if (engine_.paged_register_prefix(slot, j.pi.tokens, target, j.pi.image_tags, std::move(logits))) {
+            if (engine_.paged_register_prefix(slot, j.pi.tokens, target, j.pi.image_tags, std::move(logits), j.gp.seeded)) {
                 std::fprintf(stderr, "[server] gpu prefix: %d tokens in %.2f ms (slot %d)\n", target,
                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), slot);
             }
@@ -394,6 +406,7 @@ void BatchScheduler::capture_prefix(const Job& j, int slot, int target, std::vec
             if (tag.offset < target) cp.image_tags.push_back(tag);
         }
         cp.logits = std::move(logits);
+        cp.seeded = j.gp.seeded;
         std::fprintf(stderr, "[server] prefix checkpoint: %d tokens, %.1f MB in %.1f ms (slot %d)\n", target,
                      static_cast<double>(cp.bytes()) / (1 << 20),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), slot);
@@ -603,7 +616,7 @@ void BatchScheduler::admit_paged() {
         }
         if (j->cancel.load()) { finish(j, "abort"); continue; }
         const int L = static_cast<int>(j->pi.tokens.size());
-        const int cached = cache_.slots() > 0 ? engine_.paged_match_prefix(j->pi.tokens, j->pi.image_tags) : 0;
+        const int cached = cache_.slots() > 0 ? engine_.paged_match_prefix(j->pi.tokens, j->pi.image_tags, j->gp.seeded) : 0;
         const PagedBlockNeed minimal = engine_.paged_need_fresh(cached, L + 1);
         if (minimal.full > st.full_total || minimal.swa > st.swa_total) {
             finish(j, "abort", "prompt of " + std::to_string(L) + " tokens needs " + std::to_string(minimal.full) +
@@ -617,7 +630,7 @@ void BatchScheduler::admit_paged() {
         for (const JobPtr& a : active_) {
             if (a->slot >= 0) need += engine_.paged_need_to_reach(a->slot, std::max(paged_target(*a), engine_.slot_pos(a->slot)));
         }
-        if (!active_.empty() && !engine_.paged_can_allocate(need, &j->pi.tokens, &j->pi.image_tags)) {
+        if (!active_.empty() && !engine_.paged_can_allocate(need, &j->pi.tokens, &j->pi.image_tags, j->gp.seeded)) {
             // Wait at the head of the queue (FIFO: later requests do not overtake it) until blocks come back.
             // With nothing running, waiting cannot help: it runs, and a prompt that cannot fit fails in prefill.
             std::lock_guard<std::mutex> lk(mu_);

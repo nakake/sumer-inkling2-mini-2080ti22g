@@ -57,6 +57,14 @@ struct ImageSpanTag {
     }
 };
 
+// What the owner of a prefix entry keeps with it and how its state was computed (PagedKVManager::register_prefix).
+struct PrefixMeta {
+    bool has_logits = false; // the next-token logits at the entry's end: a prompt of exactly its tokens restores it
+    // Registered by a seeded request, whose prefills run alone (never packed with other requests') from seeded
+    // entries only; seeded requests restore no other kind, so their tokens never depend on what else was running.
+    bool seeded = false;
+};
+
 // Copy rows [0, n_rows) of physical block src_blk to dst_blk in every layer of one pool.
 struct CowCopyOp {
     bool swa = false;
@@ -216,13 +224,15 @@ public:
     }
 
     // Free blocks plus those only prefix entries hold (evicting every entry frees them). Blocks of the entry
-    // keep_tokens / keep_tags would restore are not counted: the caller is about to pin them.
+    // keep_tokens / keep_tags would restore (with keep_seeded_only, as restore_prefix) are not counted: the caller is
+    // about to pin them.
     bool can_allocate(int full_needed, int swa_needed) const {
         return can_allocate_keeping(full_needed, swa_needed, nullptr, nullptr);
     }
     bool can_allocate_keeping(int full_needed, int swa_needed, const std::vector<int32_t>* keep_tokens,
-                              const std::vector<ImageSpanTag>* keep_tags) const {
-        const Entry* keep = keep_tokens ? match(*keep_tokens, keep_tags ? *keep_tags : no_tags()) : nullptr;
+                              const std::vector<ImageSpanTag>* keep_tags, bool keep_seeded_only = false) const {
+        const Entry* keep =
+            keep_tokens ? match(*keep_tokens, keep_tags ? *keep_tags : no_tags(), keep_seeded_only) : nullptr;
         auto avail = [&](const Pool& p, const std::vector<int>* kept) {
             int n = p.n_free();
             std::vector<uint8_t> pinned;
@@ -362,10 +372,10 @@ public:
     // Lowest SWA block a prefix of L tokens keeps: the next query (position L) reads keys > L - n_swa.
     int swa_first_block(int L) const { return std::max(0, L - cfg_.n_swa) >> kKVBlockShift; }
 
-    // Longest registered prefix of tokens it can restore (prefix_restorable; same tokens, same image spans), without
-    // touching LRU or stats.
-    int match_len(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) const {
-        const Entry* e = match(tokens, tags);
+    // Longest registered prefix of tokens it can restore (prefix_restorable; same tokens, same image spans; with
+    // seeded_only, among PrefixMeta::seeded entries), without touching LRU or stats.
+    int match_len(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags, bool seeded_only = false) const {
+        const Entry* e = match(tokens, tags, seeded_only);
         return e ? static_cast<int>(e->tokens.size()) : 0;
     }
 
@@ -380,14 +390,15 @@ public:
         return false;
     }
 
-    // Maps the longest matching entry into empty slot s (active_ref), counts a hit or miss and moves the entry to
-    // the LRU front. Returns the restored length (0: miss) and the entry id (the engine's short-conv snapshot).
-    int restore_prefix(int s, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags, uint64_t* id_out) {
+    // Maps the longest matching entry (match_len) into empty slot s (active_ref), counts a hit or miss and moves the
+    // entry to the LRU front. Returns the restored length (0: miss) and the entry id (the engine's short-conv snapshot).
+    int restore_prefix(int s, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags, uint64_t* id_out,
+                       bool seeded_only = false) {
         Slot& sl = slot(s);
         if (sl.pos != 0 || sl.full_n != 0 || sl.swa_hi != 0) throw std::logic_error("paged kv: restore needs an empty slot");
         auto it = lru_.end();
         for (auto i = lru_.begin(); i != lru_.end(); ++i) {
-            if (entry_matches(*i, tokens, tags) && (it == lru_.end() || i->tokens.size() > it->tokens.size())) it = i;
+            if (entry_matches(*i, tokens, tags, seeded_only) && (it == lru_.end() || i->tokens.size() > it->tokens.size())) it = i;
         }
         if (it == lru_.end()) {
             ++stats_misses_;
@@ -415,13 +426,12 @@ public:
     // Registers tokens[0, len) of slot s (which must hold at least len positions with the window of position len
     // still mapped) as a prefix entry: cache_ref on its blocks, complete blocks deduplicated against those of other
     // entries by a chained hash of their tokens and image spans. Returns false (nothing changes) if an equal entry
-    // exists or the slot no longer holds the rows; otherwise *id_out names the new entry.
-    // has_logits: the owner keeps the next-token logits at len, so a prompt of exactly len tokens restores the entry
-    // and prefills nothing. Such an entry keeps the slot's own blocks: equal token history does not mean equal bits
+    // exists or the slot no longer holds the rows; otherwise *id_out names the new entry. An entry with
+    // meta.has_logits or meta.seeded keeps the slot's own blocks: equal token history does not mean equal bits
     // (another entry's blocks may come from a differently packed or split prefill), and the request restoring it
-    // must continue from exactly the state the registering request decoded from.
+    // must continue from exactly the state its registering request computed.
     bool register_prefix(int s, const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags,
-                         uint64_t* id_out, bool has_logits = false) {
+                         uint64_t* id_out, PrefixMeta meta = {}) {
         const Slot& sl = slot(s);
         if (len < 1 || len > static_cast<int>(tokens.size()) || len > sl.pos) return false;
         if (has_prefix(tokens, len, tags)) return false;
@@ -436,15 +446,16 @@ public:
             if (t.offset < len) e.tags.push_back(t);
         }
         e.swa_first = has_swa() ? first : 0;
-        e.has_logits = has_logits;
+        e.meta = meta;
+        const bool share = !meta.has_logits && !meta.seeded;
         const int complete = len >> kKVBlockShift;
         Hash128 h{0x9e3779b97f4a7c15ULL, 0x6a09e667f3bcc909ULL};
         for (int b = 0; b < hi; ++b) {
             const bool whole = b < complete;
             if (whole) h = chain_hash(h, e.tokens.data() + b * kKVBlockSize, b * kKVBlockSize, e.tags);
-            if (has_full()) e.full.push_back(adopt(full_, full_index_, sl.full[b], whole, !has_logits, h));
+            if (has_full()) e.full.push_back(adopt(full_, full_index_, sl.full[b], whole, share, h));
             if (has_swa() && b >= first) {
-                e.swa.push_back(adopt(swa_, swa_index_, sl.swa[b % cfg_.swa_ring_blocks], whole, !has_logits, h));
+                e.swa.push_back(adopt(swa_, swa_index_, sl.swa[b % cfg_.swa_ring_blocks], whole, share, h));
             }
         }
         lru_.push_front(std::move(e));
@@ -559,7 +570,7 @@ private:
         std::vector<int> full;            // logical blocks [0, ceil(L / 16))
         int swa_first = 0;
         std::vector<int> swa;             // logical blocks [swa_first, ceil(L / 16))
-        bool has_logits = false;          // register_prefix
+        PrefixMeta meta;
     };
 
     static const std::vector<ImageSpanTag>& no_tags() {
@@ -578,16 +589,17 @@ private:
         return k == entry_tags.size();
     }
 
-    static bool entry_matches(const Entry& e, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) {
+    static bool entry_matches(const Entry& e, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags,
+                              bool seeded_only) {
         const size_t L = e.tokens.size();
-        return prefix_restorable(L, tokens.size(), e.has_logits) && std::equal(e.tokens.begin(), e.tokens.end(), tokens.begin()) &&
-               tags_match(e.tags, static_cast<int>(L), tags);
+        return (e.meta.seeded || !seeded_only) && prefix_restorable(L, tokens.size(), e.meta.has_logits) &&
+               std::equal(e.tokens.begin(), e.tokens.end(), tokens.begin()) && tags_match(e.tags, static_cast<int>(L), tags);
     }
 
-    const Entry* match(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) const {
+    const Entry* match(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags, bool seeded_only) const {
         const Entry* best = nullptr;
         for (const Entry& e : lru_) {
-            if (entry_matches(e, tokens, tags) && (!best || e.tokens.size() > best->tokens.size())) best = &e;
+            if (entry_matches(e, tokens, tags, seeded_only) && (!best || e.tokens.size() > best->tokens.size())) best = &e;
         }
         return best;
     }

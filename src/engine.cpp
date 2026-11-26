@@ -2118,8 +2118,8 @@ PagedBlockNeed InklingEngine::paged_need_fresh(int cached_tokens, int target_pos
 }
 
 bool InklingEngine::paged_can_allocate(const PagedBlockNeed& need, const std::vector<int32_t>* keep_tokens,
-                                       const std::vector<ImageSpanTag>* keep_tags) const {
-    return !paged_ || paged_->can_allocate_keeping(need.full, need.swa, keep_tokens, keep_tags);
+                                       const std::vector<ImageSpanTag>* keep_tags, bool keep_seeded_only) const {
+    return !paged_ || paged_->can_allocate_keeping(need.full, need.swa, keep_tokens, keep_tags, keep_seeded_only);
 }
 
 bool InklingEngine::paged_can_admit(int prompt_tokens, int cached_tokens) const {
@@ -2127,8 +2127,9 @@ bool InklingEngine::paged_can_admit(int prompt_tokens, int cached_tokens) const 
     return paged_can_allocate(paged_need_fresh(cached_tokens, prompt_tokens + kDecodeHeadroom));
 }
 
-int InklingEngine::paged_match_prefix(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) const {
-    return paged_ ? paged_->match_len(tokens, tags) : 0;
+int InklingEngine::paged_match_prefix(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags,
+                                      bool seeded_only) const {
+    return paged_ ? paged_->match_len(tokens, tags, seeded_only) : 0;
 }
 
 bool InklingEngine::paged_has_prefix(const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags) const {
@@ -2136,12 +2137,12 @@ bool InklingEngine::paged_has_prefix(const std::vector<int32_t>& tokens, int len
 }
 
 int InklingEngine::paged_restore_prefix(int slot, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags,
-                                        std::vector<float>* logits) {
+                                        std::vector<float>* logits, bool seeded_only) {
     check_slot(slot);
     if (!paged_) return 0;
     if (slot_pos(slot) != 0 || paged_->slot_pos(slot) != 0) reset_slot(slot);
     uint64_t id = 0;
-    const int L = paged_->restore_prefix(slot, tokens, tags, &id);
+    const int L = paged_->restore_prefix(slot, tokens, tags, &id, seeded_only);
     if (L == 0) return 0;
     auto it = paged_conv_.find(id);
     const auto lg = paged_logits_.find(id);
@@ -2164,7 +2165,8 @@ int InklingEngine::paged_restore_prefix(int slot, const std::vector<int32_t>& to
 }
 
 bool InklingEngine::paged_register_prefix(int slot, const std::vector<int32_t>& tokens, int len,
-                                          const std::vector<ImageSpanTag>& tags, std::vector<float> logits) {
+                                          const std::vector<ImageSpanTag>& tags, std::vector<float> logits,
+                                          bool seeded) {
     check_slot(slot);
     // The short-conv state is the slot's current one, so the slot must sit exactly at len.
     if (!paged_ || len < 1 || len != slot_pos(slot) || len > static_cast<int>(tokens.size())) return false;
@@ -2181,7 +2183,7 @@ bool InklingEngine::paged_register_prefix(int slot, const std::vector<int32_t>& 
         CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
     uint64_t id = 0;
-    if (!paged_->register_prefix(slot, tokens, len, tags, &id, !logits.empty())) {
+    if (!paged_->register_prefix(slot, tokens, len, tags, &id, PrefixMeta{!logits.empty(), seeded})) {
         paged_conv_spare_.push_back(std::move(snap));
         return false;
     }

@@ -21,11 +21,13 @@ namespace inkling {
 // checkpoint when one matches), prefills one chunk of one admitted request, then decodes every decoding slot in a
 // single decode_batch. Tokens travel to the request's connection thread through a per-request queue, so socket
 // writes never block the GPU loop; a client that stops reading or disconnects cancels its request, and the slot
-// is released on the next step. Every decode row computes exactly what decode_step would, but a request's tokens can
-// still depend on its neighbours: requests prefilling in the same step share one packed forward
+// is released on the next step. Every decode row computes exactly what decode_step would, but a seed-less request's
+// tokens can still depend on its neighbours: requests prefilling in the same step share one packed forward
 // (prefill_slots_packed), whose chunk sizes and batch-size-dependent GEMM / MoE paths round differently from the
 // request's lone prefill, and with a draft a temperature > 0 request samples differently while it decodes
-// speculatively (alone) than in a batched step.
+// speculatively (alone) than in a batched step. A seeded request (GenParams::seeded) does neither: it prefills alone
+// in its own chunks (seeded_chunk), restores only prefixes other seeded requests computed (PrefixMeta::seeded),
+// and at temperature > 0 never speculates.
 class BatchScheduler {
 public:
     // draft: one DSpark draft shared by all slots. Its context follows one slot at a time (draft_slot_); while that
@@ -103,7 +105,16 @@ private:
     void note_draft(int pos, const int32_t* toks, int n, bool images);
     // A job at its first prefill chunk can take over the draft if the draft's rows cover its restored prefix.
     bool draft_covers(const Job& j) const;
-    bool can_claim_draft(const Job& j) const { return (draft_slot_ < 0 || active_.size() == 1) && draft_covers(j); }
+    bool can_claim_draft(const Job& j) const {
+        return j.spec && (draft_slot_ < 0 || active_.size() == 1) && draft_covers(j);
+    }
+    // A seeded request with temperature > 0 never decodes speculatively here: it would only while alone, and
+    // rejection sampling draws differently from a batched step, so its tokens would depend on when others arrive.
+    static bool may_speculate(const GenParams& gp);
+    // A seeded job's next prefill chunk, which it runs alone: up to the next multiple of prefill_chunk() past where
+    // its prefill started (cached), cut at next_cap. The chunks are those of the job's prefill with nothing else
+    // running, so they do not depend on what else prefills or decodes.
+    int seeded_chunk(const Job& j, int next_cap) const;
 
     void on_token(const JobPtr& j, int32_t t, std::optional<TokenLogprob> lp);
 

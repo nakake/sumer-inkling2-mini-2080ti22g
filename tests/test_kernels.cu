@@ -18,6 +18,7 @@
 #include "test_paths.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +31,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -4378,6 +4380,69 @@ static void test_server_seeded_resend(const RealModel& m) {
     }
 }
 
+// (v) BatchScheduler: seeded requests that arrive together while a seed-less request decodes (so that they would be
+//     packed into one prefill forward, and the temp 0.7 ones would speculate once they decode alone) get exactly
+//     what each gets sent alone to a fresh scheduler; sent together again (now restoring their checkpoints), the
+//     same. A seed-less request rides along.
+static void test_server_seeded_concurrent(const RealModel& m) {
+    const bool have_draft = std::ifstream(m.draft_path).good();
+    // m.toks has fewer tokens than off + n for some of these: wrap around, as text_prompt does in (r)
+    auto text = [&](int off, int n) {
+        std::vector<int32_t> p;
+        for (int i = 0; i < n; ++i) p.push_back(m.toks[(off + i) % m.toks.size()]);
+        return p;
+    };
+    struct Req { std::vector<int32_t> prompt; GenParams gp; };
+    const std::vector<Req> seeded = {{text(5, 150), seeded_params(0.7f, true, 48)},
+                                     {text(211, 300), seeded_params(0.0f, true, 48)},
+                                     {text(57, 60), seeded_params(0.7f, false, 32)}};
+    GenParams loose = seeded_params(0.7f, false, 40);
+    loose.seeded = false;
+    GenParams blocker_gp = seeded_params(0.0f, false, 300);
+    blocker_gp.seeded = false;
+    const std::vector<int32_t> blocker = text(400, 100), rider = text(700, 80);
+    for (const ServerPath& sp : kServerPaths) {
+        if (sp.max_batch == 1) continue;
+        if (sp.draft && !have_draft) {
+            print_skip("Test seeded concurrent", "draft", m.draft_path);
+            continue;
+        }
+        std::vector<ServerOut> solo;
+        with_server_path(m, sp, [&](const auto& run) {
+            for (const Req& r : seeded) solo.push_back(run(r.prompt, r.gp));
+        });
+        with_server_path(m, sp, [&](const auto& run) {
+            std::thread bt([&] { (void)run(blocker, blocker_gp); });
+            // past the blocker's prefill: the requests below arrive while it decodes
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            for (int round = 0; round < 2; ++round) {
+                std::vector<ServerOut> got(seeded.size());
+                std::atomic<bool> go{false};
+                std::vector<std::thread> ts;
+                for (size_t i = 0; i < seeded.size(); ++i) {
+                    ts.emplace_back([&, i] {
+                        while (!go.load()) {}
+                        got[i] = run(seeded[i].prompt, seeded[i].gp);
+                    });
+                }
+                ts.emplace_back([&] {
+                    while (!go.load()) {}
+                    (void)run(rider, loose);
+                });
+                go.store(true);
+                for (std::thread& t : ts) t.join();
+                int same = 0;
+                for (size_t i = 0; i < seeded.size(); ++i) same += got[i] == solo[i] && !got[i].toks.empty();
+                const bool ok = same == static_cast<int>(seeded.size());
+                printf("[Test seeded concurrent %s round %d (3 seeded + 1 seed-less while a seed-less one decodes)] "
+                       "equal to solo %d/%zu cached=%d/%d/%d %s\n", sp.name, round + 1, same, seeded.size(), got[0].cached,
+                       got[1].cached, got[2].cached, pass_fail(ok));
+            }
+            bt.join();
+        });
+    }
+}
+
 // Host-side guards: shapes the kernels' fixed register arrays / launch shapes cannot take must throw before launch.
 static void test_host_side_guards() {
     auto throws = [](auto&& f) {
@@ -5022,6 +5087,7 @@ static const TestCase kTests[] = {
     {"paged_kv", [](RealModelFixture& f) { test_paged_kv(f.model()); }, true},
     {"dspark_paged_multislot", [](RealModelFixture& f) { test_dspark_paged_multislot(f.model()); }, true},
     {"server_seeded_resend", [](RealModelFixture& f) { test_server_seeded_resend(f.model()); }, true},
+    {"server_seeded_concurrent", [](RealModelFixture& f) { test_server_seeded_concurrent(f.model()); }, true},
     {"host_side_guards", [](RealModelFixture&) { test_host_side_guards(); }, false},
     {"vision_kernels", [](RealModelFixture&) { test_vision_kernels(); }, false},
     {"quantized_mmproj", [](RealModelFixture&) { test_quantized_mmproj(); }, false},

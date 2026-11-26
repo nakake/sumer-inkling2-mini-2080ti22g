@@ -110,6 +110,7 @@ struct PrefixCheckpoint {
     // kept for a checkpoint of a whole prompt: the same prompt then restores it and samples its first token from
     // them (prefix_restorable). Empty for a shared-prefix checkpoint.
     std::vector<float> logits;
+    bool seeded = false; // taken by a seeded request of the batch scheduler (PrefixMeta::seeded)
     size_t bytes() const {
         return tokens.size() * sizeof(int32_t) + image_tags.size() * sizeof(ImageSpanTag) +
                kv.size() + conv.size() + draft.size() + logits.size() * sizeof(float);
@@ -239,23 +240,26 @@ public:
     // New blocks the slot needs to reach target_pos (copy-on-write included) / a not yet admitted sequence needs.
     PagedBlockNeed paged_need_to_reach(int slot, int target_pos) const;
     PagedBlockNeed paged_need_fresh(int cached_tokens, int target_pos) const;
-    // need fits in the free + evictable blocks; blocks of the entry keep_tokens / keep_tags would restore excluded.
+    // need fits in the free + evictable blocks; blocks of the entry keep_tokens / keep_tags would restore (with
+    // keep_seeded_only, as paged_restore_prefix) excluded.
     bool paged_can_allocate(const PagedBlockNeed& need, const std::vector<int32_t>* keep_tokens = nullptr,
-                            const std::vector<ImageSpanTag>* keep_tags = nullptr) const;
+                            const std::vector<ImageSpanTag>* keep_tags = nullptr, bool keep_seeded_only = false) const;
     // Length of the longest registered prefix of tokens a request can restore (PagedKVManager::match_len; no LRU /
-    // stats side effects).
-    int paged_match_prefix(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) const;
+    // stats side effects). seeded_only: among the entries seeded requests registered (PrefixMeta::seeded).
+    int paged_match_prefix(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags,
+                           bool seeded_only = false) const;
     bool paged_has_prefix(const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags) const;
-    // Maps the longest matching prefix's blocks into the (reset) slot and restores its short-conv state; returns
-    // the restored length (0: miss). No K/V bytes move. A restore of all of tokens copies the entry's next-token
-    // logits into *logits.
+    // Maps the longest matching prefix's blocks (paged_match_prefix) into the (reset) slot and restores its
+    // short-conv state; returns the restored length (0: miss). No K/V bytes move. A restore of all of tokens copies
+    // the entry's next-token logits into *logits.
     int paged_restore_prefix(int slot, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags,
-                             std::vector<float>* logits = nullptr);
+                             std::vector<float>* logits = nullptr, bool seeded_only = false);
     // Registers tokens[0, len) of a slot sitting at position len: references its blocks and snapshots the
-    // short-conv state to pinned host memory. No K/V bytes move. False if already registered. logits (empty:
-    // none): the next-token logits at len, kept so that a prompt of exactly len tokens restores the entry.
+    // short-conv state to pinned host memory. No K/V bytes move. False if already registered. logits (empty: none):
+    // the next-token logits at len, kept so that a prompt of exactly len tokens restores the entry. seeded: the slot
+    // runs a seeded request (PrefixMeta::seeded).
     bool paged_register_prefix(int slot, const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags,
-                               std::vector<float> logits = {});
+                               std::vector<float> logits = {}, bool seeded = false);
     // Host memory the registered prefixes hold (short-conv snapshots and next-token logits).
     size_t paged_prefix_host_bytes() const;
     bool paged_check_invariants(std::string* why = nullptr) const;

@@ -197,7 +197,7 @@ inline void test_paged_kv(const std::function<void(bool, const std::string&)>& c
         m.prepare_write(1, 0, 68, cow); // the same 48-token history again, in slot 1's own blocks
         check(m.register_prefix(0, p, 48, none, nullptr), "paged whole: shared-prefix entry");
         check(m.match_len(p, none) == 48, "paged whole: before the whole-prompt entry the strict prefix matches");
-        check(m.register_prefix(1, p, 68, none, nullptr, true), "paged whole: whole-prompt entry");
+        check(m.register_prefix(1, p, 68, none, nullptr, PrefixMeta{true, false}), "paged whole: whole-prompt entry");
         check(m.match_len(p, none) == 68 && m.match_len(cat(p, {9}), none) == 68 && m.match_len(cat(sys, {7}), none) == 48,
               "paged whole: the equal prompt and a longer one match it, a diverging one the shared prefix");
         check(m.restore_prefix(2, p, none, nullptr) == 68 && m.slot_pos(2) == 68, "paged whole: restore maps all 68 tokens");
@@ -208,6 +208,36 @@ inline void test_paged_kv(const std::function<void(bool, const std::string&)>& c
         check(own && m.full_block_of(2, 0) != m.full_block_of(0, 0),
               "paged whole: the restored blocks are the registering slot's, not the shared-prefix entry's");
         inv(m, "paged whole: invariants");
+    }
+
+    // Seeded entries: a seeded lookup sees only them (seed-less ones may come from packed prefills), a seed-less lookup
+    // sees every entry, and a seeded entry keeps its slot's blocks even where a seed-less entry has the same history.
+    {
+        PagedKVManager m(geometry(3, 64, 64));
+        std::vector<CowCopyOp> cow;
+        const auto t = seq(100, 300);
+        m.prepare_write(0, 0, 64, cow);
+        m.prepare_write(1, 0, 40, cow);
+        check(m.register_prefix(0, t, 64, none, nullptr), "paged seeded: seed-less 64-token entry");
+        check(m.register_prefix(1, t, 40, none, nullptr, PrefixMeta{false, true}), "paged seeded: seeded 40-token entry");
+        check(m.match_len(t, none) == 64 && m.match_len(t, none, true) == 40,
+              "paged seeded: a seeded lookup skips the longer seed-less entry");
+        std::vector<int> seeded_blocks, seedless_blocks;
+        for (int pos = 0; pos < 40; pos += kKVBlockSize) seeded_blocks.push_back(m.full_block_of(1, pos));
+        for (int pos = 0; pos < 40; pos += kKVBlockSize) seedless_blocks.push_back(m.full_block_of(0, pos));
+        m.reset_slot(0);
+        m.reset_slot(1);
+        // 57 free + the other entry's evictable blocks: 4 (seed-less) when keeping the seeded entry, 3 the other way
+        check(m.can_allocate_keeping(61, 0, &t, nullptr, true) && !m.can_allocate_keeping(61, 0, &t, nullptr, false),
+              "paged seeded: can_allocate_keeping pins the entry the same filter restores");
+        check(m.restore_prefix(2, t, none, nullptr, true) == 40, "paged seeded: a seeded restore maps the seeded entry");
+        std::vector<int> restored;
+        for (int pos = 0; pos < 40; pos += kKVBlockSize) restored.push_back(m.full_block_of(2, pos));
+        check(restored == seeded_blocks && restored != seedless_blocks,
+              "paged seeded: the seeded entry keeps its own blocks, not the seed-less entry's of the same history");
+        m.reset_slot(2);
+        check(m.restore_prefix(2, t, none, nullptr) == 64, "paged seeded: a seed-less restore takes the longest entry");
+        inv(m, "paged seeded: invariants");
     }
 
     // LRU eviction with shared parent blocks, OOM and can_allocate.

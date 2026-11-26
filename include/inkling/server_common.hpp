@@ -145,14 +145,15 @@ public:
     }
 
     // Longest checkpoint the prompt can restore (prefix_restorable: a strict prefix, or the whole prompt with its
-    // first-token logits). Moves it to the front (most recently used).
-    const PrefixCheckpoint* find(const PromptInput& pi) {
+    // first-token logits; with seeded_only, among PrefixCheckpoint::seeded ones). Moves it to the front (most
+    // recently used).
+    const PrefixCheckpoint* find(const PromptInput& pi, bool seeded_only = false) {
         if (slots_ <= 0) return nullptr;
         const auto& prompt = pi.tokens;
         auto best = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             const auto& t = it->tokens;
-            if (prefix_restorable(t.size(), prompt.size(), !it->logits.empty()) &&
+            if ((it->seeded || !seeded_only) && prefix_restorable(t.size(), prompt.size(), !it->logits.empty()) &&
                 (best == entries_.end() || t.size() > best->tokens.size()) &&
                 std::equal(t.begin(), t.end(), prompt.begin()) &&
                 prefix_tags_match(it->image_tags, static_cast<int>(t.size()), pi.image_tags)) {
