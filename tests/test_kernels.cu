@@ -4,6 +4,8 @@
 #include "inkling/image_decode.hpp"
 #include "inkling/openai_api.hpp"
 #include "inkling/sampling.hpp"
+#include "inkling/server_batch.hpp"
+#include "inkling/server_generator.hpp"
 #include "inkling/gguf.hpp"
 #include "inkling/tokenizer.hpp"
 #include "inkling/types.hpp"
@@ -4271,6 +4273,111 @@ static void test_dspark_paged_multislot(const RealModel& m) {
     }
 }
 
+// The server's request paths on the real model: the single-sequence Generator, and the BatchScheduler with paged and
+// contiguous K/V, each with and without a DSpark draft (prefix cache of 4 slots, as `serve` runs them).
+struct ServerPath {
+    const char* name;
+    int max_batch;
+    bool paged;
+    bool draft;
+};
+static const ServerPath kServerPaths[] = {
+    {"generator", 1, false, false},  {"generator+draft", 1, false, true}, {"batch paged", 4, true, false},
+    {"batch paged+draft", 4, true, true}, {"batch contiguous", 4, false, false}, {"batch contiguous+draft", 4, false, true},
+};
+
+struct ServerOut {
+    std::vector<int32_t> toks;
+    std::vector<float> lps; // each token's logprob, then its top entries
+    int cached = 0;
+    bool operator==(const ServerOut& o) const { return toks == o.toks && lps == o.lps; }
+};
+
+// Runs fn(run) on the path's engine, where run(prompt, gp) submits one request and returns what it emitted.
+static void with_server_path(const RealModel& m, const ServerPath& sp,
+                             const std::function<void(const std::function<ServerOut(const std::vector<int32_t>&, const GenParams&)>&)>& fn) {
+    EngineOptions eo;
+    eo.max_context = 2048;
+    eo.max_batch = sp.max_batch;
+    eo.paged_kv = sp.paged;
+    if (sp.paged) eo.kv_pool_mb = 1024;
+    eo.enable_speculative = sp.draft;
+    InklingEngine e(m.mw, eo);
+    std::unique_ptr<DSparkDraft> dsp;
+    if (sp.draft) dsp = std::make_unique<DSparkDraft>(m.draft_path, e);
+    auto emit_into = [](ServerOut& o) {
+        return [&o](int32_t t, const TokenLogprob* lp) {
+            o.toks.push_back(t);
+            if (lp) {
+                o.lps.push_back(lp->logprob);
+                for (const TopLogprobEntry& a : lp->top) o.lps.push_back(a.logprob);
+            }
+            return EmitAction::Continue;
+        };
+    };
+    auto input = [](const std::vector<int32_t>& prompt) {
+        PromptInput pi;
+        pi.tokens = prompt;
+        return pi;
+    };
+    if (sp.max_batch == 1) {
+        Generator gen(e, m.mt, dsp.get(), 4);
+        fn([&](const std::vector<int32_t>& prompt, const GenParams& gp) {
+            ServerOut o;
+            std::lock_guard<std::mutex> lk(gen.mutex());
+            o.cached = gen.run(input(prompt), gp, emit_into(o)).cached_tokens;
+            return o;
+        });
+    } else {
+        BatchScheduler sched(e, m.mt, 4, nullptr, nullptr, nullptr, dsp.get());
+        fn([&](const std::vector<int32_t>& prompt, const GenParams& gp) {
+            ServerOut o;
+            o.cached = sched.run(input(prompt), gp, emit_into(o)).cached_tokens;
+            return o;
+        });
+    }
+}
+
+static GenParams seeded_params(float temperature, bool logprobs, int max_tokens) {
+    GenParams gp;
+    gp.temperature = temperature;
+    gp.top_p = 0.9f;
+    gp.seed = 1234;
+    gp.seeded = true;
+    gp.max_tokens = max_tokens;
+    gp.logprobs = logprobs;
+    gp.top_logprobs = logprobs ? 2 : 0;
+    return gp;
+}
+
+// (u) A seeded request sent three times in a row gets the same tokens and logprobs every time: the resends restore
+//     the whole prompt from the checkpoint the first send took (cached_tokens == prompt length) and sample the first
+//     token from its stored logits, on every server path, greedy and temp 0.7.
+static void test_server_seeded_resend(const RealModel& m) {
+    const bool have_draft = std::ifstream(m.draft_path).good();
+    for (const ServerPath& sp : kServerPaths) {
+        if (sp.draft && !have_draft) {
+            print_skip("Test seeded resend", "draft", m.draft_path);
+            continue;
+        }
+        with_server_path(m, sp, [&](const auto& run) {
+            // a prompt per parameter set, so each first send starts cold
+            int off = 5;
+            for (const GenParams& gp : {seeded_params(0.7f, true, 24), seeded_params(0.0f, false, 24)}) {
+                std::vector<int32_t> prompt;
+                for (int i = 0; i < 150; ++i) prompt.push_back(m.toks[(off + i) % m.toks.size()]);
+                off += 211;
+                const ServerOut a = run(prompt, gp), b = run(prompt, gp), c = run(prompt, gp);
+                const int L = static_cast<int>(prompt.size());
+                const bool ok = a.toks.size() == 24 && a == b && b == c && a.cached == 0 && b.cached == L && c.cached == L;
+                printf("[Test seeded resend %s temp=%.1f%s (prompt %d, 24 tokens x 3 sends)] 1=2:%d 2=3:%d cached=%d/%d/%d %s\n",
+                       sp.name, gp.temperature, gp.logprobs ? " logprobs" : "", L, (int)(a == b), (int)(b == c), a.cached,
+                       b.cached, c.cached, pass_fail(ok));
+            }
+        });
+    }
+}
+
 // Host-side guards: shapes the kernels' fixed register arrays / launch shapes cannot take must throw before launch.
 static void test_host_side_guards() {
     auto throws = [](auto&& f) {
@@ -4914,6 +5021,7 @@ static const TestCase kTests[] = {
     {"packed_prefill", [](RealModelFixture& f) { test_packed_prefill(f.model()); }, true},
     {"paged_kv", [](RealModelFixture& f) { test_paged_kv(f.model()); }, true},
     {"dspark_paged_multislot", [](RealModelFixture& f) { test_dspark_paged_multislot(f.model()); }, true},
+    {"server_seeded_resend", [](RealModelFixture& f) { test_server_seeded_resend(f.model()); }, true},
     {"host_side_guards", [](RealModelFixture&) { test_host_side_guards(); }, false},
     {"vision_kernels", [](RealModelFixture&) { test_vision_kernels(); }, false},
     {"quantized_mmproj", [](RealModelFixture&) { test_quantized_mmproj(); }, false},

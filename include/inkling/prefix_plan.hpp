@@ -1,10 +1,10 @@
 #pragma once
 
 // Where to take prefix checkpoints of a prompt (host-only, shared by the single-sequence Generator and the batch
-// scheduler). A checkpoint can sit at any position, so a prompt is checkpointed at its full length (the next turn
-// of a chat extends it) and, when it shares an earlier prefix with a recent prompt but diverges after it (a common
-// system / tool prompt, or the same prompt sent again), also at the end of that shared prefix: the cache restores
-// only strict prefixes, so without the interior split such requests would never hit.
+// scheduler). A checkpoint can sit at any position, so a prompt is checkpointed at its full length (the same prompt
+// sent again restores it whole, with its first-token logits; the next turn of a chat extends it) and, when it shares
+// an earlier prefix with a recent prompt but diverges after it (a common system / tool prompt), also at the end of
+// that shared prefix: without the interior split such requests would never hit.
 
 #include "engine.hpp"
 
@@ -76,14 +76,13 @@ private:
 };
 
 // Checkpoint lengths to capture while prefilling a prompt of prompt_len tokens, in increasing order (at most 2):
-// the end of the prefix shared with a recent prompt (recent_lcp; kept below prompt_len so an identical prompt
-// sent again restores all but its last token), then the whole prompt. restored_len tokens were restored from a
-// checkpoint, so nothing at or below it is worth capturing again.
+// the end of the prefix shared with a recent prompt (recent_lcp, when the prompt goes on past it), then the whole
+// prompt. restored_len tokens were restored from a checkpoint, so nothing at or below it is worth capturing again.
 inline std::vector<int> plan_prefix_checkpoints(int prompt_len, int restored_len, int recent_lcp,
                                                 int min_checkpoint_tokens, const std::vector<ImageSpanTag>& tags,
                                                 const std::function<bool(int)>& has_checkpoint) {
     std::vector<int> out;
-    const int k = clamp_out_of_image_span(std::min(recent_lcp, prompt_len - 1), tags);
+    const int k = clamp_out_of_image_span(recent_lcp, tags);
     if (k >= min_checkpoint_tokens && k > restored_len && k < prompt_len && !has_checkpoint(k)) out.push_back(k);
     if (prompt_len >= min_checkpoint_tokens && prompt_len > restored_len && !has_checkpoint(prompt_len)) {
         out.push_back(prompt_len);

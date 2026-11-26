@@ -186,12 +186,13 @@ void BatchScheduler::admit(const JobPtr& j) {
         so.timing_independent = j->gp.seeded;
         j->spec = std::make_unique<SpecSession>(engine_, *draft_, j->slot, sp, so);
     }
+    std::vector<float> whole_logits; // restored the whole prompt: its first-token logits
     if (paged_) {
         slot_held_[j->slot] = true;
         if (cache_.slots() > 0) {
             // GPU-resident prefix: the matched blocks are mapped into the slot, only the short-conv state moves.
             const auto t0 = std::chrono::steady_clock::now();
-            const int L = engine_.paged_restore_prefix(j->slot, j->pi.tokens, j->pi.image_tags);
+            const int L = engine_.paged_restore_prefix(j->slot, j->pi.tokens, j->pi.image_tags, &whole_logits);
             if (metrics_) metrics_->record_prefix_cache(L > 0);
             if (L > 0) {
                 std::lock_guard<std::mutex> lk(j->mu);
@@ -202,6 +203,7 @@ void BatchScheduler::admit(const JobPtr& j) {
     } else if (const PrefixCheckpoint* cp = cache_.find(j->pi)) {
         const auto t0 = std::chrono::steady_clock::now();
         engine_.restore_checkpoint_slot(j->slot, *cp);
+        if (cp->tokens.size() == j->pi.tokens.size()) whole_logits = cp->logits;
         std::lock_guard<std::mutex> lk(j->mu);
         j->cached = static_cast<int>(cp->tokens.size());
         j->restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -218,6 +220,27 @@ void BatchScheduler::admit(const JobPtr& j) {
             }
         }
     }
+    if (j->prefilled == static_cast<int>(j->pi.tokens.size())) {
+        // Nothing to prefill: the job takes the draft and its first token as prefill_step would after a last chunk.
+        if (draft_ && can_claim_draft(*j)) {
+            draft_slot_ = j->slot;
+            draft_pos_ = j->prefilled;
+        }
+        emit_first(j, whole_logits);
+    }
+}
+
+void BatchScheduler::emit_first(const JobPtr& j, std::vector<float>& lg) {
+    const int32_t t = j->gp.policy ? j->gp.policy->sample(lg, j->gp, j->gp.seed) : sample_host(lg, j->gp, j->gp.seed);
+    record_gpu_penalty(j, t);
+    std::optional<TokenLogprob> lp;
+    if (j->gp.logprobs) lp = compute_token_logprob(lg, t, j->gp.top_logprobs);
+    j->t_first = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(j->mu);
+        j->prefill_ms = std::chrono::duration<double, std::milli>(j->t_first - j->t_admit).count();
+    }
+    on_token(j, t, std::move(lp));
 }
 
 int BatchScheduler::prefill_step(int max_tokens) {
@@ -226,6 +249,7 @@ int BatchScheduler::prefill_step(int max_tokens) {
         int slot = 0;
         int n = 0;
         bool is_end = false;
+        std::vector<float> cp_logits; // is_end and the whole prompt is checkpointed: the last row as prefilled
     };
     std::vector<Seg> picked;
     std::vector<std::vector<EmbedOverride>> ovs;
@@ -265,7 +289,7 @@ int BatchScheduler::prefill_step(int max_tokens) {
         sg.want_last_logits = is_end;
         sg.overrides = ovs.back().empty() ? nullptr : &ovs.back();
         segs.push_back(sg);
-        picked.push_back({j, j->slot, n, is_end});
+        picked.push_back({j, j->slot, n, is_end, {}});
         budget -= n;
     }
     if (segs.empty()) return 0;
@@ -278,7 +302,7 @@ int BatchScheduler::prefill_step(int max_tokens) {
             const Job& j = *picked[i].j;
             const bool holds = j.slot == draft_slot_ && j.prefilled == draft_pos_;
             const bool first_chunk = j.prefilled == j.cached;
-            const bool claims = first_chunk && (draft_slot_ < 0 || active_.size() == 1) && draft_covers(j);
+            const bool claims = first_chunk && can_claim_draft(j);
             if (draft_seg < 0 && (holds || claims)) {
                 draft_seg = static_cast<int>(i);
                 draft_row = row;
@@ -315,20 +339,15 @@ int BatchScheduler::prefill_step(int max_tokens) {
         j->prefilled += picked[i].n;
         packed_tokens += picked[i].n;
         if (picked[i].is_end) {
-            std::vector<float>& lg = logits[i];
-            const int32_t t = j->gp.policy ? j->gp.policy->sample(lg, j->gp, j->gp.seed) : sample_host(lg, j->gp, j->gp.seed);
-            record_gpu_penalty(j, t);
-            std::optional<TokenLogprob> lp;
-            if (j->gp.logprobs) lp = compute_token_logprob(lg, t, j->gp.top_logprobs);
-            j->t_first = std::chrono::steady_clock::now();
-            {
-                std::lock_guard<std::mutex> lk(j->mu);
-                j->prefill_ms = std::chrono::duration<double, std::milli>(j->t_first - j->t_admit).count();
-            }
-            on_token(j, t, std::move(lp));
+            // The checkpoint keeps the row as prefilled: copied first when a policy will edit it in place, else
+            // moved after the first token is out (a copy here would sit on the time to first token).
+            const bool keep = !j->keep_lens.empty() && j->keep_lens.front() == j->prefilled;
+            if (keep && j->gp.policy) picked[i].cp_logits = logits[i];
+            emit_first(j, logits[i]);
+            if (keep && !j->gp.policy) picked[i].cp_logits = std::move(logits[i]);
         }
     }
-    for (const Seg& sg : picked) {
+    for (Seg& sg : picked) {
         const JobPtr& j = sg.j;
         // on_token may have finished the job (EOS, max_new == 1) and cleared j->slot; the slot is not reused
         // before the next loop() iteration admits, so the checkpoint can still read sg.slot
@@ -339,26 +358,26 @@ int BatchScheduler::prefill_step(int max_tokens) {
             // A finished prompt's slot stays at target until the next decode step, so its checkpoint waits for
             // the other prefill passes of this step (their first tokens go out first); a mid-prompt one is
             // taken before the job's next chunk moves the slot.
-            if (sg.is_end) deferred_captures_.push_back({j, sg.slot, target});
-            else capture_prefix(*j, sg.slot, target);
+            if (sg.is_end) deferred_captures_.push_back({j, sg.slot, target, std::move(sg.cp_logits)});
+            else capture_prefix(*j, sg.slot, target, {});
         }
     }
     return packed_tokens;
 }
 
 void BatchScheduler::flush_deferred_captures() {
-    for (const DeferredCapture& c : deferred_captures_) {
-        if (!has_prefix(c.j->pi, c.target)) capture_prefix(*c.j, c.slot, c.target);
+    for (DeferredCapture& c : deferred_captures_) {
+        if (!has_prefix(c.j->pi, c.target)) capture_prefix(*c.j, c.slot, c.target, std::move(c.logits));
     }
     deferred_captures_.clear();
 }
 
-void BatchScheduler::capture_prefix(const Job& j, int slot, int target) {
+void BatchScheduler::capture_prefix(const Job& j, int slot, int target, std::vector<float> logits) {
     if (paged_) {
         // Zero-copy: the entry references the slot's blocks; only the short-conv state is snapshotted.
         try {
             const auto t0 = std::chrono::steady_clock::now();
-            if (engine_.paged_register_prefix(slot, j.pi.tokens, target, j.pi.image_tags)) {
+            if (engine_.paged_register_prefix(slot, j.pi.tokens, target, j.pi.image_tags, std::move(logits))) {
                 std::fprintf(stderr, "[server] gpu prefix: %d tokens in %.2f ms (slot %d)\n", target,
                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), slot);
             }
@@ -374,6 +393,7 @@ void BatchScheduler::capture_prefix(const Job& j, int slot, int target) {
         for (const auto& tag : j.pi.image_tags) {
             if (tag.offset < target) cp.image_tags.push_back(tag);
         }
+        cp.logits = std::move(logits);
         std::fprintf(stderr, "[server] prefix checkpoint: %d tokens, %.1f MB in %.1f ms (slot %d)\n", target,
                      static_cast<double>(cp.bytes()) / (1 << 20),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), slot);
@@ -642,7 +662,7 @@ void BatchScheduler::publish_paged_stats() {
         std::lock_guard<std::mutex> lk(stats_mu_);
         paged_stats_ = st;
     }
-    if (metrics_) metrics_->set_prefix_cache_usage(st.prefix_entries, st.prefix_entries * engine_.conv_state_bytes());
+    if (metrics_) metrics_->set_prefix_cache_usage(st.prefix_entries, engine_.paged_prefix_host_bytes());
 }
 
 void BatchScheduler::prune() {

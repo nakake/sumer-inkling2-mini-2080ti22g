@@ -121,7 +121,7 @@ private:
     const GenParams& gp_;
 };
 
-// Host checkpoints of prompt prefixes (longest strict prefix wins, LRU order, slot count and byte bound), plus the
+// Host checkpoints of prompt prefixes (longest restorable prefix wins, LRU order, slot count and byte bound), plus the
 // recent prompts that place them. Generator and BatchScheduler each own one; only one thread uses it at a time
 // (Generator's mutex holder / the batch worker thread).
 class PrefixCheckpointCache {
@@ -144,15 +144,16 @@ public:
         return targets;
     }
 
-    // Longest checkpoint that is a strict prefix of the prompt (at least one token is always prefilled, which
-    // yields the first-token logits). Moves it to the front (most recently used).
+    // Longest checkpoint the prompt can restore (prefix_restorable: a strict prefix, or the whole prompt with its
+    // first-token logits). Moves it to the front (most recently used).
     const PrefixCheckpoint* find(const PromptInput& pi) {
         if (slots_ <= 0) return nullptr;
         const auto& prompt = pi.tokens;
         auto best = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             const auto& t = it->tokens;
-            if (t.size() < prompt.size() && (best == entries_.end() || t.size() > best->tokens.size()) &&
+            if (prefix_restorable(t.size(), prompt.size(), !it->logits.empty()) &&
+                (best == entries_.end() || t.size() > best->tokens.size()) &&
                 std::equal(t.begin(), t.end(), prompt.begin()) &&
                 prefix_tags_match(it->image_tags, static_cast<int>(t.size()), pi.image_tags)) {
                 best = it;

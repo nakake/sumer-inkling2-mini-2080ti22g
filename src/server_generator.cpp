@@ -41,11 +41,12 @@ struct Generator::DeferredCapture {
     const std::vector<int32_t>& tokens;
     const std::vector<ImageSpanTag>& tags;
     const std::vector<float>& extra;
+    const std::vector<float>& logits;
     bool armed;
     // Unwinding (a failed decode step) leaves the engine state suspect: never checkpoint it then.
     int uncaught;
     ~DeferredCapture() {
-        if (armed && std::uncaught_exceptions() <= uncaught) g.try_store_checkpoint(tokens, tags, &extra, true);
+        if (armed && std::uncaught_exceptions() <= uncaught) g.try_store_checkpoint(tokens, tags, &extra, true, &logits);
     }
 };
 
@@ -80,9 +81,14 @@ GenResult Generator::run(const PromptInput& pi, const GenParams& gp,
 
     auto t0 = std::chrono::steady_clock::now();
     std::vector<float> logits = prefill(pi, plan, t0, res);
+    // The full-prompt checkpoint keeps the row as prefill returned it: copied first when a policy will edit it in
+    // place, else moved once the first token is chosen.
+    std::vector<float> cp_logits;
+    if (plan.keep_full && gp.policy) cp_logits = logits;
     int32_t tok = gp.policy ? gp.policy->sample(logits, gp, gp.seed) : sample_host(logits, gp, gp.seed);
     std::optional<TokenLogprob> cur_lp;
     if (gp.logprobs) cur_lp = compute_token_logprob(logits, tok, gp.top_logprobs);
+    if (plan.keep_full && !gp.policy) cp_logits = std::move(logits);
     auto t1 = std::chrono::steady_clock::now();
     res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -91,8 +97,8 @@ GenResult Generator::run(const PromptInput& pi, const GenParams& gp,
     const std::vector<int32_t>& cp_tokens = prompt;
     const std::vector<ImageSpanTag>& cp_tags = pi.image_tags;
     const bool defer = plan.keep_full && engine_.kept_kv_intact(L, L + max_new + InklingEngine::kMaxVerify);
-    if (plan.keep_full && !defer) try_store_checkpoint(cp_tokens, cp_tags, &draft_extra, true);
-    DeferredCapture deferred{*this, cp_tokens, cp_tags, draft_extra, defer, std::uncaught_exceptions()};
+    if (plan.keep_full && !defer) try_store_checkpoint(cp_tokens, cp_tags, &draft_extra, true, &cp_logits);
+    DeferredCapture deferred{*this, cp_tokens, cp_tags, draft_extra, cp_logits, defer, std::uncaught_exceptions()};
 
     res.finish_reason = "length";
     if (draft_) {
@@ -128,6 +134,7 @@ std::vector<float> Generator::prefill(const PromptInput& pi, const PrefixPlan& p
         if (draft_) draft_->restore_context(plan.restored, plan.cp->draft);
         res.cached_tokens = plan.restored;
         res.restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (plan.restored == L) return plan.cp->logits; // the whole prompt: nothing left to prefill
     }
     std::vector<EncodedImage> encs(pi.images.size());
     if (!pi.images.empty()) {
@@ -254,9 +261,10 @@ std::vector<ImageSpanTag> Generator::tags_before(const std::vector<ImageSpanTag>
 
 void Generator::try_store_checkpoint(const std::vector<int32_t>& tokens,
                                      const std::vector<ImageSpanTag>& tags,
-                                     const std::vector<float>* draft_extra, bool from_snapshot) noexcept {
+                                     const std::vector<float>* draft_extra, bool from_snapshot,
+                                     const std::vector<float>* logits) noexcept {
     try {
-        store_checkpoint(tokens, tags, draft_extra, from_snapshot);
+        store_checkpoint(tokens, tags, draft_extra, from_snapshot, logits);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[server] prefix checkpoint failed: %s\n", e.what());
     }
@@ -264,11 +272,13 @@ void Generator::try_store_checkpoint(const std::vector<int32_t>& tokens,
 
 void Generator::store_checkpoint(const std::vector<int32_t>& tokens,
                                  const std::vector<ImageSpanTag>& tags,
-                                 const std::vector<float>* draft_extra, bool from_snapshot) {
+                                 const std::vector<float>* draft_extra, bool from_snapshot,
+                                 const std::vector<float>* logits) {
     const auto t0 = std::chrono::steady_clock::now();
     PrefixCheckpoint cp;
     engine_.capture_checkpoint(tokens, cp, from_snapshot);
     cp.image_tags = tags_before(tags, static_cast<int>(tokens.size()));
+    if (logits) cp.logits = *logits;
     if (draft_) draft_->capture_context(static_cast<int>(tokens.size()), cp.draft, from_snapshot ? draft_extra : nullptr);
     std::fprintf(stderr, "[server] prefix checkpoint: %zu tokens, %.1f MB in %.1f ms\n", tokens.size(),
                  static_cast<double>(cp.bytes()) / (1 << 20),

@@ -2065,6 +2065,7 @@ void InklingEngine::init_paged_pools() {
     pc.max_prefix_entries = 32; // each pins a ~3.5 MiB host short-conv snapshot
     paged_ = std::make_unique<PagedKVManager>(pc);
     paged_->set_on_evict([this](uint64_t id) {
+        paged_logits_.erase(id);
         auto it = paged_conv_.find(id);
         if (it == paged_conv_.end()) return;
         if (paged_conv_spare_.size() < 4) paged_conv_spare_.push_back(std::move(it->second));
@@ -2134,7 +2135,8 @@ bool InklingEngine::paged_has_prefix(const std::vector<int32_t>& tokens, int len
     return paged_ && paged_->has_prefix(tokens, len, tags);
 }
 
-int InklingEngine::paged_restore_prefix(int slot, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) {
+int InklingEngine::paged_restore_prefix(int slot, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags,
+                                        std::vector<float>* logits) {
     check_slot(slot);
     if (!paged_) return 0;
     if (slot_pos(slot) != 0 || paged_->slot_pos(slot) != 0) reset_slot(slot);
@@ -2142,10 +2144,13 @@ int InklingEngine::paged_restore_prefix(int slot, const std::vector<int32_t>& to
     const int L = paged_->restore_prefix(slot, tokens, tags, &id);
     if (L == 0) return 0;
     auto it = paged_conv_.find(id);
-    if (it == paged_conv_.end() || it->second.size() != conv_slab_bytes_) {
+    const auto lg = paged_logits_.find(id);
+    const bool whole = L == static_cast<int>(tokens.size());
+    if (it == paged_conv_.end() || it->second.size() != conv_slab_bytes_ || (whole && lg == paged_logits_.end())) {
         paged_->reset_slot(slot);
-        throw std::runtime_error("paged_restore_prefix: missing short-conv snapshot");
+        throw std::runtime_error("paged_restore_prefix: missing short-conv snapshot or logits");
     }
+    if (whole && logits) *logits = lg->second;
     if (conv_slab_bytes_ > 0) {
         CUDA_CHECK(cudaMemcpyAsync(d_conv_slab_ + slot * slot_conv_floats_, it->second.data(), conv_slab_bytes_,
                                    cudaMemcpyHostToDevice, stream_));
@@ -2159,7 +2164,7 @@ int InklingEngine::paged_restore_prefix(int slot, const std::vector<int32_t>& to
 }
 
 bool InklingEngine::paged_register_prefix(int slot, const std::vector<int32_t>& tokens, int len,
-                                          const std::vector<ImageSpanTag>& tags) {
+                                          const std::vector<ImageSpanTag>& tags, std::vector<float> logits) {
     check_slot(slot);
     // The short-conv state is the slot's current one, so the slot must sit exactly at len.
     if (!paged_ || len < 1 || len != slot_pos(slot) || len > static_cast<int>(tokens.size())) return false;
@@ -2176,12 +2181,19 @@ bool InklingEngine::paged_register_prefix(int slot, const std::vector<int32_t>& 
         CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
     uint64_t id = 0;
-    if (!paged_->register_prefix(slot, tokens, len, tags, &id)) {
+    if (!paged_->register_prefix(slot, tokens, len, tags, &id, !logits.empty())) {
         paged_conv_spare_.push_back(std::move(snap));
         return false;
     }
     paged_conv_[id] = std::move(snap);
+    if (!logits.empty()) paged_logits_[id] = std::move(logits);
     return true;
+}
+
+size_t InklingEngine::paged_prefix_host_bytes() const {
+    size_t n = paged_conv_.size() * conv_slab_bytes_;
+    for (const auto& kv : paged_logits_) n += kv.second.size() * sizeof(float);
+    return n;
 }
 
 bool InklingEngine::paged_check_invariants(std::string* why) const {
@@ -2190,6 +2202,12 @@ bool InklingEngine::paged_check_invariants(std::string* why) const {
     if (paged_conv_.size() != static_cast<size_t>(paged_->stats().prefix_entries)) {
         if (why) *why = "short-conv snapshots != prefix entries";
         return false;
+    }
+    for (const auto& kv : paged_logits_) {
+        if (!paged_conv_.count(kv.first)) {
+            if (why) *why = "logits of an evicted prefix entry";
+            return false;
+        }
     }
     return true;
 }

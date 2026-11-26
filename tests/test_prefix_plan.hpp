@@ -68,6 +68,12 @@ inline void test_prefix_plan(const std::function<void(bool, const std::string&)>
         check(rp.longest_match(a, {img}) == 750, "recent: re-recorded entry survives LRU eviction");
     }
 
+    // prefix_restorable
+    check(prefix_restorable(699, 700, false) && prefix_restorable(699, 700, true), "restorable: strict prefix");
+    check(prefix_restorable(700, 700, true), "restorable: the whole prompt with its first-token logits");
+    check(!prefix_restorable(700, 700, false), "restorable: the whole prompt without logits leaves nothing to prefill");
+    check(!prefix_restorable(701, 700, true), "restorable: longer than the prompt");
+
     // plan_prefix_checkpoints
     const auto no_cp = [](int) { return false; };
     auto plan = [&](int L, int restored, int lcp, const std::vector<ImageSpanTag>& tags,
@@ -79,10 +85,12 @@ inline void test_prefix_plan(const std::function<void(bool, const std::string&)>
           "plan: next turn restores the whole previous prompt, no split");
     check(plan(740, 0, 700, none, no_cp) == (std::vector<int>{700, 740}), "plan: shared system prompt -> K then L");
     check(plan(730, 700, 700, none, no_cp) == std::vector<int>{730}, "plan: shared prefix already restored");
-    check(plan(700, 0, 700, none, [](int n) { return n == 700; }) == std::vector<int>{699},
-          "plan: repeated identical prompt -> L - 1");
-    check(plan(700, 699, 700, none, [](int n) { return n == 700 || n == 699; }).empty(),
-          "plan: third identical prompt -> nothing new");
+    check(plan(700, 700, 700, none, [](int n) { return n == 700; }).empty(),
+          "plan: repeated identical prompt restored whole -> nothing new, no split");
+    check(plan(700, 0, 700, none, no_cp) == std::vector<int>{700},
+          "plan: repeated identical prompt whose checkpoint was evicted -> the whole prompt again, no split");
+    check(plan(600, 0, 600, none, [](int n) { return n == 700; }) == std::vector<int>{600},
+          "plan: a prompt that is a prefix of a recent one -> its whole length, no split");
     check(plan(740, 0, 700, none, [](int n) { return n == 700; }) == std::vector<int>{740}, "plan: K already cached");
     check(plan(740, 0, 700, none, [](int n) { return n == 740; }) == std::vector<int>{700}, "plan: L already cached");
     check(plan(12, 0, 0, none, no_cp).empty(), "plan: prompt below min_checkpoint_tokens");

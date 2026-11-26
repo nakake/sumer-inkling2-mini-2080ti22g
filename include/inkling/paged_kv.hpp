@@ -33,6 +33,13 @@ static_assert(kKVBlockSize == 1 << kKVBlockShift, "block size / shift mismatch")
 
 inline int kv_blocks_for(int n_pos) { return (n_pos + kKVBlockMask) >> kKVBlockShift; }
 
+// Whether a cached prefix of len tokens (host checkpoint or paged entry) that matches a prompt of prompt_len tokens
+// can be restored for it. A strict prefix leaves at least one token to prefill, which yields the first token's
+// logits; the whole prompt needs those logits stored with the prefix (has_logits), and then nothing is prefilled.
+inline bool prefix_restorable(size_t len, size_t prompt_len, bool has_logits) {
+    return len < prompt_len || (len == prompt_len && has_logits);
+}
+
 // A forward writes all of its n <= max_chunk tokens before attending, so the ring holds the oldest key the first
 // token reads (pos0 - n_swa + 1) through the last written (pos0 + n - 1) at any alignment of pos0: that span covers
 // at most (n_swa + n - 1) / 16 + 2 blocks.
@@ -355,7 +362,8 @@ public:
     // Lowest SWA block a prefix of L tokens keeps: the next query (position L) reads keys > L - n_swa.
     int swa_first_block(int L) const { return std::max(0, L - cfg_.n_swa) >> kKVBlockShift; }
 
-    // Longest registered strict prefix of tokens (same tokens, same image spans), without touching LRU or stats.
+    // Longest registered prefix of tokens it can restore (prefix_restorable; same tokens, same image spans), without
+    // touching LRU or stats.
     int match_len(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) const {
         const Entry* e = match(tokens, tags);
         return e ? static_cast<int>(e->tokens.size()) : 0;
@@ -408,8 +416,12 @@ public:
     // still mapped) as a prefix entry: cache_ref on its blocks, complete blocks deduplicated against those of other
     // entries by a chained hash of their tokens and image spans. Returns false (nothing changes) if an equal entry
     // exists or the slot no longer holds the rows; otherwise *id_out names the new entry.
+    // has_logits: the owner keeps the next-token logits at len, so a prompt of exactly len tokens restores the entry
+    // and prefills nothing. Such an entry keeps the slot's own blocks: equal token history does not mean equal bits
+    // (another entry's blocks may come from a differently packed or split prefill), and the request restoring it
+    // must continue from exactly the state the registering request decoded from.
     bool register_prefix(int s, const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags,
-                         uint64_t* id_out) {
+                         uint64_t* id_out, bool has_logits = false) {
         const Slot& sl = slot(s);
         if (len < 1 || len > static_cast<int>(tokens.size()) || len > sl.pos) return false;
         if (has_prefix(tokens, len, tags)) return false;
@@ -424,13 +436,16 @@ public:
             if (t.offset < len) e.tags.push_back(t);
         }
         e.swa_first = has_swa() ? first : 0;
+        e.has_logits = has_logits;
         const int complete = len >> kKVBlockShift;
         Hash128 h{0x9e3779b97f4a7c15ULL, 0x6a09e667f3bcc909ULL};
         for (int b = 0; b < hi; ++b) {
             const bool whole = b < complete;
             if (whole) h = chain_hash(h, e.tokens.data() + b * kKVBlockSize, b * kKVBlockSize, e.tags);
-            if (has_full()) e.full.push_back(adopt(full_, full_index_, sl.full[b], whole, h));
-            if (has_swa() && b >= first) e.swa.push_back(adopt(swa_, swa_index_, sl.swa[b % cfg_.swa_ring_blocks], whole, h));
+            if (has_full()) e.full.push_back(adopt(full_, full_index_, sl.full[b], whole, !has_logits, h));
+            if (has_swa() && b >= first) {
+                e.swa.push_back(adopt(swa_, swa_index_, sl.swa[b % cfg_.swa_ring_blocks], whole, !has_logits, h));
+            }
         }
         lru_.push_front(std::move(e));
         if (id_out) *id_out = lru_.front().id;
@@ -544,6 +559,7 @@ private:
         std::vector<int> full;            // logical blocks [0, ceil(L / 16))
         int swa_first = 0;
         std::vector<int> swa;             // logical blocks [swa_first, ceil(L / 16))
+        bool has_logits = false;          // register_prefix
     };
 
     static const std::vector<ImageSpanTag>& no_tags() {
@@ -564,7 +580,7 @@ private:
 
     static bool entry_matches(const Entry& e, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) {
         const size_t L = e.tokens.size();
-        return L < tokens.size() && std::equal(e.tokens.begin(), e.tokens.end(), tokens.begin()) &&
+        return prefix_restorable(L, tokens.size(), e.has_logits) && std::equal(e.tokens.begin(), e.tokens.end(), tokens.begin()) &&
                tags_match(e.tags, static_cast<int>(L), tags);
     }
 
@@ -602,13 +618,13 @@ private:
     }
 
     // The block an entry references for logical block slot_blk: an identical complete block another entry already
-    // holds, else the slot's own (indexed if complete). Takes a cache reference on the result.
-    int adopt(Pool& p, HashIndex& index, int slot_blk, bool whole, const Hash128& h) {
+    // holds (when share), else the slot's own (indexed if complete). Takes a cache reference on the result.
+    int adopt(Pool& p, HashIndex& index, int slot_blk, bool whole, bool share, const Hash128& h) {
         int b = slot_blk;
         if (whole) {
             auto it = index.find(h);
             if (it != index.end()) {
-                b = it->second;
+                if (share) b = it->second;
             } else if (!p.has_hash[b]) {
                 index.emplace(h, b);
                 p.hash[b] = h;

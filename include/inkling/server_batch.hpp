@@ -103,10 +103,16 @@ private:
     void note_draft(int pos, const int32_t* toks, int n, bool images);
     // A job at its first prefill chunk can take over the draft if the draft's rows cover its restored prefix.
     bool draft_covers(const Job& j) const;
+    bool can_claim_draft(const Job& j) const { return (draft_slot_ < 0 || active_.size() == 1) && draft_covers(j); }
 
     void on_token(const JobPtr& j, int32_t t, std::optional<TokenLogprob> lp);
 
+    // A job that restored its whole prompt starts decoding here, without a prefill pass.
     void admit(const JobPtr& j);
+
+    // The job's first token, from the logits after its last prompt token (its last prefill chunk, or the checkpoint
+    // of its whole prompt). lg is the policy's to edit.
+    void emit_first(const JobPtr& j, std::vector<float>& lg);
 
     // One packed forward over the admitted requests still prefilling, oldest first, up to max_tokens (at most one
     // prefill chunk) in total; returns the tokens prefilled (0: none pending).
@@ -114,8 +120,9 @@ private:
 
     void flush_deferred_captures();
 
-    // The slot sits exactly at position target (no decode step has run on it yet).
-    void capture_prefix(const Job& j, int slot, int target);
+    // The slot sits exactly at position target (no decode step has run on it yet). logits (empty: none): the
+    // prefill's next-token logits there, for the checkpoint of the whole prompt.
+    void capture_prefix(const Job& j, int slot, int target, std::vector<float> logits);
 
     // The draft-holding request decodes speculatively while it is the only request on the GPU: nothing else decodes,
     // prefills or waits for a slot (a newcomer gets the next step, which batches as usual).
@@ -175,6 +182,7 @@ private:
         JobPtr j;
         int slot = 0;
         int target = 0;
+        std::vector<float> logits;
     };
     std::vector<DeferredCapture> deferred_captures_; // worker thread only: prompt-end checkpoints of this step
     std::mutex mu_;                   // guards pending_ / quit_

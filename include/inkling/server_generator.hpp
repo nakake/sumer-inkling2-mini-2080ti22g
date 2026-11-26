@@ -62,13 +62,16 @@ private:
     // A failed checkpoint (e.g. no pinned host memory left) only costs the reuse, never the request.
     void try_store_checkpoint(const std::vector<int32_t>& tokens,
                               const std::vector<ImageSpanTag>& tags,
-                              const std::vector<float>* draft_extra, bool from_snapshot) noexcept;
+                              const std::vector<float>* draft_extra, bool from_snapshot,
+                              const std::vector<float>* logits = nullptr) noexcept;
 
     // tokens: a prompt prefix. from_snapshot: the engine has moved past it and the conv state (and draft_extra)
     // were snapshotted when this request's prefill reached it; otherwise the engine and draft sit exactly there.
+    // logits: the prefill's next-token logits at tokens.size() (PrefixCheckpoint::logits), for the whole prompt.
     void store_checkpoint(const std::vector<int32_t>& tokens,
                           const std::vector<ImageSpanTag>& tags,
-                          const std::vector<float>* draft_extra, bool from_snapshot);
+                          const std::vector<float>* draft_extra, bool from_snapshot,
+                          const std::vector<float>* logits = nullptr);
 
     InklingEngine& engine_;
     const InklingTokenizer& tok_;

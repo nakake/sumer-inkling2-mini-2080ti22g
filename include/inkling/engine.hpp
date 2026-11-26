@@ -106,9 +106,13 @@ struct PrefixCheckpoint {
     PinnedBytes kv;    // per layer: K rows then V rows of the stored positions, in position order
     PinnedBytes conv;  // the whole short-conv slab
     PinnedBytes draft; // DSpark context K/V + extra feature (empty without a draft model)
+    // Softcapped next-token logits at tokens.size() (n_vocab_unpadded) as the prefill that reached it returned them,
+    // kept for a checkpoint of a whole prompt: the same prompt then restores it and samples its first token from
+    // them (prefix_restorable). Empty for a shared-prefix checkpoint.
+    std::vector<float> logits;
     size_t bytes() const {
         return tokens.size() * sizeof(int32_t) + image_tags.size() * sizeof(ImageSpanTag) +
-               kv.size() + conv.size() + draft.size();
+               kv.size() + conv.size() + draft.size() + logits.size() * sizeof(float);
     }
 };
 
@@ -238,15 +242,22 @@ public:
     // need fits in the free + evictable blocks; blocks of the entry keep_tokens / keep_tags would restore excluded.
     bool paged_can_allocate(const PagedBlockNeed& need, const std::vector<int32_t>* keep_tokens = nullptr,
                             const std::vector<ImageSpanTag>* keep_tags = nullptr) const;
-    // Length of the longest registered strict prefix of tokens (no LRU / stats side effects).
+    // Length of the longest registered prefix of tokens a request can restore (PagedKVManager::match_len; no LRU /
+    // stats side effects).
     int paged_match_prefix(const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags) const;
     bool paged_has_prefix(const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags) const;
     // Maps the longest matching prefix's blocks into the (reset) slot and restores its short-conv state; returns
-    // the restored length (0: miss). No K/V bytes move.
-    int paged_restore_prefix(int slot, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags);
+    // the restored length (0: miss). No K/V bytes move. A restore of all of tokens copies the entry's next-token
+    // logits into *logits.
+    int paged_restore_prefix(int slot, const std::vector<int32_t>& tokens, const std::vector<ImageSpanTag>& tags,
+                             std::vector<float>* logits = nullptr);
     // Registers tokens[0, len) of a slot sitting at position len: references its blocks and snapshots the
-    // short-conv state to pinned host memory. No K/V bytes move. False if already registered.
-    bool paged_register_prefix(int slot, const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags);
+    // short-conv state to pinned host memory. No K/V bytes move. False if already registered. logits (empty:
+    // none): the next-token logits at len, kept so that a prompt of exactly len tokens restores the entry.
+    bool paged_register_prefix(int slot, const std::vector<int32_t>& tokens, int len, const std::vector<ImageSpanTag>& tags,
+                               std::vector<float> logits = {});
+    // Host memory the registered prefixes hold (short-conv snapshots and next-token logits).
+    size_t paged_prefix_host_bytes() const;
     bool paged_check_invariants(std::string* why = nullptr) const;
     void paged_clear_prefixes();
     int paged_swa_ring_blocks() const { return paged_swa_ring_; }
@@ -513,6 +524,7 @@ private:
     std::vector<CowCopyOp> cow_ops_;
     std::unordered_map<uint64_t, PinnedBytes> paged_conv_; // prefix entry id -> short-conv snapshot
     std::vector<PinnedBytes> paged_conv_spare_;
+    std::unordered_map<uint64_t, std::vector<float>> paged_logits_; // prefix entry id -> next-token logits (if kept)
     void init_paged_pools();
     // Maps blocks for [pos, pos + n) of a slot and queues the copy-on-write launches (tables not uploaded yet).
     void paged_prepare(int slot, int pos, int n);

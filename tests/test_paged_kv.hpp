@@ -186,6 +186,30 @@ inline void test_paged_kv(const std::function<void(bool, const std::string&)>& c
         inv(m, "paged: invariants after dedup");
     }
 
+    // Whole-prompt entries (registered with logits): a prompt equal to the entry restores it whole, and the entry
+    // keeps the registering slot's own blocks even where another entry holds blocks of the same token history.
+    {
+        PagedKVManager m(geometry(3, 64, 64));
+        std::vector<CowCopyOp> cow;
+        const auto sys = seq(48, 4000);
+        const auto p = cat(sys, seq(20, 1)); // 68 tokens
+        m.prepare_write(0, 0, 48, cow);
+        m.prepare_write(1, 0, 68, cow); // the same 48-token history again, in slot 1's own blocks
+        check(m.register_prefix(0, p, 48, none, nullptr), "paged whole: shared-prefix entry");
+        check(m.match_len(p, none) == 48, "paged whole: before the whole-prompt entry the strict prefix matches");
+        check(m.register_prefix(1, p, 68, none, nullptr, true), "paged whole: whole-prompt entry");
+        check(m.match_len(p, none) == 68 && m.match_len(cat(p, {9}), none) == 68 && m.match_len(cat(sys, {7}), none) == 48,
+              "paged whole: the equal prompt and a longer one match it, a diverging one the shared prefix");
+        check(m.restore_prefix(2, p, none, nullptr) == 68 && m.slot_pos(2) == 68, "paged whole: restore maps all 68 tokens");
+        bool own = true;
+        for (int pos = 0; pos < 68; ++pos) {
+            own &= m.full_block_of(2, pos) == m.full_block_of(1, pos) && m.swa_block_of(2, pos) == m.swa_block_of(1, pos);
+        }
+        check(own && m.full_block_of(2, 0) != m.full_block_of(0, 0),
+              "paged whole: the restored blocks are the registering slot's, not the shared-prefix entry's");
+        inv(m, "paged whole: invariants");
+    }
+
     // LRU eviction with shared parent blocks, OOM and can_allocate.
     {
         PagedKVManager m(geometry(2, 12, 12));

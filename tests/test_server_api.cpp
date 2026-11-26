@@ -10,6 +10,7 @@
 #include "inkling/logprobs.hpp"
 #include "inkling/openai_api.hpp"
 #include "inkling/server_auth.hpp"
+#include "inkling/server_common.hpp"
 #include "inkling/server_metrics.hpp"
 #include "inkling/tokenizer.hpp"
 #include "test_exif_orientation.hpp"
@@ -1082,6 +1083,37 @@ void test_vision_api_and_image_decode(const InklingTokenizer& tok) {
               }) == 400, "non-data URL rejected");
     }
 }
+
+// Host prefix checkpoints: the longest restorable prefix wins, and a prompt equal to a checkpoint restores it only
+// when the checkpoint holds the first-token logits.
+void test_prefix_checkpoint_cache() {
+    std::printf("[prefix checkpoint cache]\n");
+    auto prompt = [](int n) {
+        PromptInput pi;
+        for (int i = 0; i < n; ++i) pi.tokens.push_back(100 + i);
+        return pi;
+    };
+    auto checkpoint = [&](int n, int n_logits) {
+        PrefixCheckpoint cp;
+        cp.tokens = prompt(n).tokens;
+        cp.logits.assign(n_logits, 0.25f);
+        return cp;
+    };
+    PrefixCheckpointCache cache(4);
+    cache.store(checkpoint(40, 0));
+    cache.store(checkpoint(64, 0));
+    const PrefixCheckpoint* cp = cache.find(prompt(64));
+    check(cp && cp->tokens.size() == 40, "cache: a checkpoint of the whole prompt without logits is not restored");
+    cache.store(checkpoint(64, 8));
+    cp = cache.find(prompt(64));
+    check(cp && cp->tokens.size() == 64 && cp->logits.size() == 8, "cache: the whole prompt with its logits is restored whole");
+    cp = cache.find(prompt(90));
+    check(cp && cp->tokens.size() == 64, "cache: a longer prompt restores it as a strict prefix");
+    cp = cache.find(prompt(50));
+    check(cp && cp->tokens.size() == 40, "cache: a shorter prompt restores the longest strict prefix");
+    check(!cache.find(prompt(30)), "cache: no prefix of a short prompt");
+    check(checkpoint(64, 8).bytes() == 64 * sizeof(int32_t) + 8 * sizeof(float), "cache: bytes() counts the logits row");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1127,6 +1159,7 @@ int main(int argc, char** argv) {
     with_tok("logprobs", [](const InklingTokenizer& tok) { test_logprobs(tok, check); });
     std::printf("[prefix checkpoint planning]\n");
     test_prefix_plan(check);
+    test_prefix_checkpoint_cache();
     std::printf("[paged K/V block manager]\n");
     test_paged_kv(check);
 
