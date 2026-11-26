@@ -154,6 +154,7 @@ struct CliArgs {
     DSparkOptions dspark;
     std::string eval_dump;
     std::string ngram_dump;
+    std::string dump_out;
     std::string host = "127.0.0.1";
     int port = 8089;
     std::string mmproj;
@@ -217,6 +218,7 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--quiet") a.quiet = true;
         else if (k == "--draft-model") a.draft_model = next();
         else if (k == "--ngram-dump") a.ngram_dump = next();
+        else if (k == "--dump-out") a.dump_out = next();
         else if (k == "--draft-n") a.dspark.max_draft = std::stoi(next());
         else if (k == "--dspark-fuse") a.dspark.fuse_mode = std::stoi(next());
         else if (k == "--dspark-markov") a.dspark.markov_mode = std::stoi(next());
@@ -623,6 +625,80 @@ int run_ngram_eval(LoadedModel& m, InklingEngine& engine, const CliArgs& args) {
     if (!args.ngram_dump.empty() && !NgramEval::write_jsonl(args.ngram_dump, steps)) {
         throw std::runtime_error("cannot write --ngram-dump " + args.ngram_dump);
     }
+    return 0;
+}
+
+// Offline draft research (DFlash2 evaluation): the target generates greedily exactly as dspark-eval does (same blocks,
+// same [ids]); every position's 4 draft features (inputs of target layers 5 / 23 / 41 = outputs of logical steps
+// 4 / 22 / 40, and the final hidden = target layer 48, dspark.cpp feature_steps_) are written to <prefix>.f32 as
+// [P + G - 1][4][n_embd] float32, so row t feeds the LM head prediction of seq[t + 1] (seq = prompt + gen).
+int run_dump_features(LoadedModel& m, InklingEngine& engine, const CliArgs& args) {
+    if (args.dump_out.empty()) throw std::runtime_error("--dump-out <prefix> required for dump-features");
+    const int E = engine.config().n_embd;
+    const int steps[3] = {4, 22, 40};
+    std::vector<float> feats;
+    auto grab = [&](int n) {
+        const size_t base = feats.size();
+        feats.resize(base + static_cast<size_t>(n) * 4 * E);
+        std::vector<float> tmp(static_cast<size_t>(n) * E);
+        for (int k = 0; k < 4; ++k) {
+            const float* src = k < 3 ? engine.layer_output_ptr(steps[k]) : engine.final_hidden_ptr();
+            CUDA_CHECK(cudaMemcpyAsync(tmp.data(), src, tmp.size() * sizeof(float), cudaMemcpyDeviceToHost, engine.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(engine.stream()));
+            for (int r = 0; r < n; ++r)
+                std::memcpy(&feats[base + (static_cast<size_t>(r) * 4 + k) * E], &tmp[static_cast<size_t>(r) * E], E * sizeof(float));
+        }
+    };
+    struct TapGuard {
+        InklingEngine& e;
+        bool prev;
+        ~TapGuard() { e.set_final_hidden_tap(prev); e.set_chunk_callback(nullptr); }
+    } guard{engine, engine.final_hidden_tap()};
+    engine.set_final_hidden_tap(true);
+    engine.set_chunk_callback([&](int, int n) { grab(n); });
+    const std::string full_prompt = args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt;
+    std::vector<int32_t> prompt_toks = args.raw_tokens.empty() ? m.tok.encode(full_prompt) : parse_csv_tokens(args.raw_tokens);
+    std::vector<float> logits;
+    engine.reset();
+    engine.prefill(prompt_toks, &logits);
+    engine.set_chunk_callback(nullptr);
+    int32_t anchor = argmax_vec(logits);
+    std::vector<int32_t> gen{anchor};
+    for (int step = 0; step < args.max_tokens; ++step) {
+        anchor = engine.decode_step(anchor, args.sampler, nullptr);
+        grab(1);
+        gen.push_back(anchor);
+        if (anchor == m.tok.eos_id() || anchor == m.tok.eot_id()) break;
+    }
+    std::printf("[Dump] target ");
+    print_ids_digest(gen);
+    std::ofstream bin(args.dump_out + ".f32", std::ios::binary | std::ios::trunc);
+    bin.write(reinterpret_cast<const char*>(feats.data()), static_cast<std::streamsize>(feats.size() * sizeof(float)));
+    EvalPhaseTracker tracker;
+    tracker.ids = ChatTokenIds::from(m.tok);
+    for (int32_t t : prompt_toks) tracker.feed(t);
+    tracker.feed(gen[0]);
+    std::string j = "{\"prompt_len\":" + std::to_string(prompt_toks.size()) + ",\"n_embd\":" + std::to_string(E) +
+                    ",\"n_rows\":" + std::to_string(feats.size() / (4 * E)) + ",\"feature_layers\":[5,23,41,48]";
+    auto arr = [&](const char* name, const std::vector<int32_t>& v) {
+        j += std::string(",\"") + name + "\":[";
+        for (size_t i = 0; i < v.size(); ++i) j += (i ? "," : "") + std::to_string(v[i]);
+        j += "]";
+    };
+    arr("prompt_tokens", prompt_toks);
+    arr("gen_tokens", gen);
+    std::string phases = ",\"phase\":[", jas = ",\"ja\":[";
+    for (size_t i = 0; i + 1 < gen.size(); ++i) { // block i is bucketed by gen[i + 1], as in dspark-eval
+        phases += std::string(i ? "," : "") + "\"" + EvalPhaseTracker::name(tracker.phase) + "\"";
+        jas += std::string(i ? "," : "") + (has_ja_codepoint(m.tok.decode_token(gen[i + 1])) ? "true" : "false");
+        tracker.feed(gen[i + 1]);
+    }
+    j += phases + "]" + jas + "]}\n";
+    std::ofstream js(args.dump_out + ".json", std::ios::binary | std::ios::trunc);
+    js << j;
+    if (!bin || !js) throw std::runtime_error("--dump-out: write failed for " + args.dump_out);
+    std::printf("[Dump] prompt=%zu gen=%zu rows=%zu -> %s.{f32,json}\n", prompt_toks.size(), gen.size(),
+                feats.size() / (4 * E), args.dump_out.c_str());
     return 0;
 }
 
@@ -1036,6 +1112,7 @@ int main(int argc, char** argv) {
             return run_dspark_eval(m, engine, args);
         }
         if (args.mode == "ngram-eval") return run_ngram_eval(m, engine, args);
+        if (args.mode == "dump-features") return run_dump_features(m, engine, args);
 
         if (args.mode == "serve") return run_serve(ctx);
         if (args.mode == "verify-logits") return run_verify_logits(ctx);
