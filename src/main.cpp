@@ -6,6 +6,7 @@
 #include "inkling/image_decode.hpp"
 #include "inkling/ngram_eval.hpp"
 #include "inkling/openai_api.hpp"
+#include "inkling/quality_metrics.hpp"
 #include "inkling/sampling.hpp"
 #include "inkling/server.hpp"
 #include "inkling/tokenizer.hpp"
@@ -19,6 +20,8 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <optional>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -41,7 +44,7 @@ void print_usage(const char* prog) {
     std::printf(
         "Usage: %s [options]\n"
         "  --model <path>            Mainline / Unsloth / Custom Inkling 2 GGUF path\n"
-        "  --mode <run|bench|bench-batch|verify-logits|compare-models|dspark-eval|ngram-eval|serve>\n"
+        "  --mode <run|bench|bench-batch|verify-logits|compare-models|dspark-eval|ngram-eval|nll|serve>\n"
         "  --host <addr>             HTTP server bind host (default: 127.0.0.1)\n"
         "  --port <int>              HTTP server bind port (default: 8089)\n"
         "  --model2 <path>           Second GGUF for compare-models logit verification\n"
@@ -81,7 +84,15 @@ void print_usage(const char* prog) {
         "  --prefill-fp32-accum      Grouped MoE prefill with strict FP32 accumulation (default: FP16 + flush)\n"
         "  --prefix-cache-slots <n>  serve: host prefix checkpoints kept (default: 4, 0 disables reuse; with paged\n"
         "                            K/V the prefixes stay on the GPU, up to 32, evicted LRU when blocks run out)\n"
-        "  --dump-logits <path>      Save last-token float32 logits to binary file\n"
+        "  --dump-logits <path>      verify-logits: save last-token float32 logits to binary file. nll: write the\n"
+        "                            full-vocab reference logit archive (every position of every sequence)\n"
+        "  --corpus <path>           nll: .jsonl (one sequence per line: \"text\", \"messages\" [+ \"tools\"] or\n"
+        "                            \"tokens\"; optional \"id\" / \"lang\" / \"domain\") or a text file (one sequence)\n"
+        "  --compare-logits <path>   nll: compare against a --dump-logits archive (KLD, top-1, paired dNLL, Gate 1)\n"
+        "  --quality-json <path>     nll: write the --compare-logits summary and Gate 1 verdict as JSON\n"
+        "  --nll-out <path>          nll: write per-sequence and aggregate NLL / PPL as JSON\n"
+        "  --logits-dtype <f16|f32>  nll --dump-logits storage (default: f16)\n"
+        "  --bootstrap-n <int>       nll --compare-logits paired bootstrap resamples (default: 2000)\n"
         "  --verify-decode <int>     verify-logits: also run N greedy decode steps and append their logits\n"
         "  --quiet                   Minimal output\n"
         "  --draft-model <path>      DSpark or DFlash2 draft GGUF: speculative decoding in run / serve mode\n"
@@ -149,6 +160,12 @@ struct CliArgs {
     bool prefill_fp32_accum = false;
     int prefix_cache_slots = 4;
     std::string dump_logits;
+    std::string corpus;
+    std::string compare_logits;
+    std::string quality_json;
+    std::string nll_out;
+    quality::LogitDType logits_dtype = quality::LogitDType::F16;
+    int bootstrap_n = 2000;
     int verify_decode = 0;
     bool quiet = false;
     std::string draft_model;
@@ -216,6 +233,12 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--prefill-fp32-accum") a.prefill_fp32_accum = true;
         else if (k == "--prefix-cache-slots") a.prefix_cache_slots = std::stoi(next());
         else if (k == "--dump-logits") a.dump_logits = next();
+        else if (k == "--corpus") a.corpus = next();
+        else if (k == "--compare-logits") a.compare_logits = next();
+        else if (k == "--quality-json") a.quality_json = next();
+        else if (k == "--nll-out") a.nll_out = next();
+        else if (k == "--logits-dtype") a.logits_dtype = quality::parse_logit_dtype(next());
+        else if (k == "--bootstrap-n") a.bootstrap_n = std::stoi(next());
         else if (k == "--verify-decode") a.verify_decode = std::stoi(next());
         else if (k == "--quiet") a.quiet = true;
         else if (k == "--draft-model") a.draft_model = next();
@@ -268,6 +291,13 @@ CliArgs parse_args(int argc, char** argv) {
     if (a.max_batch < 1 || a.max_batch > InklingEngine::kMaxBatch) {
         throw std::runtime_error("--max-batch must be in [1, " + std::to_string(InklingEngine::kMaxBatch) + "]");
     }
+    if (!a.quality_json.empty() && a.compare_logits.empty()) {
+        throw std::runtime_error("--quality-json requires --compare-logits <ref.bin>");
+    }
+    if (a.mode == "nll" && !a.dump_logits.empty() && !a.compare_logits.empty()) {
+        throw std::runtime_error("--dump-logits and --compare-logits are separate runs (one model per process)");
+    }
+    if (a.bootstrap_n < 1) throw std::runtime_error("--bootstrap-n must be >= 1");
     if (a.paged_kv < 0) a.paged_kv = a.max_batch > 1 ? 1 : 0;
     if (a.kv_pool_mb < 0) throw std::runtime_error("--kv-pool-mb must be >= 0");
     if (a.max_batch > 1) {
@@ -948,7 +978,7 @@ int run_verify_logits(const ModeContext& c) {
 
 // Teacher-forced mean NLL over the prompt: batched prefill logits, then the first -n tokens again
 // through B=1 decode_step (the decode kernels), as a quality metric independent of rounding order.
-int run_nll(const ModeContext& c) {
+int run_nll_single(const ModeContext& c) {
     const auto& [args, m, vision, engine] = c;
     std::vector<int32_t> toks = args.raw_tokens.empty() ? m.tok.encode(args.chat ? m.tok.format_chat({user_message(args.prompt)}) : args.prompt)
                                                         : parse_csv_tokens(args.raw_tokens);
@@ -982,6 +1012,264 @@ int run_nll(const ModeContext& c) {
                 toks.size() - 1, s_pf / (toks.size() - 1), static_cast<double>(top1_pf) / (toks.size() - 1),
                 nd, nd ? s_dc / nd : 0.0);
     return 0;
+}
+
+// Q0 quality harness: --mode nll with --corpus / --dump-logits / --compare-logits.
+
+struct EvalSeq {
+    std::string id, lang, domain;
+    std::vector<int32_t> toks;
+};
+
+std::string json_str_field(const Json& j, const char* key, const std::string& fallback) {
+    const Json* v = j.get(key);
+    return v && v->is_str() ? v->str : fallback;
+}
+
+// A "messages" record is rendered exactly as the server renders a request (tools declaration included), without
+// a generation prompt: the transcript's last turn is the text being scored.
+std::vector<int32_t> tokenize_record(const Json& rec, const InklingTokenizer& tok, const std::string& where) {
+    if (const Json* t = rec.get("tokens"); t && t->is_arr()) {
+        std::vector<int32_t> out;
+        for (const Json& v : t->arr) out.push_back(static_cast<int32_t>(v.num));
+        return out;
+    }
+    if (const Json* t = rec.get("text"); t && t->is_str()) return tok.encode(t->str);
+    const Json* msgs = rec.get("messages");
+    if (!msgs || !msgs->is_arr()) throw std::runtime_error(where + ": needs \"text\", \"messages\" or \"tokens\"");
+    Json req;
+    req.type = Json::Type::Object;
+    req.keys.push_back("messages");
+    req.vals.push_back(*msgs);
+    if (const Json* tools = rec.get("tools")) {
+        req.keys.push_back("tools");
+        req.vals.push_back(*tools);
+    }
+    ChatRequest cr = parse_chat_request(req);
+    cr.fmt.add_generation_prompt = false;
+    return tok.encode(tok.format_chat(cr.messages, cr.fmt));
+}
+
+std::string read_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open " + path);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+bool ends_with(const std::string& s, const std::string& suf) {
+    return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+// Without --corpus the single sequence is the --prompt / --raw-tokens one, as in the plain NLL mode.
+std::vector<EvalSeq> load_eval_sequences(const CliArgs& args, const InklingTokenizer& tok) {
+    std::vector<EvalSeq> seqs;
+    if (args.corpus.empty()) {
+        EvalSeq s{"prompt", "", "", {}};
+        s.toks = args.raw_tokens.empty()
+                     ? tok.encode(args.chat ? tok.format_chat({user_message(args.prompt)}) : args.prompt)
+                     : parse_csv_tokens(args.raw_tokens);
+        seqs.push_back(std::move(s));
+        return seqs;
+    }
+    if (!ends_with(args.corpus, ".jsonl")) {
+        seqs.push_back({args.corpus, "", "", tok.encode(read_file(args.corpus))});
+        return seqs;
+    }
+    std::ifstream in(args.corpus);
+    if (!in) throw std::runtime_error("cannot open " + args.corpus);
+    std::string line;
+    for (int ln = 1; std::getline(in, line); ++ln) {
+        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        const std::string where = args.corpus + ":" + std::to_string(ln);
+        const Json rec = parse_json(line);
+        EvalSeq s;
+        s.id = json_str_field(rec, "id", "line" + std::to_string(ln));
+        s.lang = json_str_field(rec, "lang", "");
+        s.domain = json_str_field(rec, "domain", "");
+        s.toks = tokenize_record(rec, tok, where);
+        seqs.push_back(std::move(s));
+    }
+    if (seqs.empty()) throw std::runtime_error(args.corpus + ": no sequences");
+    return seqs;
+}
+
+struct NllTally {
+    int n = 0;
+    double sum_nll = 0.0;
+    int top1 = 0;
+    void add(const NllTally& o) { n += o.n; sum_nll += o.sum_nll; top1 += o.top1; }
+    double mean() const { return n ? sum_nll / n : 0.0; }
+    double top1_rate() const { return n ? static_cast<double>(top1) / n : 0.0; }
+};
+
+std::string nll_tally_json(const NllTally& t) {
+    return "\"n_tokens\":" + std::to_string(t.n) + ",\"mean_nll\":" + quality::json_num(t.mean()) +
+           ",\"ppl\":" + quality::json_num(std::exp(t.mean())) + ",\"top1_acc\":" + quality::json_num(t.top1_rate());
+}
+
+void write_text_file(const std::string& path, const std::string& body) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << body << "\n";
+    if (!out) throw std::runtime_error("write failed: " + path);
+}
+
+std::string seq_meta_json(const EvalSeq& s) {
+    return "\"id\":" + jstr(s.id) + ",\"lang\":" + jstr(s.lang) + ",\"domain\":" + jstr(s.domain);
+}
+
+void write_nll_json(const std::string& path, const std::vector<EvalSeq>& seqs, const std::vector<NllTally>& per) {
+    NllTally total;
+    std::map<std::string, NllTally> by_lang;
+    std::string docs;
+    for (size_t d = 0; d < seqs.size(); ++d) {
+        total.add(per[d]);
+        by_lang[seqs[d].lang].add(per[d]);
+        docs += (d ? "," : "") + std::string("{") + seq_meta_json(seqs[d]) + "," + nll_tally_json(per[d]) + "}";
+    }
+    std::string langs;
+    for (const auto& [lang, t] : by_lang) langs += (langs.empty() ? "" : ",") + jstr(lang) + ":{" + nll_tally_json(t) + "}";
+    write_text_file(path, "{\"aggregate\":{" + nll_tally_json(total) + "},\"by_lang\":{" + langs + "},\"docs\":[" + docs + "]}");
+}
+
+void print_quality_summary(const quality::QualitySummary& s, const quality::GateResult& g,
+                           const quality::GateThresholds& t) {
+    auto ok = [](bool v) { return v ? "PASS" : "FAIL"; };
+    std::printf("[Quality] tokens=%d docs=%d\n", s.n_tokens, s.n_docs);
+    std::printf("[Quality] KLD nat: mean=%.6f p50=%.6f p95=%.6f p99=%.6f max=%.6f\n", s.kld.mean, s.kld.p50, s.kld.p95,
+                s.kld.p99, s.kld.max);
+    std::printf("[Quality] NLL ref=%.6f cand=%.6f delta=%+.6f (%+.4f%%) | PPL ref=%.4f cand=%.4f (%+.4f%%)\n",
+                s.mean_nll_ref, s.mean_nll_cand, s.delta_nll_mean, 100.0 * s.delta_nll_rel, s.ppl_ref, s.ppl_cand,
+                100.0 * s.ppl_rel);
+    std::printf("[Quality] paired dNLL rel CI95 token=[%+.4f%%, %+.4f%%]", 100.0 * s.boot_token.delta_nll_rel_ci95_low,
+                100.0 * s.boot_token.delta_nll_rel_ci95_high);
+    if (s.boot_doc) {
+        std::printf(" doc=[%+.4f%%, %+.4f%%]", 100.0 * s.boot_doc->delta_nll_rel_ci95_low,
+                    100.0 * s.boot_doc->delta_nll_rel_ci95_high);
+    }
+    std::printf(" (%d resamples)\n", s.boot_token.n_resamples);
+    std::printf("[Quality] top1 agreement=%.4f%%\n", 100.0 * s.top1_rate);
+    std::printf("[Gate1] %s | KLD mean %.6f <= %.3f %s | KLD p99 %.6f <= %.2f %s | dNLL upper95 %+.4f%% <= %+.2f%% %s | "
+                "top1 %.4f%% >= %.2f%% %s\n",
+                ok(g.pass()), s.kld.mean, t.kld_mean_max, ok(g.kld_mean_ok), s.kld.p99, t.kld_p99_max,
+                ok(g.kld_p99_ok), 100.0 * s.delta_nll_rel_upper95(), 100.0 * t.delta_nll_rel_upper95_max,
+                ok(g.delta_nll_ok), 100.0 * s.top1_rate, 100.0 * t.top1_rate_min, ok(g.top1_ok));
+}
+
+void write_quality_json(const std::string& path, const CliArgs& args, const std::vector<EvalSeq>& seqs,
+                        const quality::QualityAccumulator& acc, const quality::QualitySummary& s,
+                        const quality::GateResult& g, const quality::GateThresholds& t) {
+    const auto rows = acc.doc_rows();
+    std::string docs;
+    struct LangAgg { int n = 0; double kld = 0.0, nr = 0.0, nc = 0.0; };
+    std::map<std::string, LangAgg> by_lang;
+    for (size_t d = 0; d < seqs.size() && d < rows.size(); ++d) {
+        const auto& r = rows[d];
+        const double rel = r.nll_ref > 0.0 ? r.nll_cand / r.nll_ref - 1.0 : 0.0;
+        docs += (d ? "," : "") + std::string("{") + seq_meta_json(seqs[d]) + ",\"n_tokens\":" + std::to_string(r.n) +
+                ",\"kld_mean\":" + quality::json_num(r.kld_mean) + ",\"mean_nll_ref\":" + quality::json_num(r.nll_ref) +
+                ",\"mean_nll_cand\":" + quality::json_num(r.nll_cand) + ",\"delta_nll_rel\":" + quality::json_num(rel) +
+                ",\"top1_rate\":" + quality::json_num(r.top1_rate) + "}";
+        LangAgg& a = by_lang[seqs[d].lang];
+        a.n += r.n;
+        a.kld += r.kld_mean * r.n;
+        a.nr += r.nll_ref * r.n;
+        a.nc += r.nll_cand * r.n;
+    }
+    std::string langs;
+    for (const auto& [lang, a] : by_lang) {
+        langs += (langs.empty() ? "" : ",") + jstr(lang) + ":{\"n_tokens\":" + std::to_string(a.n) +
+                 ",\"kld_mean\":" + quality::json_num(a.n ? a.kld / a.n : 0.0) +
+                 ",\"delta_nll_rel\":" + quality::json_num(a.nr > 0.0 ? a.nc / a.nr - 1.0 : 0.0) + "}";
+    }
+    write_text_file(path, "{\"reference\":" + jstr(args.compare_logits) + ",\"candidate_model\":" + jstr(args.model) +
+                              ",\"summary\":" + quality::summary_json(s, g, t) + ",\"by_lang\":{" + langs +
+                              "},\"docs\":[" + docs + "]}");
+}
+
+// One prefill per sequence; position i's logits predict toks[i + 1]. Prefill only: the -n decode re-check of the
+// single-prompt mode is skipped because the archive compares the path the reference run took.
+int run_nll_corpus(const ModeContext& c) {
+    const auto& [args, m, vision, engine] = c;
+    const std::vector<EvalSeq> seqs = load_eval_sequences(args, m.tok);
+    const int nv = m.cfg.n_vocab_unpadded;
+    std::vector<std::vector<int32_t>> docs;
+    for (const EvalSeq& s : seqs) {
+        if (s.toks.size() < 2) throw std::runtime_error("sequence '" + s.id + "' has fewer than 2 tokens");
+        if (static_cast<int>(s.toks.size()) > engine.max_context()) {
+            throw std::runtime_error("sequence '" + s.id + "' (" + std::to_string(s.toks.size()) +
+                                     " tokens) exceeds --ctx " + std::to_string(engine.max_context()));
+        }
+        docs.push_back(s.toks);
+    }
+    std::optional<quality::LogitArchiveWriter> writer;
+    std::optional<quality::LogitArchiveReader> reader;
+    if (!args.dump_logits.empty()) writer.emplace(args.dump_logits, docs, nv, args.logits_dtype);
+    if (!args.compare_logits.empty()) {
+        reader.emplace(args.compare_logits);
+        reader->verify_matches(docs, static_cast<uint32_t>(nv));
+    }
+    const uint64_t rows = quality::archive_rows(docs);
+    std::printf("[NLL] %zu sequences, %llu scored positions, vocab %d%s%s\n", seqs.size(),
+                static_cast<unsigned long long>(rows), nv, writer ? ", dumping reference logits" : "",
+                reader ? ", comparing against reference" : "");
+
+    quality::QualityAccumulator acc;
+    std::vector<NllTally> per(seqs.size());
+    std::vector<float> all, ref(static_cast<size_t>(nv));
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t d = 0; d < seqs.size(); ++d) {
+        const auto& toks = seqs[d].toks;
+        engine.reset();
+        engine.prefill(toks, nullptr, &all);
+        if (all.size() != toks.size() * static_cast<size_t>(nv)) {
+            throw std::runtime_error("prefill returned " + std::to_string(all.size()) + " logits, expected " +
+                                     std::to_string(toks.size() * static_cast<size_t>(nv)));
+        }
+        for (size_t i = 0; i + 1 < toks.size(); ++i) {
+            float* lg = all.data() + i * nv;
+            const int target = toks[i + 1];
+            per[d].n += 1;
+            per[d].sum_nll += quality::token_nll(lg, nv, target);
+            per[d].top1 += quality::argmax(lg, nv) == target;
+            if (writer) writer->write_row(lg);
+            if (!reader) continue;
+            reader->read_row(ref.data());
+            quality::round_through(reader->header().dtype, lg, static_cast<size_t>(nv));
+            acc.add(static_cast<int>(d), quality::compare_token(ref.data(), lg, nv, target));
+        }
+        if (!args.quiet) {
+            std::printf("[NLL] seq %zu %s lang=%s domain=%s n=%d mean_nll=%.6f ppl=%.4f top1_acc=%.4f\n", d,
+                        seqs[d].id.c_str(), seqs[d].lang.c_str(), seqs[d].domain.c_str(), per[d].n, per[d].mean(),
+                        std::exp(per[d].mean()), per[d].top1_rate());
+        }
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    NllTally total;
+    for (const NllTally& t : per) total.add(t);
+    std::printf("[NLL] aggregate: n=%d mean_nll=%.6f ppl=%.4f top1_acc=%.4f (%.1f s)\n", total.n, total.mean(),
+                std::exp(total.mean()), total.top1_rate(), secs);
+    if (writer) {
+        writer->finish();
+        std::printf("[NLL] wrote %llu %s rows to %s\n", static_cast<unsigned long long>(writer->rows_written()),
+                    args.logits_dtype == quality::LogitDType::F16 ? "f16" : "f32", args.dump_logits.c_str());
+    }
+    if (!args.nll_out.empty()) write_nll_json(args.nll_out, seqs, per);
+    if (!reader) return 0;
+
+    const quality::GateThresholds thr;
+    const quality::QualitySummary s = acc.summarize(args.bootstrap_n);
+    const quality::GateResult g = quality::evaluate_gate1(s, thr);
+    print_quality_summary(s, g, thr);
+    if (!args.quality_json.empty()) write_quality_json(args.quality_json, args, seqs, acc, s, g, thr);
+    return 0;
+}
+
+int run_nll(const ModeContext& c) {
+    const CliArgs& a = c.args;
+    const bool harness = !a.corpus.empty() || !a.dump_logits.empty() || !a.compare_logits.empty() || !a.nll_out.empty();
+    return harness ? run_nll_corpus(c) : run_nll_single(c);
 }
 
 int run_bench(InklingEngine& engine, const CliArgs& args) {

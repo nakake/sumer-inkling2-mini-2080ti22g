@@ -12,6 +12,7 @@
 #include "inkling/logprobs.hpp"
 #include "inkling/ngram_eval.hpp"
 #include "inkling/openai_api.hpp"
+#include "inkling/quality_metrics.hpp"
 #include "inkling/sampling.hpp"
 #include "inkling/server_auth.hpp"
 #include "inkling/server_common.hpp"
@@ -36,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <new>
@@ -1575,6 +1577,197 @@ void test_spec_gate() {
     check(drive(60, kProbe, mixed) == drive(60, kProbe, mixed, true), "spec gate: decisions do not depend on timing");
 }
 
+// Q0 quality harness: KLD / NLL numerics, the paired bootstrap, Gate 1 and the reference logit archive.
+void test_quality_metrics() {
+    namespace q = inkling::quality;
+    std::printf("[quality metrics]\n");
+    const auto finite = [](double v) { return std::isfinite(v); };
+
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    const int V = 4096;
+    std::vector<float> a(V), b(V);
+    for (float& x : a) x = nd(rng);
+    const q::TokenCompare same = q::compare_token(a.data(), a.data(), V, 17);
+    check(same.kld == 0.0 && same.top1_match && same.delta_nll() == 0.0, "identical logits: KLD 0, top-1, dNLL 0");
+
+    // P = softmax(log p), Q = softmax(log q) with p = (0.5, 0.25, 0.25), q = (0.25, 0.5, 0.25):
+    // KL = 0.5 ln 2 + 0.25 ln 0.5 = 0.25 ln 2. A constant shift of the logits must not change it.
+    const std::vector<float> lp = {std::log(0.5f) + 3.0f, std::log(0.25f) + 3.0f, std::log(0.25f) + 3.0f};
+    const std::vector<float> lq = {std::log(0.25f) - 5.0f, std::log(0.5f) - 5.0f, std::log(0.25f) - 5.0f};
+    const q::TokenCompare an = q::compare_token(lp.data(), lq.data(), 3, 1);
+    check(std::fabs(an.kld - 0.25 * std::log(2.0)) < 1e-6, "analytic KLD 0.25 ln 2");
+    check(std::fabs(an.nll_ref - std::log(4.0)) < 1e-6 && std::fabs(an.nll_cand - std::log(2.0)) < 1e-6,
+          "analytic target NLL ref ln 4, cand ln 2");
+    check(!an.top1_match, "analytic top-1 differs");
+
+    std::vector<double> ls;
+    q::log_softmax(lp.data(), 3, ls);
+    check(std::fabs(std::exp(ls[0]) + std::exp(ls[1]) + std::exp(ls[2]) - 1.0) < 1e-12, "log_softmax sums to 1");
+
+    std::vector<float> ex(V, 0.0f), ey(V, 0.0f);
+    for (int i = 0; i < V; ++i) {
+        ex[i] = (i % 2 ? 1e4f : -1e4f);
+        ey[i] = (i % 3 ? -1e4f : 1e4f);
+    }
+    const q::TokenCompare big = q::compare_token(ex.data(), ey.data(), V, 1);
+    q::log_softmax(ex.data(), V, ls);
+    bool ls_finite = true;
+    for (double v : ls) ls_finite &= finite(v);
+    check(finite(big.kld) && big.kld >= 0.0 && finite(big.nll_ref) && finite(big.nll_cand) && ls_finite,
+          "+-1e4 logits: finite KLD, NLL and log_softmax");
+    std::vector<float> masked = a;
+    masked[3] = -std::numeric_limits<float>::infinity();
+    check(q::compare_token(masked.data(), a.data(), V, 0).kld >= 0.0 &&
+              finite(q::compare_token(masked.data(), a.data(), V, 0).kld),
+          "-inf reference logit contributes 0, not NaN");
+
+    // F16: exact for representable values, round-to-nearest-even, overflow / subnormal edges.
+    check(q::half_to_float(q::float_to_half(1.0f)) == 1.0f && q::half_to_float(q::float_to_half(-2.5f)) == -2.5f,
+          "f16 exact values roundtrip");
+    check(q::float_to_half(65504.0f) == 0x7bffu && q::float_to_half(65520.0f) == 0x7c00u, "f16 max and overflow");
+    check(q::float_to_half(1.0f + 1.0f / 2048.0f) == 0x3c00u && q::float_to_half(1.0f + 3.0f / 2048.0f) == 0x3c02u,
+          "f16 ties to even");
+    check(q::half_to_float(0x0001u) == std::ldexp(1.0f, -24) && q::float_to_half(std::ldexp(1.0f, -24)) == 0x0001u,
+          "f16 smallest subnormal");
+    bool all_halves = true;
+    for (uint32_t h = 0; h < 0x10000u; ++h) {
+        const float f = q::half_to_float(static_cast<uint16_t>(h));
+        if (std::isnan(f)) continue;
+        all_halves &= q::float_to_half(f) == h;
+    }
+    check(all_halves, "every non-NaN f16 survives half -> float -> half");
+
+    // Archive: write two docs, read back, check rows and verification.
+    const std::string dir = std::filesystem::temp_directory_path() / ("inkq_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const std::vector<std::vector<int32_t>> docs = {{1, 5, 9, 2}, {7, 3}};
+    for (q::LogitDType dt : {q::LogitDType::F16, q::LogitDType::F32}) {
+        const std::string path = dir + (dt == q::LogitDType::F16 ? "/ref16.bin" : "/ref32.bin");
+        std::vector<std::vector<float>> rows(4, std::vector<float>(V));
+        for (auto& r : rows) for (float& x : r) x = nd(rng) * 4.0f;
+        {
+            q::LogitArchiveWriter w(path, docs, V, dt);
+            for (const auto& r : rows) w.write_row(r.data());
+            w.finish();
+        }
+        q::LogitArchiveReader rd(path);
+        check(rd.header().n_rows == 4 && rd.header().n_vocab == static_cast<uint32_t>(V) && rd.header().docs == docs,
+              "archive header roundtrip");
+        bool verified = true;
+        try { rd.verify_matches(docs, V); } catch (const std::exception&) { verified = false; }
+        check(verified, "archive verifies against the same docs");
+        double max_err = 0.0;
+        double max_kld = 0.0;
+        std::vector<float> back(V);
+        for (const auto& r : rows) {
+            rd.read_row(back.data());
+            std::vector<float> rr = r;
+            q::round_through(dt, rr.data(), rr.size());
+            for (int i = 0; i < V; ++i) max_err = std::max(max_err, std::fabs(static_cast<double>(back[i]) - r[i]));
+            max_kld = std::max(max_kld, q::compare_token(back.data(), rr.data(), V, 0).kld);
+        }
+        // |x| < 64 here, so the f16 step is <= 2^-4 and the rounding error <= 2^-5.
+        check(dt == q::LogitDType::F32 ? max_err == 0.0 : max_err <= 1.0 / 32.0, "archive logits within dtype error");
+        check(max_kld == 0.0, "candidate rounded through the archive dtype compares at KLD 0");
+        bool past_end = false;
+        try { rd.read_row(back.data()); } catch (const std::exception&) { past_end = true; }
+        check(past_end, "reading past the last row throws");
+    }
+    q::LogitArchiveReader rd(dir + "/ref16.bin");
+    const auto rejects = [&](const std::vector<std::vector<int32_t>>& d, int v) {
+        try { rd.verify_matches(d, v); } catch (const std::exception&) { return true; }
+        return false;
+    };
+    check(rejects({{1, 5, 9, 3}, {7, 3}}, V), "archive rejects a changed token");
+    check(rejects({{1, 5, 9, 2}}, V), "archive rejects a missing sequence");
+    check(rejects({{1, 5, 9, 2}, {7, 3, 4}}, V), "archive rejects a longer sequence");
+    check(rejects(docs, V + 1), "archive rejects a different vocab");
+    bool short_rejected = false;
+    try {
+        q::LogitArchiveWriter w(dir + "/short.bin", docs, V, q::LogitDType::F16);
+        w.write_row(a.data());
+        w.finish();
+    } catch (const std::exception&) { short_rejected = true; }
+    check(short_rejected, "writer rejects an archive with missing rows");
+    {
+        std::ofstream junk(dir + "/junk.bin", std::ios::binary);
+        junk << "NOTANARCHIVE";
+    }
+    bool junk_rejected = false;
+    try { q::LogitArchiveReader j(dir + "/junk.bin"); } catch (const std::exception&) { junk_rejected = true; }
+    check(junk_rejected, "reader rejects a file without the magic");
+    {   // flip one token in the table: the stored hash no longer matches
+        std::fstream f(dir + "/ref16.bin", std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(8 + 4 * 4 + 3 * 8 + 2 * 4);
+        const int32_t bad = 99;
+        f.write(reinterpret_cast<const char*>(&bad), 4);
+    }
+    bool hash_rejected = false;
+    try { q::LogitArchiveReader j(dir + "/ref16.bin"); } catch (const std::exception&) { hash_rejected = true; }
+    check(hash_rejected, "reader rejects a corrupted token table (hash)");
+    std::filesystem::remove_all(dir);
+
+    // Quantiles: numpy's linear interpolation.
+    const q::KldSummary ks = q::summarize_kld({0.0, 1.0, 2.0, 3.0, 4.0});
+    check(ks.mean == 2.0 && ks.p50 == 2.0 && std::fabs(ks.p95 - 3.8) < 1e-12 && std::fabs(ks.p99 - 3.96) < 1e-12 &&
+              ks.max == 4.0, "KLD summary mean / p50 / p95 / p99 / max");
+
+    // Bootstrap and Gate 1 over a synthetic run: 8 docs, candidate slightly worse.
+    q::QualityAccumulator acc;
+    std::uniform_real_distribution<double> ud(0.5, 3.0);
+    for (int d = 0; d < 8; ++d) {
+        for (int i = 0; i < 200; ++i) {
+            q::TokenCompare t;
+            t.nll_ref = ud(rng);
+            t.nll_cand = t.nll_ref * (1.0 + 0.002 * ud(rng));
+            t.kld = 0.001 * ud(rng);
+            t.top1_match = (i % 100) != 0;
+            acc.add(d, t);
+        }
+    }
+    const q::QualitySummary s1 = acc.summarize(500, 11);
+    const q::QualitySummary s2 = acc.summarize(500, 11);
+    check(s1.boot_doc && s1.boot_doc->delta_nll_rel_ci95_high == s2.boot_doc->delta_nll_rel_ci95_high &&
+              s1.boot_token.delta_nll_rel_ci95_low == s2.boot_token.delta_nll_rel_ci95_low,
+          "bootstrap is deterministic for a fixed seed");
+    const q::QualitySummary s3 = acc.summarize(500, 12);
+    check(s3.boot_token.delta_nll_rel_ci95_high != s1.boot_token.delta_nll_rel_ci95_high, "bootstrap seed matters");
+    check(s1.boot_token.delta_nll_rel_ci95_low <= s1.delta_nll_rel && s1.delta_nll_rel <= s1.boot_token.delta_nll_rel_ci95_high &&
+              s1.boot_doc->delta_nll_rel_ci95_low <= s1.delta_nll_rel &&
+              s1.delta_nll_rel <= s1.boot_doc->delta_nll_rel_ci95_high,
+          "CI95 brackets the point estimate (token and doc)");
+    check(s1.boot_token.ppl_rel_ci95_low <= s1.ppl_rel && s1.ppl_rel <= s1.boot_token.ppl_rel_ci95_high,
+          "PPL CI95 brackets the point estimate");
+    check(s1.n_docs == 8 && s1.n_tokens == 1600 && std::fabs(s1.top1_rate - 0.99) < 1e-12, "summary counts");
+    check(std::fabs(s1.ppl_rel - (s1.ppl_cand / s1.ppl_ref - 1.0)) < 1e-12, "ppl_rel = PPL_cand / PPL_ref - 1");
+    const q::GateResult g1 = q::evaluate_gate1(s1);
+    check(g1.pass() && g1.kld_mean_ok && g1.kld_p99_ok && g1.delta_nll_ok && g1.top1_ok, "Gate 1 passes a small shift");
+
+    q::QualitySummary f = s1;
+    f.kld.mean = 0.0101;
+    check(!q::evaluate_gate1(f).pass() && !q::evaluate_gate1(f).kld_mean_ok, "Gate 1 fails on KLD mean");
+    f = s1;
+    f.kld.p99 = 0.11;
+    check(!q::evaluate_gate1(f).kld_p99_ok, "Gate 1 fails on KLD p99");
+    f = s1;
+    f.top1_rate = 0.984;
+    check(!q::evaluate_gate1(f).top1_ok, "Gate 1 fails on top-1");
+    f = s1;
+    f.boot_doc->delta_nll_rel_ci95_high = 0.0051;
+    check(!q::evaluate_gate1(f).delta_nll_ok, "Gate 1 uses the larger (doc) upper bound");
+    check(!q::evaluate_gate1(q::QualitySummary{}).pass(), "Gate 1 fails with no tokens");
+
+    q::QualityAccumulator one;
+    for (int i = 0; i < 50; ++i) one.add(0, q::TokenCompare{0.0, 1.0, 1.0, true});
+    const q::QualitySummary so = one.summarize(100, 1);
+    check(!so.boot_doc && so.boot_token.n_units == 50 && so.delta_nll_rel_upper95() == 0.0,
+          "single doc: token-level bootstrap only");
+    const std::string js = q::summary_json(s1, g1);
+    check(js.find("\"gate1\":{\"pass\":true") != std::string::npos && parse_json(js).get("kld") != nullptr,
+          "summary JSON parses and carries the verdict");
+}
+
 int main(int argc, char** argv) {
     const std::string path = argc > 1 ? argv[1] : inkling_test::test_model_path();
     std::optional<GGUFFile> gguf;
@@ -1656,6 +1849,7 @@ int main(int argc, char** argv) {
     test_model_provider(); // Step 4 section: keep last
     test_draft_arch();
     test_spec_gate();
+    test_quality_metrics();
 
     std::printf("\ntest_server_api: %d / %d PASS, %d skipped\n", g_pass, g_pass + g_fail, skipped);
     return g_fail == 0 ? 0 : 1;
