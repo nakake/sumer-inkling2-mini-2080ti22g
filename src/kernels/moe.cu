@@ -244,6 +244,124 @@ __global__ void __launch_bounds__(128) k_moe_router_topk_fused(
     if (lane < top_k) topk_weights[b * top_k + lane] = picked * inv;
 }
 
+// k_moe_router_topk_fused for 2 <= B <= BM tokens with one CTA per expert: each gate_inp chunk is loaded once
+// and dotted with every token, token b keeping its own accumulator in the one-token order. One ticket per CTA
+// on counters[0]; the last CTA runs the same warp top-k per token, its 4 warps taking tokens warp, warp + 4, ...
+template <typename W_T, int BM>
+__global__ void __launch_bounds__(128) k_moe_router_topk_fused_multi(
+        const W_T* __restrict__ gate_inp,
+        const float* __restrict__ exp_probs_b,
+        const float* __restrict__ x_f32,
+        float* __restrict__ probs,      // [B, n_expert]
+        float* __restrict__ scores,     // [B, n_expert]
+        unsigned int* __restrict__ counters, // [1] used
+        int32_t* __restrict__ topk_ids,
+        float* __restrict__ topk_weights,
+        int n_embd, int n_expert, int top_k, float weights_scale, int B) {
+    const int e = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int K4 = n_embd >> 2;
+
+    float dot[BM];
+#pragma unroll
+    for (int b = 0; b < BM; ++b) dot[b] = 0.0f;
+    if constexpr (std::is_same_v<W_T, float>) {
+        const float4* w4 = reinterpret_cast<const float4*>(gate_inp + static_cast<int64_t>(e) * n_embd);
+        for (int c = tid; c < K4; c += blockDim.x) {
+            const float4 wv = w4[c];
+#pragma unroll
+            for (int b = 0; b < BM; ++b) {
+                if (b < B) {
+                    const float4 xv = reinterpret_cast<const float4*>(x_f32 + static_cast<int64_t>(b) * n_embd)[c];
+                    dot[b] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+                }
+            }
+        }
+    } else {
+        const uint2* w2 = reinterpret_cast<const uint2*>(gate_inp + static_cast<int64_t>(e) * n_embd);
+        for (int c = tid; c < K4; c += blockDim.x) {
+            const uint2 wr = w2[c];
+            const float2 wlo = __half22float2(*reinterpret_cast<const half2*>(&wr.x));
+            const float2 whi = __half22float2(*reinterpret_cast<const half2*>(&wr.y));
+#pragma unroll
+            for (int b = 0; b < BM; ++b) {
+                if (b < B) {
+                    const float4 xv = reinterpret_cast<const float4*>(x_f32 + static_cast<int64_t>(b) * n_embd)[c];
+                    dot[b] += wlo.x * xv.x + wlo.y * xv.y + whi.x * xv.z + whi.y * xv.w;
+                }
+            }
+        }
+    }
+    __shared__ float s_part[BM][4];
+    __shared__ bool s_last;
+#pragma unroll
+    for (int b = 0; b < BM; ++b) {
+        if (b < B) {
+            const float d = warp_reduce_sum(dot[b]);
+            if (lane == 0) s_part[b][warp] = d;
+        }
+    }
+    __syncthreads();
+    if (tid < B) {
+        const int64_t b = tid;
+        const float tot = s_part[b][0] + s_part[b][1] + s_part[b][2] + s_part[b][3];
+        const float p = 1.0f / (1.0f + expf(-tot));
+        probs[b * n_expert + e] = p;
+        scores[b * n_expert + e] = exp_probs_b ? (p + exp_probs_b[e]) : p;
+        __threadfence();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int ticket = atomicAdd(&counters[0], 1u);
+        s_last = (ticket == static_cast<unsigned int>(n_expert - 1));
+        if (s_last) counters[0] = 0u;
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+
+    for (int64_t b = warp; b < B; b += 4) {
+        const float* pb = probs + b * n_expert;
+        const float* sb = scores + b * n_expert;
+        constexpr int MAXE = 8;
+        float sc[MAXE];
+#pragma unroll
+        for (int i = 0; i < MAXE; ++i) {
+            const int ee = lane + 32 * i;
+            sc[i] = (ee < n_expert) ? __ldcg(sb + ee) : -1e38f;
+        }
+        float picked = 0.0f;
+        float w_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            float best_s = -1e38f;
+            int best_e = 0;
+#pragma unroll
+            for (int i = 0; i < MAXE; ++i) {
+                const int ee = lane + 32 * i;
+                if (ee < n_expert && (sc[i] > best_s || (sc[i] == best_s && ee < best_e))) { best_s = sc[i]; best_e = ee; }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float os = __shfl_xor_sync(0xffffffff, best_s, off);
+                const int oe = __shfl_xor_sync(0xffffffff, best_e, off);
+                if (os > best_s || (os == best_s && oe < best_e)) { best_s = os; best_e = oe; }
+            }
+#pragma unroll
+            for (int i = 0; i < MAXE; ++i) {
+                if (lane + 32 * i == best_e) sc[i] = -1e38f;
+            }
+            const float p = __ldcg(pb + best_e);
+            if (lane == k) picked = p;
+            if (lane == 0) topk_ids[b * top_k + k] = best_e;
+            w_sum += p;
+        }
+        const float inv = weights_scale / (w_sum + 1e-20f);
+        if (lane < top_k) topk_weights[b * top_k + lane] = picked * inv;
+    }
+}
+
 __global__ void k_moe_topk_select(
         const float* __restrict__ probs,
         const float* __restrict__ scores_in,
@@ -340,6 +458,24 @@ void launch_moe_router_topk(
         (gate_inp.type == QuantType::F32 || gate_inp.type == QuantType::F16)) {
         float* probs = scratch_router;
         float* scores = scratch_router + B * n_expert;
+        if (B >= 2 && B <= 16) {
+            const int nb = static_cast<int>(B);
+            const unsigned int ge = static_cast<unsigned int>(n_expert);
+#define INK_ROUTER_MULTI(WT, BM) k_moe_router_topk_fused_multi<WT, BM><<<ge, 128, 0, stream>>>( \
+                reinterpret_cast<const WT*>(gate_inp.data), exp_probs_b, x_f32, probs, scores, counters, \
+                topk_ids, topk_weights, n_embd, n_expert, top_k, weights_scale, nb)
+            if (gate_inp.type == QuantType::F32) {
+                if (nb <= 4) INK_ROUTER_MULTI(float, 4);
+                else if (nb <= 8) INK_ROUTER_MULTI(float, 8);
+                else INK_ROUTER_MULTI(float, 16);
+            } else {
+                if (nb <= 4) INK_ROUTER_MULTI(half, 4);
+                else if (nb <= 8) INK_ROUTER_MULTI(half, 8);
+                else INK_ROUTER_MULTI(half, 16);
+            }
+#undef INK_ROUTER_MULTI
+            return;
+        }
         dim3 grid(static_cast<unsigned int>(n_expert), static_cast<unsigned int>(B));
         if (gate_inp.type == QuantType::F32) {
             k_moe_router_topk_fused<float><<<grid, 128, 0, stream>>>(

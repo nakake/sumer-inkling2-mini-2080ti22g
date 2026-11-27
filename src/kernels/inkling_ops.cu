@@ -691,6 +691,57 @@ __global__ void __launch_bounds__(64 * RPC) k_loop_ctrl_down_small(
     }
 }
 
+// k_loop_ctrl_down_small for 2 <= n_tokens <= BM without the token grid dimension: each weight chunk is loaded
+// once and applied to all tokens. Token b keeps its own dot / ss accumulators, updated in the same order with the
+// same expressions as the one-token kernel, so every down_out row is bitwise equal to a B = 1 launch.
+template <typename T, int RPC, int BM>
+__global__ void __launch_bounds__(64 * RPC) k_loop_ctrl_down_small_multi(
+        const float* __restrict__ inp0, const float* __restrict__ inp1, const float* __restrict__ inp2,
+        const float* __restrict__ msg_out,  // [n_ctrl, n_tokens, n_embd]
+        const T* __restrict__ down0, const T* __restrict__ down1, const T* __restrict__ down2,
+        float* __restrict__ down_out,       // [n_ctrl, n_tokens, gate_rank]
+        int n_embd, int gate_rank, int n_tokens, float eps) {
+    const int c = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * RPC + (warp >> 1);
+    const int part = warp & 1;
+    const float* src = part == 0 ? (c == 0 ? inp0 : (c == 1 ? inp1 : inp2))
+                                 : msg_out + static_cast<int64_t>(c) * n_tokens * n_embd;
+    const T* w = (c == 0 ? down0 : (c == 1 ? down1 : down2)) + static_cast<int64_t>(row) * (2 * n_embd) + part * n_embd;
+    float dot[BM], ss[BM];
+#pragma unroll
+    for (int b = 0; b < BM; ++b) { dot[b] = 0.0f; ss[b] = 0.0f; }
+    if (row < gate_rank) {
+        for (int i = lane; i < n_embd / 4; i += 32) {
+            const float4 wv = ld_f4(w + 4 * i);
+#pragma unroll
+            for (int b = 0; b < BM; ++b) {
+                if (b < n_tokens) {
+                    const float4 v = reinterpret_cast<const float4*>(src + static_cast<int64_t>(b) * n_embd)[i];
+                    dot[b] += wv.x * v.x + wv.y * v.y + wv.z * v.z + wv.w * v.w;
+                    ss[b] += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                }
+            }
+        }
+    }
+    __shared__ float2 s_part[2 * RPC][BM];
+#pragma unroll
+    for (int b = 0; b < BM; ++b) {
+        if (b < n_tokens) {
+            const float d = warp_reduce_sum(dot[b]);
+            const float s = warp_reduce_sum(ss[b]);
+            if (lane == 0) s_part[warp][b] = make_float2(d, s);
+        }
+    }
+    __syncthreads();
+    if (part == 0 && lane < n_tokens && row < gate_rank) {
+        const float2 px = s_part[warp][lane], pm = s_part[warp + 1][lane];
+        down_out[(static_cast<int64_t>(c) * n_tokens + lane) * gate_rank + row] =
+            px.x * rsqrtf(px.y / static_cast<float>(n_embd) + eps) + pm.x * rsqrtf(pm.y / static_cast<float>(n_embd) + eps);
+    }
+}
+
 __device__ __forceinline__ void norm_q8_1_row_f4(float* __restrict__ rowp, const float* __restrict__ nw,
                                                  block_q8_1* __restrict__ qrow, float inv, int n_embd);
 
@@ -799,9 +850,27 @@ void launch_loop_ctrl_stage1(const float* const* bank_ptrs_host, int n_bank,
     // original kernels and only F16 controllers (the speed mode) take them.
     if (ctrl_dtype != ScalarDType::F32 && (n_tokens <= 16 || small_any_batch) && (n_embd % 4) == 0) {
         constexpr int RPC = 4;
-        dim3 g(static_cast<unsigned int>((gate_rank + RPC - 1) / RPC), static_cast<unsigned int>(n_ctrl), static_cast<unsigned int>(n_tokens));
         const float* i1 = inp1 ? inp1 : inp0;
         const float* i2 = inp2 ? inp2 : inp0;
+        if (n_tokens >= 2 && n_tokens <= 16) {
+            const dim3 gm(static_cast<unsigned int>((gate_rank + RPC - 1) / RPC), static_cast<unsigned int>(n_ctrl));
+            const half* h0 = reinterpret_cast<const half*>(d0);
+            const half* h1 = reinterpret_cast<const half*>(d1);
+            const half* h2 = reinterpret_cast<const half*>(d2);
+            const int nt = static_cast<int>(n_tokens);
+            if (nt <= 4) {
+                k_loop_ctrl_down_small_multi<half, RPC, 4><<<gm, 64 * RPC, 0, stream>>>(
+                    inp0, i1, i2, msg_out, h0, h1, h2, down_out, n_embd, gate_rank, nt, eps);
+            } else if (nt <= 8) {
+                k_loop_ctrl_down_small_multi<half, RPC, 8><<<gm, 64 * RPC, 0, stream>>>(
+                    inp0, i1, i2, msg_out, h0, h1, h2, down_out, n_embd, gate_rank, nt, eps);
+            } else {
+                k_loop_ctrl_down_small_multi<half, RPC, 16><<<gm, 64 * RPC, 0, stream>>>(
+                    inp0, i1, i2, msg_out, h0, h1, h2, down_out, n_embd, gate_rank, nt, eps);
+            }
+            return;
+        }
+        dim3 g(static_cast<unsigned int>((gate_rank + RPC - 1) / RPC), static_cast<unsigned int>(n_ctrl), static_cast<unsigned int>(n_tokens));
         k_loop_ctrl_down_small<half, RPC><<<g, 64 * RPC, 0, stream>>>(inp0, i1, i2, msg_out,
             reinterpret_cast<const half*>(d0), reinterpret_cast<const half*>(d1), reinterpret_cast<const half*>(d2),
             down_out, n_embd, gate_rank, n_tokens, eps);
@@ -1078,6 +1147,150 @@ __global__ void __launch_bounds__(256) k_loop_ctrl_gf_norm_small(
     norm_q8_1_row_f4(out_f32 + row * n_embd, (c == 0 ? nw0 : (c == 1 ? nw1 : nw2)), out_q8 + row * (n_embd / 32), s_inv, n_embd);
 }
 
+// norm_q8_1_row_f4 over n_rows contiguous rows (row r scaled by inv[r]) with the float4 slots of all rows dealt
+// to the CTA as one flat range, so a multi-token tail does not pay one pass per row. Needs n_embd % 32 == 0: an
+// aligned group of 8 lanes then always holds one whole Q8_1 block of one row, and every element goes through
+// the same expressions as in norm_q8_1_row_f4.
+__device__ __forceinline__ void norm_q8_1_rows_f4(float* __restrict__ rowp, const float* __restrict__ nw,
+                                                  block_q8_1* __restrict__ qrow, const float* inv, int n_rows, int n_embd) {
+    const int n4 = n_embd >> 2;
+    const int total = n_rows * n4;
+    float4* row4 = reinterpret_cast<float4*>(rowp);
+    const int iters = (total + blockDim.x - 1) / blockDim.x;
+    for (int it = 0; it < iters; ++it) {
+        const int idx = it * blockDim.x + threadIdx.x;
+        const bool valid = idx < total;
+        const int r = valid ? idx / n4 : 0;
+        const int f4 = idx - r * n4;
+        const float rinv = inv[r];
+        float4 v = valid ? __ldcg(row4 + idx) : make_float4(0, 0, 0, 0);
+        const float4 w = (valid && nw) ? reinterpret_cast<const float4*>(nw)[f4] : make_float4(1, 1, 1, 1);
+        v.x *= rinv * w.x; v.y *= rinv * w.y; v.z *= rinv * w.z; v.w *= rinv * w.w;
+        if (valid) row4[idx] = v;
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+        const float d = amax / 127.0f;
+        int8_t qv[4];
+        qv[0] = (amax == 0.0f) ? 0 : static_cast<int8_t>(roundf(v.x / d));
+        qv[1] = (amax == 0.0f) ? 0 : static_cast<int8_t>(roundf(v.y / d));
+        qv[2] = (amax == 0.0f) ? 0 : static_cast<int8_t>(roundf(v.z / d));
+        qv[3] = (amax == 0.0f) ? 0 : static_cast<int8_t>(roundf(v.w / d));
+        int sum = qv[0] + qv[1] + qv[2] + qv[3];
+        sum += __shfl_xor_sync(0xffffffff, sum, 4);
+        sum += __shfl_xor_sync(0xffffffff, sum, 2);
+        sum += __shfl_xor_sync(0xffffffff, sum, 1);
+        if (valid) {
+            block_q8_1* blk = qrow + (idx >> 3);
+            *reinterpret_cast<int*>(blk->qs + (idx & 7) * 4) = *reinterpret_cast<const int*>(qv);
+            if ((idx & 7) == 0) blk->ds = make_half2(__float2half(d), __float2half(d * static_cast<float>(sum)));
+        }
+    }
+}
+
+// k_loop_ctrl_gf_norm_small for 2 <= n_tokens <= BM without the token grid dimension: each gain/forget weight
+// pair is loaded once per k and applied to every token's down vector, with per-token float2 accumulators in
+// registers. The cross-warp combine then runs token by token through the one-token kernel's shared buffers, so
+// all sums keep their B = 1 order. Every CTA posts the partial sums of all its rows before its single ticket on
+// counters[c * n_tokens] (the other counters of the row block stay 0), and the last CTA normalizes all rows.
+template <typename T, int BM>
+__global__ void __launch_bounds__(256) k_loop_ctrl_gf_norm_small_multi(
+        const float* __restrict__ inp0, const float* __restrict__ inp1, const float* __restrict__ inp2,
+        const float* __restrict__ msg_out, const float* __restrict__ down_out,
+        const T* __restrict__ gf0, const T* __restrict__ gf1, const T* __restrict__ gf2,
+        const float* __restrict__ nw0, const float* __restrict__ nw1, const float* __restrict__ nw2,
+        float* __restrict__ out_f32, block_q8_1* __restrict__ out_q8,
+        float* __restrict__ partial_ss, unsigned int* __restrict__ counters,
+        int n_embd, int gate_rank, int n_tokens, float eps) {
+    constexpr int NW = 8;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int c = blockIdx.y;
+    const int64_t row0 = static_cast<int64_t>(c) * n_tokens;
+    const int col0 = blockIdx.x * 64;
+
+    __shared__ float s_down[BM][256];
+    __shared__ float2 s_g[NW][32];
+    __shared__ float2 s_f[NW][32];
+    for (int i = tid; i < n_tokens * gate_rank; i += blockDim.x) {
+        const int b = i / gate_rank;
+        s_down[b][i - b * gate_rank] = down_out[row0 * gate_rank + i];
+    }
+    __syncthreads();
+
+    const T* wg = (c == 0 ? gf0 : (c == 1 ? gf1 : gf2)) + col0 + 2 * lane;
+    const T* wf = wg + static_cast<int64_t>(gate_rank) * n_embd;
+    float2 g[BM], f[BM];
+#pragma unroll
+    for (int b = 0; b < BM; ++b) { g[b] = make_float2(0.0f, 0.0f); f[b] = make_float2(0.0f, 0.0f); }
+    for (int k = warp; k < gate_rank; k += NW) {
+        const float2 a = ld_f2(wg + static_cast<int64_t>(k) * n_embd);
+        const float2 bw = ld_f2(wf + static_cast<int64_t>(k) * n_embd);
+#pragma unroll
+        for (int b = 0; b < BM; ++b) {
+            if (b < n_tokens) {
+                const float dv = s_down[b][k];
+                g[b].x += a.x * dv; g[b].y += a.y * dv;
+                f[b].x += bw.x * dv; f[b].y += bw.y * dv;
+            }
+        }
+    }
+
+    __shared__ float s_red[BM][2];
+    const float* xin = (c == 0 ? inp0 : (c == 1 ? inp1 : inp2));
+#pragma unroll
+    for (int b = 0; b < BM; ++b) {
+        if (b < n_tokens) {
+            s_g[warp][lane] = g[b];
+            s_f[warp][lane] = f[b];
+            __syncthreads();
+            if (tid < 64) {
+                float gg = 0.0f, ff = 0.0f;
+#pragma unroll
+                for (int w = 0; w < NW; ++w) {
+                    const float2 a = s_g[w][tid >> 1];
+                    const float2 bw = s_f[w][tid >> 1];
+                    gg += (tid & 1) ? a.y : a.x;
+                    ff += (tid & 1) ? bw.y : bw.x;
+                }
+                const int64_t row = row0 + b;
+                const int col = col0 + tid;
+                const float xi = xin[static_cast<int64_t>(b) * n_embd + col];
+                const float mi = msg_out[row * n_embd + col];
+                const float outv = (xi - __fmul_rn(tanhf(ff), xi)) + __fmul_rn(tanhf(gg), mi);
+                out_f32[row * n_embd + col] = outv;
+                const float ss = warp_reduce_sum(outv * outv);
+                if (lane == 0) s_red[b][warp] = ss;
+            }
+            __syncthreads();
+        }
+    }
+
+    __shared__ float s_inv[BM];
+    __shared__ bool s_last;
+    if (tid == 0) {
+        for (int b = 0; b < n_tokens; ++b) partial_ss[(row0 + b) * gridDim.x + blockIdx.x] = s_red[b][0] + s_red[b][1];
+        __threadfence();
+        const unsigned int ticket = atomicAdd(&counters[row0], 1u);
+        s_last = (ticket == gridDim.x - 1);
+        if (s_last) counters[row0] = 0u;
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    if (tid < n_tokens) {
+        const int64_t row = row0 + tid;
+        float tot = 0.0f;
+        for (unsigned int i = 0; i < gridDim.x; ++i) tot += __ldcg(partial_ss + row * gridDim.x + i);
+        s_inv[tid] = rsqrtf(tot / static_cast<float>(n_embd) + eps);
+    }
+    __syncthreads();
+    norm_q8_1_rows_f4(out_f32 + row0 * n_embd, (c == 0 ? nw0 : (c == 1 ? nw1 : nw2)), out_q8 + row0 * (n_embd / 32),
+                      s_inv, n_tokens, n_embd);
+}
+
 // Batched norm + q8_1 for n_ctrl vectors with potentially distinct norm weights
 __global__ void k_norm_q8_1_multi(
         const float* __restrict__ x_multi, // [n_ctrl, n_tokens, n_embd]
@@ -1182,11 +1395,25 @@ void launch_loop_ctrl_stage2_norm_q8_1(
     const void* g2 = n_ctrl > 2 ? ctrl_gf[2] : g0;
     if (ctrl_dtype != ScalarDType::F32 && partial_ss != nullptr && counters != nullptr && (n_embd % 64) == 0 &&
         (n_tokens <= 16 || small_any_batch) && gate_rank <= 256) {
-        dim3 g(static_cast<unsigned int>(n_embd / 64), static_cast<unsigned int>(n_ctrl), static_cast<unsigned int>(n_tokens));
         const float* w1n = norm_w1 ? norm_w1 : norm_w0;
         const float* w2n = norm_w2 ? norm_w2 : norm_w0;
         const float* i1 = inp1 ? inp1 : inp0;
         const float* i2 = inp2 ? inp2 : inp0;
+        if (n_tokens >= 2 && n_tokens <= 16) {
+            const dim3 gm(static_cast<unsigned int>(n_embd / 64), static_cast<unsigned int>(n_ctrl));
+            const half* h0 = reinterpret_cast<const half*>(g0);
+            const half* h1 = reinterpret_cast<const half*>(g1);
+            const half* h2 = reinterpret_cast<const half*>(g2);
+            const int nt = static_cast<int>(n_tokens);
+#define INK_GF_MULTI(BM) k_loop_ctrl_gf_norm_small_multi<half, BM><<<gm, 256, 0, stream>>>(inp0, i1, i2, msg_out, down_out, \
+                h0, h1, h2, norm_w0, w1n, w2n, out_f32, out_q8_1, partial_ss, counters, n_embd, gate_rank, nt, eps)
+            if (nt <= 4) INK_GF_MULTI(4);
+            else if (nt <= 8) INK_GF_MULTI(8);
+            else INK_GF_MULTI(16);
+#undef INK_GF_MULTI
+            return;
+        }
+        dim3 g(static_cast<unsigned int>(n_embd / 64), static_cast<unsigned int>(n_ctrl), static_cast<unsigned int>(n_tokens));
         k_loop_ctrl_gf_norm_small<half><<<g, 256, 0, stream>>>(inp0, i1, i2, msg_out, down_out,
             reinterpret_cast<const half*>(g0), reinterpret_cast<const half*>(g1), reinterpret_cast<const half*>(g2),
             norm_w0, w1n, w2n, out_f32, out_q8_1, partial_ss, counters, n_embd, gate_rank, n_tokens, eps);
@@ -1503,32 +1730,85 @@ __global__ void k_qkv_post_proj(
 
 __device__ __forceinline__ float conv_tap_input(const float* __restrict__ x, int64_t x_stride, const float* state,
                                                 int ch, int n_past, int64_t tau);
-void launch_conv_state_tail(const float* x, int64_t x_stride, float* conv_state, int n_ch, int64_t n_tokens,
-                            int n_conv, cudaStream_t stream);
+void launch_conv_state_tail_kv(const float* k_x, int64_t k_stride, const float* v_x, int64_t v_stride,
+                               float* k_state, float* v_state, int n_ch, int64_t n_tokens, int n_conv, cudaStream_t stream);
 
-// Token-parallel prefill form of k_qkv_post_proj (no fused prologue): grid (blocks, n_tokens). Q/R clips are
-// per token anyway; the K/V short conv reads its taps from the batch rows (tau >= 0) or the read-only conv
-// state (tau < 0), so no CTA writes state another CTA reads. The per-token arithmetic mirrors the sequential
-// kernel line for line; the conv states are advanced by k_conv_state_tail afterwards.
+// Token-parallel form of k_qkv_post_proj for n_tokens >= 2 (verify, prefill): grid (blocks, n_tokens). Q/R clips
+// are per token anyway; the K/V short conv reads its taps from the batch rows (tau >= 0) or the read-only conv
+// state (tau < 0), so no CTA writes state another CTA reads, and the conv states are advanced by
+// k_conv_state_tail_kv afterwards. The fused prologue (sinks, dynamic taps) only ever produces token t's values
+// for token t, so each (block, t) CTA computes its own with the 128-thread reduction of k_qkv_post_proj. Every
+// per-token statement mirrors the sequential kernel, which keeps verify rows bitwise equal to B = 1 decode.
 template <KVCacheType KV_T>
 __global__ void k_qkv_post_proj_tp(
-        const float* __restrict__ Q_in, const float* __restrict__ R_in,
-        float* __restrict__ Q_out, float* __restrict__ R_out,
+        const float* Q_in, const float* R_in, float* Q_out, float* R_out,
         const float* __restrict__ Kproj, const float* __restrict__ Vproj,
         int64_t q_in_stride, int64_t r_in_stride, int64_t k_in_stride, int64_t v_in_stride,
         const float* __restrict__ q_clip, const float* __restrict__ rel_clip,
         const float* __restrict__ k_conv_w, const float* __restrict__ v_conv_w,
-        const float* __restrict__ k_taps, const float* __restrict__ v_taps,
+        const float* k_taps, const float* v_taps, // written by the fused prologue, then read (no nc path)
         const float* __restrict__ k_conv_state, const float* __restrict__ v_conv_state,
         uint8_t* __restrict__ k_cache, uint8_t* __restrict__ v_cache,
         const int32_t* __restrict__ d_pos,
         int cache_len, bool is_swa,
         int n_head, int n_head_kv, int head_dim, int n_rel, int n_conv,
         float qk_clip_val, float rel_clip_val, float rms_eps,
-        int log_floor, float log_alpha, const int32_t* __restrict__ block_table, int max_blocks) {
+        int log_floor, float log_alpha, QkvProjFuse fz, float* __restrict__ sinks_out,
+        float* __restrict__ k_hist, float* __restrict__ v_hist,
+        const int32_t* __restrict__ block_table, int max_blocks) {
     const int bid = blockIdx.x;
     const int64_t t = blockIdx.y;
     const int tid = threadIdx.x;
+
+    if (fz.w_sink != nullptr) {
+        const bool is_qb = bid < n_head;
+        const bool is_kb = bid >= 2 * n_head && bid < 2 * n_head + n_head_kv;
+        const bool is_vb = bid >= 2 * n_head + n_head_kv;
+        const void* W = nullptr;
+        const float* xin = nullptr;
+        float* out = nullptr;
+        int rows = 0, row0 = 0, out_stride = 0;
+        if (is_qb) { W = fz.w_sink; xin = fz.x0; out = sinks_out; rows = 1; row0 = bid; out_stride = n_head; }
+        else if (is_kb && k_taps) { W = fz.w_kc; xin = fz.x1; out = const_cast<float*>(k_taps); rows = n_conv; row0 = (bid - 2 * n_head) * n_conv; out_stride = n_head_kv * n_conv; }
+        else if (is_vb && v_taps) { W = fz.w_vc; xin = fz.x2; out = const_cast<float*>(v_taps); rows = n_conv; row0 = (bid - 2 * n_head - n_head_kv) * n_conv; out_stride = n_head_kv * n_conv; }
+        __shared__ float s_dot[4][8];
+        const int n4 = fz.n_embd >> 2;
+        if (W) {
+            const float4* x4 = reinterpret_cast<const float4*>(xin + t * fz.n_embd);
+            float acc[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+            for (int c = tid; c < n4; c += blockDim.x) {
+                const float4 xv = x4[c];
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    if (r < rows) {
+                        if (fz.w_f16) {
+                            const uint2 wr = reinterpret_cast<const uint2*>(reinterpret_cast<const half*>(W) + static_cast<int64_t>(row0 + r) * fz.n_embd)[c];
+                            const float2 lo = __half22float2(*reinterpret_cast<const half2*>(&wr.x));
+                            const float2 hi = __half22float2(*reinterpret_cast<const half2*>(&wr.y));
+                            acc[r] += lo.x * xv.x + lo.y * xv.y + hi.x * xv.z + hi.y * xv.w;
+                        } else {
+                            const float4 wv = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(W) + static_cast<int64_t>(row0 + r) * fz.n_embd)[c];
+                            acc[r] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r < rows) {
+                    const float a = warp_reduce_sum(acc[r]);
+                    if ((tid & 31) == 0) s_dot[tid >> 5][r] = a;
+                }
+            }
+            __syncthreads();
+            if (tid < rows) out[t * out_stride + row0 + tid] = s_dot[0][tid] + s_dot[1][tid] + s_dot[2][tid] + s_dot[3][tid];
+            __syncthreads();
+        }
+        if (tid >= 32) return;
+    }
+
     auto get_tau = [&](int32_t pos) -> float {
         if (is_swa) return 1.0f;
         float r = static_cast<float>(pos + 1) / static_cast<float>(log_floor);
@@ -1582,11 +1862,13 @@ __global__ void k_qkv_post_proj_tp(
     const float* cw = is_k ? k_conv_w : v_conv_w;
     const float* taps = is_k ? k_taps : v_taps;
     const float* cstate = is_k ? k_conv_state : v_conv_state;
+    float* hist_out = is_k ? k_hist : v_hist;
     uint8_t* kv_cache = is_k ? k_cache : v_cache;
     const float scale = rsqrtf(static_cast<float>((taps ? 2 : 1) * n_conv + 1));
     const int n_past = n_conv - 1;
     const int32_t pos = d_pos[t];
     const int32_t slot = kv_phys_row(pos, cache_len, is_swa, block_table, max_blocks);
+    const int64_t kv_dim = static_cast<int64_t>(n_head_kv) * head_dim;
 
     float out_vals[4];
     float ss = 0.0f;
@@ -1596,6 +1878,7 @@ __global__ void k_qkv_post_proj_tp(
         float hist[7];
         for (int j = 0; j < n_past; ++j) hist[j] = conv_tap_input(proj, proj_stride, cstate, ch, n_past, t - n_past + j);
         const float x_cur = proj[t * proj_stride + ch];
+        if (hist_out) hist_out[t * kv_dim + ch] = x_cur;
         float sumf = 0.0f;
         for (int j = 0; j < n_past; ++j) sumf += hist[j] * cw[ch * n_conv + j];
         sumf += x_cur * cw[ch * n_conv + n_past];
@@ -1611,7 +1894,6 @@ __global__ void k_qkv_post_proj_tp(
     ss = warp_reduce_sum(ss);
     const float factor = is_k ? fminf(1.0f, qk_clip_val / (sqrtf(ss) + 1e-6f))
                               : rsqrtf(ss / static_cast<float>(head_dim) + rms_eps);
-    const int64_t kv_dim = static_cast<int64_t>(n_head_kv) * head_dim;
     uint8_t* dst_row = kv_cache + static_cast<int64_t>(slot) * kv_row_bytes(KV_T, kv_dim);
     ch_idx = 0;
     for (int c = tid; c < head_dim; c += 32, ++ch_idx) {
@@ -1645,24 +1927,6 @@ bool launch_qkv_post_proj(
     uint8_t* kc = static_cast<uint8_t*>(k_cache);
     uint8_t* vc = static_cast<uint8_t*>(v_cache);
     int grid = 2 * n_head + 2 * n_head_kv;
-    if (w_sink == nullptr && n_tokens > 16 && n_tokens <= 65535 && k_hist == nullptr && v_hist == nullptr) {
-        const dim3 tgrid(grid, static_cast<unsigned int>(n_tokens));
-#define INK_QKV_TP(T) k_qkv_post_proj_tp<T><<<tgrid, 32, 0, stream>>>( \
-            Q_in, R_in, Q_out, R_out, Kproj, Vproj, q_in_stride, r_in_stride, k_in_stride, v_in_stride, \
-            q_clip, rel_clip, k_conv_w, v_conv_w, k_taps, v_taps, k_conv_state, v_conv_state, kc, vc, \
-            d_pos, cache_len, is_swa, n_head, n_head_kv, head_dim, n_rel, n_conv, \
-            qk_clip, rel_clip_val, rms_eps, log_floor, log_alpha, block_table, max_blocks)
-        switch (kv_type) {
-            case KVCacheType::F16: INK_QKV_TP(KVCacheType::F16); break;
-            case KVCacheType::INT8: INK_QKV_TP(KVCacheType::INT8); break;
-            case KVCacheType::INT4: INK_QKV_TP(KVCacheType::INT4); break;
-        }
-#undef INK_QKV_TP
-        const int kv_dim = n_head_kv * head_dim;
-        launch_conv_state_tail(Kproj, k_in_stride, k_conv_state, kv_dim, n_tokens, n_conv, stream);
-        launch_conv_state_tail(Vproj, v_in_stride, v_conv_state, kv_dim, n_tokens, n_conv, stream);
-        return true;
-    }
     QkvProjFuse fz;
     int threads = 32;
     if (w_sink != nullptr && sinks_out != nullptr) {
@@ -1684,6 +1948,23 @@ bool launch_qkv_post_proj(
         } else {
             return false;
         }
+    }
+    if (n_tokens >= 2 && n_tokens <= 65535) {
+        const dim3 tgrid(grid, static_cast<unsigned int>(n_tokens));
+#define INK_QKV_TP(T) k_qkv_post_proj_tp<T><<<tgrid, threads, 0, stream>>>( \
+            Q_in, R_in, Q_out, R_out, Kproj, Vproj, q_in_stride, r_in_stride, k_in_stride, v_in_stride, \
+            q_clip, rel_clip, k_conv_w, v_conv_w, k_taps, v_taps, k_conv_state, v_conv_state, kc, vc, \
+            d_pos, cache_len, is_swa, n_head, n_head_kv, head_dim, n_rel, n_conv, \
+            qk_clip, rel_clip_val, rms_eps, log_floor, log_alpha, fz, sinks_out, k_hist, v_hist, block_table, max_blocks)
+        switch (kv_type) {
+            case KVCacheType::F16: INK_QKV_TP(KVCacheType::F16); break;
+            case KVCacheType::INT8: INK_QKV_TP(KVCacheType::INT8); break;
+            case KVCacheType::INT4: INK_QKV_TP(KVCacheType::INT4); break;
+        }
+#undef INK_QKV_TP
+        launch_conv_state_tail_kv(Kproj, k_in_stride, Vproj, v_in_stride, k_conv_state, v_conv_state,
+                                  n_head_kv * head_dim, n_tokens, n_conv, stream);
+        return true;
     }
 #define INK_QKV_SEQ(T) k_qkv_post_proj<T><<<grid, threads, 0, stream>>>( \
         Q_in, R_in, Q_out, R_out, Kproj, Vproj, q_in_stride, r_in_stride, k_in_stride, v_in_stride, \
@@ -2071,6 +2352,28 @@ void launch_conv_state_tail(const float* x, int64_t x_stride, float* conv_state,
                             int n_conv, cudaStream_t stream) {
     check_conv_taps("launch_conv_state_tail", n_conv);
     k_conv_state_tail<<<(n_ch + 255) / 256, 256, 0, stream>>>(x, x_stride, conv_state, n_ch, n_tokens, n_conv - 1);
+}
+
+// k_conv_state_tail for the K (blockIdx.y == 0) and V (1) conv states of the token-parallel post-proj in one launch.
+__global__ void k_conv_state_tail_kv(const float* __restrict__ k_x, int64_t k_stride, const float* __restrict__ v_x,
+                                     int64_t v_stride, float* __restrict__ k_state, float* __restrict__ v_state,
+                                     int n_ch, int64_t n_tokens, int n_past) {
+    const int ch = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (ch >= n_ch || n_past <= 0) return;
+    const bool is_k = blockIdx.y == 0;
+    const float* x = is_k ? k_x : v_x;
+    const int64_t x_stride = is_k ? k_stride : v_stride;
+    float* conv_state = is_k ? k_state : v_state;
+    float v[7];
+    for (int j = 0; j < n_past; ++j) v[j] = conv_tap_input(x, x_stride, conv_state, ch, n_past, n_tokens - n_past + j);
+    for (int j = 0; j < n_past; ++j) conv_state[ch * n_past + j] = v[j];
+}
+
+void launch_conv_state_tail_kv(const float* k_x, int64_t k_stride, const float* v_x, int64_t v_stride,
+                               float* k_state, float* v_state, int n_ch, int64_t n_tokens, int n_conv, cudaStream_t stream) {
+    check_conv_taps("launch_conv_state_tail_kv", n_conv);
+    k_conv_state_tail_kv<<<dim3((n_ch + 255) / 256, 2), 256, 0, stream>>>(k_x, k_stride, v_x, v_stride, k_state, v_state,
+                                                                          n_ch, n_tokens, n_conv - 1);
 }
 
 void launch_conv_residual_add(const float* x_in, const float* conv_w, float* conv_state,
