@@ -447,6 +447,41 @@ void launch_softcap_and_sample(
 // allocation; the kernels re-arm it afterwards. Without it the single-CTA bisection sampler is used.
 size_t gpu_sampler_scratch_bytes();
 
+// Exact speculative verification (Leviathan et al.) of one draft block on the GPU, for temperature > 0 without host
+// row processing. Row r < d of the softcapped verify logits judges draft_tok[r] against the draft distribution
+// (q_ids / q_probs, q_len entries, ids distinct); row d is the bonus row. The target distribution is
+// build_target_dist's (sampling.hpp), computed in double. Every row is judged independently with its own seed;
+// the host walks the rows in order and stops at the first rejection.
+constexpr int kSpecVerifyMaxRows = 16;  // = InklingEngine::kMaxVerify
+constexpr int kSpecVerifyMaxCand = 64;  // draft candidates per row (DSpark K = 64, DFlash2 K = 16)
+
+struct SpecVerifyRequest {
+    int32_t draft_tok[kSpecVerifyMaxRows];
+    int32_t q_len[kSpecVerifyMaxRows];
+    int32_t q_ids[kSpecVerifyMaxRows][kSpecVerifyMaxCand];
+    float q_probs[kSpecVerifyMaxRows][kSpecVerifyMaxCand];
+    uint64_t row_seeds[kSpecVerifyMaxRows]; // rows 0..d
+};
+
+struct SpecVerifyResult {
+    int32_t accepted_flag[kSpecVerifyMaxRows]; // 1: draft_tok[r] accepted (sample_tok[r] == draft_tok[r])
+    int32_t sample_tok[kSpecVerifyMaxRows];    // the residual sample of a rejected row, or row d's bonus sample
+    // 1: the candidate set could not hold the row's top_k / top_p cut; nothing else of the row is valid and the
+    // host must judge it with build_target_dist. Only with top_k or top_p (the plain temperature / min_p path
+    // reads the whole vocabulary and never falls back).
+    int32_t fallback[kSpecVerifyMaxRows];
+};
+
+// Workspace for max_rows rows; zero it once at allocation, the kernels re-arm it afterwards.
+size_t gpu_spec_verify_scratch_bytes(int max_rows);
+// logits: d + 1 rows at row_stride, n_vocab_unpadded valid columns. d_argmax: per-row argmax (the verify forward's
+// d_verify_tok), or nullptr to find it here. 0 <= d < kSpecVerifyMaxRows, temperature > 0. Fixed launches (no host
+// reads), so the result can be copied back asynchronously.
+void launch_speculative_verify(const float* logits, int n_vocab_unpadded, int64_t row_stride, const int32_t* d_argmax,
+                               int d, float temperature, int top_k, float top_p, float min_p,
+                               const SpecVerifyRequest* d_req, SpecVerifyResult* d_res, void* scratch,
+                               cudaStream_t stream);
+
 // dst[i] = start + i. Positions are written by a kernel (arguments copied at launch) instead of an async
 // H2D copy from a reused pinned buffer, which raced with the next chunk's host-side rewrite.
 void launch_fill_iota(int32_t* dst, int32_t start, int64_t n, cudaStream_t stream);

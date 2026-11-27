@@ -537,19 +537,30 @@ const DraftBlock& DSparkDraft::draft_block(int32_t anchor, int anchor_pos, const
     return result_;
 }
 
-namespace {
+bool SpecGate::may_draft() {
+    if (off_left_ == 0) return true;
+    if (--off_left_ == 0) {
+        probe_left_ = kProbeSteps;
+        ew_tok_ = ew_cost_ = 0.0;
+        gate_n_ = 0;
+    }
+    return false;
+}
 
-constexpr int kProbeSteps = 4;
-constexpr double kGateMargin = 0.9;
-
-} // namespace
-
-// EWMA of tokens per millisecond; samples above 60 ms (graph captures, host hiccups) are dropped.
-void SpecSession::Rate::add(double tokens, double ms) {
-    if (ms <= 0.0 || ms > 60.0) return;
-    const double r = tokens / ms;
-    rate = n == 0 ? r : 0.7 * rate + 0.3 * r;
-    ++n;
+void SpecGate::record(int d_eff, int n, int probe_interval) {
+    const double tok = d_eff > 0 ? 1.0 + static_cast<double>(n) : 1.0;
+    const double cost = step_cost(d_eff);
+    if (gate_n_ == 0) {
+        ew_tok_ = tok;
+        ew_cost_ = cost;
+    } else {
+        ew_tok_ = kDecay * ew_tok_ + (1.0 - kDecay) * tok;
+        ew_cost_ = kDecay * ew_cost_ + (1.0 - kDecay) * cost;
+    }
+    ++gate_n_;
+    if (probe_left_ > 0) --probe_left_;
+    // Drafting is clearly not paying for itself on this span: decode plainly and probe again later.
+    if (probe_left_ == 0 && ew_tok_ < kMargin * ew_cost_) off_left_ = probe_interval;
 }
 
 SpecSession::SpecSession(InklingEngine& eng, DraftProvider& provider, int slot, const SamplerParams& sp,
@@ -563,7 +574,7 @@ SpecSession::SpecSession(InklingEngine& eng, std::unique_ptr<DraftProvider> owne
                          const SamplerParams& sp, const SpecOptions& opts)
     : eng_(eng), owned_(std::move(owned)), provider_(provider ? *provider : *owned_), slot_(slot), sp_(sp),
       dec_sp_(sp), opts_(opts),
-      rng_(sp.seed ^ 0x2545F4914F6CDD1DULL), probe_left_(kProbeSteps) {
+      rng_(sp.seed ^ 0x2545F4914F6CDD1DULL) {
     if (slot < 0 || slot >= eng.max_batch()) throw std::runtime_error("SpecSession: slot out of range");
     if (eng.max_batch() == 1 && slot != 0) throw std::runtime_error("SpecSession: single-sequence engine has only slot 0");
     greedy_ = sp.temperature <= 0.0f;
@@ -633,10 +644,8 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
     };
 
     bool drafting = room >= 2 && remaining >= 2;
-    if (drafting && adaptive && off_left_ > 0) {
-        if (--off_left_ == 0) probe_left_ = kProbeSteps;
-        drafting = false;
-    }
+    if (drafting && adaptive) drafting = gate_.may_draft();
+    const int probe = opts_.timing_independent ? 0 : provider_.probe_interval();
     const auto t0 = clk::now();
     int d_eff = 0;
     if (drafting) {
@@ -674,16 +683,17 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
         const auto t2 = clk::now();
         st_.decode_ms += ms_since(t1, t2);
         ++st_.decode_steps;
-        rate_dec_.add(1.0, ms_since(t1, t2));
-        if (drafting) rate_spec_.add(1.0, ms_since(t0, t2));
+        if (drafting && adaptive) gate_.record(0, 0, probe);
         anchor = next;
         go = put(anchor, lp ? &*lp : nullptr);
     } else {
         std::vector<int32_t> block(1 + d_eff);
         block[0] = anchor;
         std::copy(prop_.tokens.begin(), prop_.tokens.begin() + d_eff, block.begin() + 1);
+        // Host rows read the draft distributions as SparseDist; the GPU verify reads prop_'s [d_eff][K] arrays.
+        const bool gpu_spec = !host_rows_ && !greedy_ && prop_.K <= cuda::kSpecVerifyMaxCand;
         std::vector<SparseDist> q;
-        if (!greedy_) {
+        if (!greedy_ && !gpu_spec) {
             const int K = prop_.K;
             q.resize(d_eff);
             for (int i = 0; i < d_eff; ++i) {
@@ -697,6 +707,11 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
             const std::vector<int32_t> tgt = eng_.verify_tokens_slot(slot_, block);
             while (n < d_eff && block[1 + n] == tgt[n]) ++n;
             next = tgt[n];
+        } else if (gpu_spec) {
+            uint64_t rseeds[InklingEngine::kMaxVerify];
+            for (int r = 0; r <= d_eff; ++r) rseeds[r] = rng_();
+            n = eng_.verify_speculative_slot(slot_, block, prop_.K, prop_.cand_ids.data(), prop_.cand_q.data(), sp_,
+                                             rseeds, &next);
         } else if (!host_rows_) {
             eng_.verify_tokens_logits_slot(slot_, block, logits_);
             n = speculative_accept_block(logits_.data(), nv_, block.data() + 1, q.data(), d_eff, sp_, rng_, &next);
@@ -759,17 +774,11 @@ bool SpecSession::step(int32_t& anchor, int remaining, const std::function<bool(
         ++st_.steps;
         st_.drafted += d_eff;
         st_.accepted += n;
-        rate_spec_.add(n + 1.0, ms_since(t0, t2));
+        if (adaptive) gate_.record(d_eff, n, probe);
         auto lp_of = [&](int i) { return want_lp_ ? &out_lp_[static_cast<size_t>(i)] : nullptr; };
         for (int i = 0; i < n && go; ++i) go = put(block[1 + i], lp_of(i));
         if (go) go = put(next, lp_of(n));
         anchor = next;
-    }
-    // Drafting is clearly not paying for itself on this span: decode plainly and probe again later.
-    if (drafting && probe_left_ > 0) --probe_left_;
-    if (adaptive && drafting && probe_left_ == 0 && rate_dec_.n > 0 && rate_spec_.n > 0 &&
-        rate_spec_.rate < kGateMargin * rate_dec_.rate) {
-        off_left_ = opts_.timing_independent ? 0 : provider_.probe_interval();
     }
     ++step_;
     return true;

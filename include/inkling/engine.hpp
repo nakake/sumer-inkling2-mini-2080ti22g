@@ -18,6 +18,11 @@
 
 namespace inkling {
 
+namespace cuda {
+struct SpecVerifyRequest;
+struct SpecVerifyResult;
+}
+
 struct SamplerParams {
     float temperature = 0.0f; // <= 0.0f means greedy argmax
     int top_k = 0;
@@ -191,6 +196,17 @@ public:
     std::vector<int32_t> verify_tokens_slot(int slot, const std::vector<int32_t>& tokens);
     std::vector<int32_t> verify_tokens_logits_slot(int slot, const std::vector<int32_t>& tokens, std::vector<float>& logits_out);
     void accept_verified_slot(int slot, int n_keep);
+    // Speculative verify with exact rejection sampling on the GPU (temperature > 0, no host row processing):
+    // block = [anchor, x_0..x_{d-1}], row i of q_ids / q_probs ([d][K], K <= cuda::kSpecVerifyMaxCand; zero
+    // probabilities are skipped) the draft distribution of x_i, row_seeds[0..d] one seed per row. Only the per-row
+    // verdicts come back; a row the GPU cannot cut exactly (top_k / top_p beyond its candidate set) is copied back
+    // alone and judged by build_target_dist. Returns the accepted count n (then accept_verified_slot(slot, n + 1))
+    // and sets *next_out to the residual sample (n < d) or the bonus sample (n == d): distributed exactly as
+    // speculative_accept_block's result, with draws derived from the row seeds (a host-judged row uses
+    // std::mt19937_64(row_seeds[r])).
+    int verify_speculative_slot(int slot, const std::vector<int32_t>& block, int K, const int32_t* q_ids,
+                                const float* q_probs, const SamplerParams& sp, const uint64_t* row_seeds,
+                                int32_t* next_out);
     bool can_verify() const { return d_conv_backup_ != nullptr; }
 
     // ---- Multi-sequence (continuous batching) API; slot 0 is the sequence the single-slot methods above use ----
@@ -407,6 +423,13 @@ private:
     int32_t* d_verify_tok_ = nullptr;
     int32_t* h_verify_tok_ = nullptr;
     float* h_verify_logits_ = nullptr; // pinned [kMaxVerify][n_vocab_unpadded], allocated on first use
+    // verify_speculative_slot, allocated on first use (d_spec_scratch_ zeroed then; the kernels re-arm it)
+    void* d_spec_scratch_ = nullptr;
+    cuda::SpecVerifyRequest* d_spec_req_ = nullptr;
+    cuda::SpecVerifyResult* d_spec_res_ = nullptr;
+    cuda::SpecVerifyRequest* h_spec_req_ = nullptr;
+    cuda::SpecVerifyResult* h_spec_res_ = nullptr;
+    float* h_verify_row_ = nullptr;    // pinned [n_vocab_unpadded]: one row for a fallback verdict
     void verify_launch(int slot, const std::vector<int32_t>& tokens);
     void verify_finish(int slot, int B);
     int verify_base_ = 0;

@@ -4,6 +4,7 @@
 // No GPU use. The tokenizer-backed tests need the model GGUF (argv[1], else tests/test_paths.hpp); without it they SKIP.
 
 #include "inkling/draft_provider.hpp"
+#include "inkling/dspark.hpp"
 #include "inkling/gguf.hpp"
 #include "inkling/image_decode.hpp"
 #include "inkling/json.hpp"
@@ -40,6 +41,7 @@
 #include <new>
 #include <optional>
 #include <random>
+#include <thread>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1496,6 +1498,83 @@ void test_draft_arch() {
     if (inkling_test::test_file_exists(dflash2)) check(draft_arch(dflash2) == DraftArch::DFlash2, "draft_arch: shipped DFlash2 GGUF");
 }
 
+// SpecGate (SpecSession's adaptive fallback) sees only what each drafting step verified and accepted: driven by
+// sequences of (d_eff, n), its decisions are a function of them alone.
+void test_spec_gate() {
+    std::printf("[spec gate: deterministic acceptance gate]\n");
+    constexpr int kProbe = 8;
+    // Runs a gate over steps; draft(i) gives (d_eff, n) of drafting step i. Returns may_draft per step.
+    auto drive = [](int steps, int probe, auto draft, bool jitter = false) {
+        SpecGate g;
+        std::vector<bool> drafted;
+        std::mt19937 jr(3);
+        int i = 0;
+        for (int s = 0; s < steps; ++s) {
+            const bool d = g.may_draft();
+            drafted.push_back(d);
+            if (d) {
+                const auto [d_eff, n] = draft(i++);
+                g.record(d_eff, n, probe);
+            }
+            if (jitter) std::this_thread::sleep_for(std::chrono::microseconds(jr() % 3000));
+        }
+        return drafted;
+    };
+    auto count = [](const std::vector<bool>& v) { return static_cast<int>(std::count(v.begin(), v.end(), true)); };
+
+    check(SpecGate::step_cost(0) == 1.26 && SpecGate::step_cost(3) == 1.38 + 0.19 * 3 && SpecGate::step_cost(7) == 1.38 + 0.19 * 7,
+          "spec gate: step cost 1.26 without drafts, 1.38 + 0.19 d otherwise");
+    {
+        SpecGate g;
+        g.record(3, 2, kProbe);
+        check(g.ew_tokens() == 3.0 && g.ew_cost() == SpecGate::step_cost(3), "spec gate: the first step seeds the EWMAs");
+        g.record(7, 0, kProbe);
+        check(g.ew_tokens() == 0.85 * 3.0 + 0.15 * 1.0 && g.ew_cost() == 0.85 * SpecGate::step_cost(3) + 0.15 * SpecGate::step_cost(7),
+              "spec gate: later steps decay by 0.85");
+    }
+    // D = 3 with a full rejection every 4th step: tokens stay above 0.9 x cost (1.755), drafting never stops
+    const auto dip = drive(200, kProbe, [](int i) { return std::pair{3, i % 4 == 3 ? 0 : 3}; });
+    check(count(dip) == 200, "spec gate: a periodic dip above the margin never falls back");
+    // D = 7 accepting 2 per step (3 tokens vs 0.9 x 2.71 = 2.44) keeps drafting; 1 per step (2 tokens) does not
+    check(count(drive(100, kProbe, [](int) { return std::pair{7, 2}; })) == 100, "spec gate: D=7 accepting 2 keeps drafting");
+    check(count(drive(100, kProbe, [](int) { return std::pair{7, 1}; })) < 100, "spec gate: D=7 accepting 1 falls back");
+
+    // Sustained zero acceptance: kProbeSteps drafting steps, then probe_interval plain ones, then a fresh probe.
+    for (int d_eff : {3, 0}) {
+        const auto v = drive(40, kProbe, [d_eff](int) { return std::pair{d_eff, 0}; });
+        std::vector<bool> want;
+        while (want.size() < v.size()) {
+            for (int k = 0; k < SpecGate::kProbeSteps; ++k) want.push_back(true);
+            for (int k = 0; k < kProbe; ++k) want.push_back(false);
+        }
+        want.resize(v.size());
+        check(v == want, std::string("spec gate: zero acceptance at d_eff=") + std::to_string(d_eff) +
+                             " drafts 6, waits 8, probes again");
+    }
+    // Recovery: zero acceptance until the first wait is over, then full acceptance; the wake-up reset means the old
+    // zeros do not drag the new probe down, so drafting continues for good.
+    {
+        const int first_wait_end = SpecGate::kProbeSteps; // drafting steps before the first wait
+        const auto v = drive(60, kProbe, [&](int i) { return std::pair{3, i < first_wait_end ? 0 : 3}; });
+        const int plain = static_cast<int>(v.size()) - count(v);
+        check(plain == kProbe && std::all_of(v.begin() + SpecGate::kProbeSteps + kProbe, v.end(), [](bool b) { return b; }),
+              "spec gate: acceptance recovering after the wait keeps drafting");
+        // without the reset the EWMA would still carry the zeros: one bad step right after waking up must not trip it
+        SpecGate g;
+        for (int k = 0; k < SpecGate::kProbeSteps; ++k) g.record(3, 0, kProbe);
+        check(g.waiting(), "spec gate: armed after the probe steps");
+        while (!g.may_draft()) {}
+        g.record(3, 3, kProbe);
+        check(g.ew_tokens() == 4.0 && g.ew_cost() == SpecGate::step_cost(3) && !g.waiting(),
+              "spec gate: wake-up restarts the EWMAs from the next drafting step");
+    }
+    // probe_interval 0 (DSparkOptions::probe_interval 0 or SpecOptions::timing_independent) never waits
+    check(count(drive(50, 0, [](int) { return std::pair{3, 0}; })) == 50, "spec gate: probe interval 0 never falls back");
+    // Same decisions with wall-clock jitter between steps (nothing in the gate reads a clock)
+    auto mixed = [](int i) { return std::pair{i % 5 == 0 ? 0 : 3, (i * 7) % 4}; };
+    check(drive(60, kProbe, mixed) == drive(60, kProbe, mixed, true), "spec gate: decisions do not depend on timing");
+}
+
 int main(int argc, char** argv) {
     const std::string path = argc > 1 ? argv[1] : inkling_test::test_model_path();
     std::optional<GGUFFile> gguf;
@@ -1576,6 +1655,7 @@ int main(int argc, char** argv) {
     test_contains_ja_cjk();
     test_model_provider(); // Step 4 section: keep last
     test_draft_arch();
+    test_spec_gate();
 
     std::printf("\ntest_server_api: %d / %d PASS, %d skipped\n", g_pass, g_pass + g_fail, skipped);
     return g_fail == 0 ? 0 : 1;

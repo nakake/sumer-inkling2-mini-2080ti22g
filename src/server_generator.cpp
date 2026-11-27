@@ -186,7 +186,6 @@ void Generator::decode_speculative(int32_t tok, const std::optional<TokenLogprob
     so.is_special = [this](int32_t t) { return tok_.is_special(t); };
     so.top_logprobs = gp.logprobs ? gp.top_logprobs : -1;
     so.first_lp = first_lp ? &*first_lp : nullptr;
-    so.timing_independent = gp.seeded;
     // speculative_generate stops when this returns false; finish_reason records why
     ModelProvider provider(*draft_);
     res.spec = speculative_generate(engine_, provider, tok, max_new, sp, so, [&](int32_t t, const TokenLogprob* lp) {

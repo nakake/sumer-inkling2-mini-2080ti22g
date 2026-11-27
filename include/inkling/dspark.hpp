@@ -52,7 +52,7 @@ struct DSparkOptions {
     bool adaptive = true;     // verify only the confident prefix; fall back to plain decode when drafting loses
     float conf_threshold = 0.45f; // keep slot i while prod_{j<=i} conf_j >= threshold
     int probe_interval = 8;   // plain-decode steps between drafting probes while drafting is not paying off; 0 never
-                              // falls back (the fallback reads wall-clock rates; 0 keeps timing out of the token stream)
+                              // falls back (SpecGate: decided from acceptance counts, never from wall-clock time)
 };
 
 struct DSparkStats {
@@ -228,9 +228,9 @@ struct SpecOptions {
     std::function<bool(int32_t)> is_special;
     int top_logprobs = -1;                    // >= 0: compute a TokenLogprob for every emitted token
     const TokenLogprob* first_lp = nullptr;   // passed along with first_tok
-    // Never fall back to plain decode on measured rates (DSparkOptions::probe_interval 0 for this sequence only):
-    // with temperature > 0 drafting and plain decode draw differently, so the fallback makes a seeded sequence
-    // depend on timing. The confidence cut of the drafted prefix stays.
+    // Never fall back to plain decode (DSparkOptions::probe_interval 0 for this sequence only). The fallback is a
+    // function of the token history alone (SpecGate), so this is not needed for reproducibility; it only pins the
+    // drafting schedule. The confidence cut of the drafted prefix stays.
     bool timing_independent = false;
 };
 
@@ -245,6 +245,40 @@ DSparkStats speculative_generate(InklingEngine& engine, DraftProvider& provider,
 DSparkStats speculative_generate(InklingEngine& engine, DraftModel& draft, int32_t first_tok, int max_new,
                                  const SamplerParams& sp, const SpecOptions& opts,
                                  const std::function<bool(int32_t, const TokenLogprob*)>& emit);
+
+// Adaptive fallback of SpecSession: whether drafting pays for itself, judged from what each drafting step emitted
+// against its modelled cost (step_cost), never from wall-clock time, so the decision (and with temperature > 0 the
+// token stream) is the same on every run. Wall-clock rates jittered into needless fallbacks (Step 9B: EN content,
+// and seeded requests had to switch the fallback off). EWMAs of tokens and cost per drafting step; once kProbeSteps
+// drafting steps have passed and tokens < kMargin * cost, drafting stops for probe_interval plain steps, after which
+// the EWMAs restart from the next drafting step.
+class SpecGate {
+public:
+    static constexpr int kProbeSteps = 6;
+    static constexpr double kDecay = 0.85;  // half-life ~4.3 drafting steps
+    static constexpr double kMargin = 0.90;
+
+    // Step cost relative to a plain decode step (1.0): (verify T(d_eff + 1) + T_draft) / T(1) of Step 3's timing
+    // (tb_step3.json, RTX 2080 Ti: d = 3 measures 1.94, d = 7 2.58). d_eff == 0 is a drafting call that verified
+    // nothing (draft + plain decode).
+    static double step_cost(int d_eff) { return d_eff <= 0 ? 1.26 : 1.38 + 0.19 * static_cast<double>(d_eff); }
+
+    // Called at the start of a step that could draft; false: decode plainly this step (counts the wait down).
+    bool may_draft();
+    // A drafting step that verified d_eff drafts and accepted n of them (d_eff == 0: plain decode after drafting),
+    // then arms the wait when the EWMAs show drafting losing. probe_interval 0 never waits.
+    void record(int d_eff, int n, int probe_interval);
+
+    bool waiting() const { return off_left_ > 0; }
+    double ew_tokens() const { return ew_tok_; }
+    double ew_cost() const { return ew_cost_; }
+
+private:
+    double ew_tok_ = 0.0, ew_cost_ = 0.0;
+    int gate_n_ = 0;
+    int off_left_ = 0;             // plain-decode steps left before the next drafting probe
+    int probe_left_ = kProbeSteps; // drafting steps before the gate may switch drafting off
+};
 
 // One sequence's speculative decoding, one step at a time: the body of speculative_generate, so a continuous
 // batching scheduler can run it on one slot while that slot decodes alone and fall back to batched decode when
@@ -285,13 +319,7 @@ private:
     bool greedy_ = true, pen_ = false, want_lp_ = false, host_rows_ = false;
     int nv_ = 0;
     std::mt19937_64 rng_;
-    struct Rate {
-        double rate = 0.0;
-        int n = 0;
-        void add(double tokens, double ms);
-    } rate_dec_, rate_spec_;
-    int off_left_ = 0;   // plain-decode steps left before the next drafting probe
-    int probe_left_;     // drafting steps before the gate may switch drafting off
+    SpecGate gate_;
     int64_t step_ = 0;
     std::vector<int32_t> pen_counts_, pen_ids_;
     std::vector<float> logits_, work_, scratch_;

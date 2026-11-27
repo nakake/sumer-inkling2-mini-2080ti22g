@@ -37,8 +37,8 @@ struct GenParams {
     float min_p = 0.0f;
     int max_tokens = -1; // -1: fill remaining context up to the server default
     uint64_t seed = 0;
-    // The request named its seed: it expects the same output for the same request, so DSpark must not let measured
-    // speed decide between drafting and plain decode (SpecOptions::timing_independent).
+    // The request named its seed: it expects the same output for the same request. DSpark's fallback to plain decode
+    // is decided from acceptance counts (SpecGate), so it keeps that without pinning the drafting schedule.
     bool seeded = false;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;

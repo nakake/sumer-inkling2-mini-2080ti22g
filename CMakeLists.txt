@@ -62,6 +62,7 @@ set(INKLING_BASE_SOURCES
     src/kernels/gemm_prefill.cu
     src/kernels/inkling_ops.cu
     src/kernels/sampler.cu
+    src/kernels/spec_verify.cu
     src/kernels/flash_attn.cu
     src/kernels/moe.cu
     src/kernels/moe_prefill.cu

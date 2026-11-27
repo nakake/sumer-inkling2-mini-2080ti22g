@@ -1,4 +1,5 @@
 #include "inkling/engine.hpp"
+#include "inkling/sampling.hpp"
 #include "kernels.cuh"
 #include <algorithm>
 #include <cmath>
@@ -384,6 +385,9 @@ InklingEngine::~InklingEngine() {
     if (h_pinned_token_) cudaFreeHost(h_pinned_token_);
     if (h_verify_tok_) cudaFreeHost(h_verify_tok_);
     if (h_verify_logits_) cudaFreeHost(h_verify_logits_);
+    if (h_spec_req_) cudaFreeHost(h_spec_req_);
+    if (h_spec_res_) cudaFreeHost(h_spec_res_);
+    if (h_verify_row_) cudaFreeHost(h_verify_row_);
     if (h_batch_io_) cudaFreeHost(h_batch_io_);
     if (h_pen_params_) cudaFreeHost(h_pen_params_);
     if (stream_) cudaStreamSynchronize(stream_);
@@ -767,6 +771,74 @@ std::vector<int32_t> InklingEngine::verify_tokens_logits_slot(int slot, const st
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     logits_out.assign(h_verify_logits_, h_verify_logits_ + B * nv);
     return std::vector<int32_t>(h_verify_tok_, h_verify_tok_ + B);
+}
+
+int InklingEngine::verify_speculative_slot(int slot, const std::vector<int32_t>& block, int K, const int32_t* q_ids,
+                                           const float* q_probs, const SamplerParams& sp, const uint64_t* row_seeds,
+                                           int32_t* next_out) {
+    const auto& cfg = weights_.cfg;
+    const int nv = cfg.n_vocab_unpadded;
+    const int B = static_cast<int>(block.size());
+    const int d = B - 1;
+    if (sp.temperature <= 0.0f) throw std::runtime_error("verify_speculative: needs temperature > 0");
+    if (K < 0 || K > cuda::kSpecVerifyMaxCand) throw std::runtime_error("verify_speculative: too many draft candidates");
+    if (B < 1 || B > cuda::kSpecVerifyMaxRows) throw std::runtime_error("verify_speculative: bad batch size");
+    if (!d_spec_scratch_) {
+        const size_t sb = cuda::gpu_spec_verify_scratch_bytes(kMaxVerify);
+        d_spec_scratch_ = alloc_gpu(sb);
+        CUDA_CHECK(cudaMemset(d_spec_scratch_, 0, sb));
+        d_spec_req_ = static_cast<cuda::SpecVerifyRequest*>(alloc_gpu(sizeof(cuda::SpecVerifyRequest)));
+        d_spec_res_ = static_cast<cuda::SpecVerifyResult*>(alloc_gpu(sizeof(cuda::SpecVerifyResult)));
+        CUDA_CHECK(cudaHostAlloc(&h_spec_req_, sizeof(cuda::SpecVerifyRequest), cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&h_spec_res_, sizeof(cuda::SpecVerifyResult), cudaHostAllocDefault));
+    }
+    cuda::SpecVerifyRequest& rq = *h_spec_req_;
+    for (int r = 0; r < d; ++r) {
+        rq.draft_tok[r] = block[1 + r];
+        int n = 0;
+        for (int k = 0; k < K; ++k) {
+            const float qp = q_probs[r * K + k];
+            if (qp > 0.0f) {
+                rq.q_ids[r][n] = q_ids[r * K + k];
+                rq.q_probs[r][n++] = qp;
+            }
+        }
+        rq.q_len[r] = n;
+    }
+    for (int r = 0; r <= d; ++r) rq.row_seeds[r] = row_seeds[r];
+
+    verify_launch(slot, block);
+    // The previous call synchronized the stream, so the pinned request is free to be rewritten above.
+    CUDA_CHECK(cudaMemcpyAsync(d_spec_req_, h_spec_req_, sizeof(cuda::SpecVerifyRequest), cudaMemcpyHostToDevice, stream_));
+    cuda::launch_speculative_verify(d_logits_, nv, cfg.n_vocab, d_verify_tok_, d, sp.temperature, sp.top_k, sp.top_p,
+                                    sp.min_p, d_spec_req_, d_spec_res_, d_spec_scratch_, stream_);
+    CUDA_CHECK(cudaMemcpyAsync(h_spec_res_, d_spec_res_, sizeof(cuda::SpecVerifyResult), cudaMemcpyDeviceToHost, stream_));
+    verify_finish(slot, B);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    const cuda::SpecVerifyResult& rs = *h_spec_res_;
+    SparseDist p, q;
+    for (int r = 0; r <= d; ++r) {
+        if (!rs.fallback[r]) {
+            *next_out = rs.sample_tok[r];
+            if (r < d && rs.accepted_flag[r]) continue;
+            return r;
+        }
+        // d_logits_ keeps the verify rows until the next forward.
+        if (!h_verify_row_) CUDA_CHECK(cudaHostAlloc(&h_verify_row_, static_cast<size_t>(nv) * sizeof(float), cudaHostAllocDefault));
+        CUDA_CHECK(cudaMemcpy(h_verify_row_, d_logits_ + static_cast<size_t>(r) * cfg.n_vocab,
+                              static_cast<size_t>(nv) * sizeof(float), cudaMemcpyDeviceToHost));
+        build_target_dist(h_verify_row_, nv, sp, p);
+        std::mt19937_64 rng(row_seeds[r]);
+        if (r == d) {
+            *next_out = p.sample(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
+            return d;
+        }
+        q.ids.assign(rq.q_ids[r], rq.q_ids[r] + rq.q_len[r]);
+        q.probs.assign(rq.q_probs[r], rq.q_probs[r] + rq.q_len[r]);
+        if (!speculative_accept_token(p, q, block[1 + r], rng, next_out)) return r;
+    }
+    return d; // unreachable: row d always returns
 }
 
 void InklingEngine::accept_verified(int n_keep) { accept_verified_slot(0, n_keep); }

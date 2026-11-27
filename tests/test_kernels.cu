@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -2546,6 +2547,289 @@ static void test_gpu_stochastic_sampler() {
     for (void* p : std::initializer_list<void*>{dl, dtok, dpos, dss}) cudaFree(p);
 }
 
+// launch_speculative_verify on one logits row replicated over the block's rows (padding columns poisoned): every
+// row r < d is an independent accept / residual trial of a draft x ~ q, row d a bonus sample. Each trial's output
+// must be distributed as build_target_dist's p, the acceptance rate must be sum_x min(q(x), p(x)).
+struct SpecVerifyBench {
+    static constexpr int kV = 200058;
+    static constexpr int64_t kStride = 201024;
+    static constexpr int kRows = cuda::kSpecVerifyMaxRows;
+    float* dl = nullptr;
+    int32_t* darg = nullptr;
+    cuda::SpecVerifyRequest* dreq = nullptr;
+    cuda::SpecVerifyResult* dres = nullptr;
+    void* dscr = nullptr;
+    cuda::SpecVerifyRequest req{};
+    cuda::SpecVerifyResult res{};
+    SpecVerifyBench() {
+        const size_t sb = cuda::gpu_spec_verify_scratch_bytes(kRows);
+        CUDA_CHECK(cudaMalloc(&dl, kRows * kStride * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&darg, kRows * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&dreq, sizeof(req)));
+        CUDA_CHECK(cudaMalloc(&dres, sizeof(res)));
+        CUDA_CHECK(cudaMalloc(&dscr, sb));
+        CUDA_CHECK(cudaMemset(dscr, 0, sb));
+    }
+    ~SpecVerifyBench() {
+        for (void* p : std::initializer_list<void*>{dl, darg, dreq, dres, dscr}) cudaFree(p);
+    }
+    // rows[r] (kV values) at row r; columns kV..kStride get a huge logit the kernels must never read
+    void set_rows(const std::vector<const std::vector<float>*>& rows) {
+        std::vector<float> h(kStride, 1e9f);
+        std::vector<int32_t> am(kRows, 0);
+        for (int r = 0; r < kRows; ++r) {
+            const std::vector<float>& src = *rows[std::min<size_t>(r, rows.size() - 1)];
+            std::copy(src.begin(), src.end(), h.begin());
+            CUDA_CHECK(cudaMemcpy(dl + r * kStride, h.data(), kStride * sizeof(float), cudaMemcpyHostToDevice));
+            am[r] = static_cast<int32_t>(std::max_element(src.begin(), src.end()) - src.begin());
+        }
+        CUDA_CHECK(cudaMemcpy(darg, am.data(), kRows * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+    void run(int d, const SamplerParams& sp, bool given_argmax, cudaStream_t st = nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(dreq, &req, sizeof(req), cudaMemcpyHostToDevice, st));
+        cuda::launch_speculative_verify(dl, kV, kStride, given_argmax ? darg : nullptr, d, sp.temperature, sp.top_k,
+                                        sp.top_p, sp.min_p, dreq, dres, dscr, st);
+        CUDA_CHECK(cudaMemcpyAsync(&res, dres, sizeof(res), cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+    }
+};
+
+// TV between the sampled tokens and p over buckets: the first 64 support ids (score order) one each, the rest of
+// the support in 4 rank bins, and one bucket for everything outside the support.
+static SparseDist spec_verify_by_prob(const SparseDist& p) {
+    std::vector<size_t> ord(p.ids.size());
+    std::iota(ord.begin(), ord.end(), size_t{0});
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return p.probs[a] > p.probs[b]; });
+    SparseDist o;
+    for (size_t i : ord) { o.ids.push_back(p.ids[i]); o.probs.push_back(p.probs[i]); }
+    return o;
+}
+
+static double spec_verify_tv(const SparseDist& p_any, const std::vector<int32_t>& toks) {
+    const SparseDist p = spec_verify_by_prob(p_any);
+    const int head = std::min<int>(32, static_cast<int>(p.ids.size()));
+    const int tail = static_cast<int>(p.ids.size()) - head;
+    const int nb = head + (tail > 0 ? 4 : 0);
+    std::unordered_map<int32_t, int> bucket;
+    std::vector<double> pref(nb + 1, 0.0), f(nb + 1, 0.0);
+    for (size_t i = 0; i < p.ids.size(); ++i) {
+        const int ii = static_cast<int>(i);
+        const int b = ii < head ? ii : head + static_cast<int>(static_cast<int64_t>(ii - head) * 4 / tail);
+        bucket[p.ids[i]] = b;
+        pref[b] += p.probs[i];
+    }
+    for (int32_t t : toks) {
+        auto it = bucket.find(t);
+        f[it == bucket.end() ? nb : it->second] += 1.0;
+    }
+    double tv = 0.0;
+    for (int b = 0; b <= nb; ++b) tv += std::fabs(f[b] / static_cast<double>(toks.size()) - pref[b]);
+    return 0.5 * tv;
+}
+
+// q of a target p: the most likely support ids flattened (q ~ sqrt p) plus n_out tokens of the row the target never emits
+static SparseDist spec_verify_q(const SparseDist& p_any, const std::vector<float>& row, int head_max, int n_out) {
+    const SparseDist p = spec_verify_by_prob(p_any);
+    SparseDist q;
+    const int head = std::min<int>(head_max, static_cast<int>(p.ids.size()));
+    for (int i = 0; i < head; ++i) { q.ids.push_back(p.ids[i]); q.probs.push_back(std::sqrt(p.probs[i])); }
+    std::vector<int32_t> by_logit(row.size());
+    std::iota(by_logit.begin(), by_logit.end(), 0);
+    std::partial_sort(by_logit.begin(), by_logit.begin() + n_out, by_logit.end(),
+                      [&](int32_t a, int32_t b) { return row[a] < row[b]; });
+    for (int i = 0; i < n_out; ++i) { q.ids.push_back(by_logit[i]); q.probs.push_back(0.01f); }
+    double tot = 0.0;
+    for (float v : q.probs) tot += v;
+    for (float& v : q.probs) v = static_cast<float>(v / tot);
+    return q;
+}
+
+struct SpecVerifyTrials {
+    std::vector<int32_t> draft_out, bonus_out;
+    int accepted = 0, fallbacks = 0;
+    int bad = 0; // accepted rows whose sample_tok is not x, or accepted tokens outside p's support
+};
+
+// n_launch blocks of d drafts x ~ q (the same q on every row); the outputs of the draft rows and of the bonus row
+static SpecVerifyTrials spec_verify_trials(SpecVerifyBench& bench, std::mt19937_64& rng, const SamplerParams& sp,
+                                           const SparseDist& q, int d, int n_launch, bool given_argmax,
+                                           const SparseDist* p_support) {
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    SpecVerifyTrials t;
+    for (int it = 0; it < n_launch; ++it) {
+        for (int r = 0; r < d; ++r) {
+            bench.req.draft_tok[r] = q.sample(uni(rng));
+            bench.req.q_len[r] = static_cast<int32_t>(q.ids.size());
+            std::copy(q.ids.begin(), q.ids.end(), bench.req.q_ids[r]);
+            std::copy(q.probs.begin(), q.probs.end(), bench.req.q_probs[r]);
+        }
+        for (int r = 0; r <= d; ++r) bench.req.row_seeds[r] = rng();
+        bench.run(d, sp, given_argmax);
+        for (int r = 0; r <= d; ++r) {
+            if (bench.res.fallback[r]) { ++t.fallbacks; continue; }
+            const bool acc = r < d && bench.res.accepted_flag[r];
+            const int32_t out = bench.res.sample_tok[r];
+            if (acc && (out != bench.req.draft_tok[r] || (p_support && p_support->prob_of(out) == 0.0f))) ++t.bad;
+            (r < d ? t.draft_out : t.bonus_out).push_back(out);
+            t.accepted += acc;
+        }
+    }
+    return t;
+}
+
+static void test_gpu_speculative_verify() {
+    using B = SpecVerifyBench;
+    const int V = B::kV;
+    SpecVerifyBench bench;
+    std::mt19937_64 r64(2026);
+    std::normal_distribution<float> nd(0.0f, 3.0f), nd1(0.0f, 1.0f);
+    // sparse: 60 strong tokens over a N(0, 3) floor; fat tail: 400 mid-strength tokens and no clear winner
+    std::vector<float> sparse(V), fat(V), flat(V);
+    for (int i = 0; i < V; ++i) { sparse[i] = nd(r64); fat[i] = nd(r64); flat[i] = 0.3f * nd(r64); }
+    for (int j = 0; j < 60; ++j) sparse[(j * 3331 + 17) % V] = 18.0f + 1.6f * nd1(r64);
+    for (int j = 0; j < 400; ++j) fat[(j * 487 + 5) % V] = 11.0f + 1.2f * nd1(r64);
+
+    struct Case { const char* name; SamplerParams sp; };
+    const Case cases[] = {
+        {"t0.7 p0.9 (sorted)", {0.7f, 0, 0.9f, 0.0f, 1}},
+        {"t0.8 k20 minp0.02 (sorted)", {0.8f, 20, 1.0f, 0.02f, 1}},
+        {"t0.9 full vocab (full)", {0.9f, 0, 1.0f, 0.0f, 1}},
+        {"t0.8 minp0.05 (full)", {0.8f, 0, 1.0f, 0.05f, 1}},
+    };
+    const int d = 15;
+    const int n_launch = 60000 / d + 1; // >= 60000 draft trials per case
+    for (const std::vector<float>* row : {&sparse, &fat}) {
+        bench.set_rows({row});
+        for (const Case& c : cases) {
+            SparseDist p;
+            build_target_dist(row->data(), V, c.sp, p);
+            const SparseDist q = spec_verify_q(p, *row, 56, 8);
+            double exp_acc = 0.0;
+            for (size_t i = 0; i < q.ids.size(); ++i) exp_acc += std::min<double>(q.probs[i], p.prob_of(q.ids[i]));
+            const SpecVerifyTrials t = spec_verify_trials(bench, r64, c.sp, q, d, n_launch, row == &sparse, &p);
+            const double tv = spec_verify_tv(p, t.draft_out);
+            const double acc = static_cast<double>(t.accepted) / static_cast<double>(t.draft_out.size());
+            const bool ok = tv < 0.015 && std::fabs(acc - exp_acc) < 0.01 && t.fallbacks == 0 && t.bad == 0;
+            printf("[Test GPU speculative verify %s %s] support=%zu N=%zu tv=%.4f accept=%.4f (expected %.4f) "
+                   "fallbacks=%d %s\n", row == &sparse ? "sparse" : "fat-tail", c.name, p.ids.size(), t.draft_out.size(),
+                   tv, acc, exp_acc, t.fallbacks, pass_fail(ok));
+        }
+    }
+
+    // Bonus row marginal: d = 0 blocks, one sample of p each
+    bench.set_rows({&fat});
+    for (const Case& c : {cases[0], cases[2]}) {
+        SparseDist p;
+        build_target_dist(fat.data(), V, c.sp, p);
+        const SpecVerifyTrials t = spec_verify_trials(bench, r64, c.sp, SparseDist{}, 0, 40000, true, nullptr);
+        const double tv = spec_verify_tv(p, t.bonus_out);
+        printf("[Test GPU speculative verify bonus row %s] N=%zu tv=%.4f %s\n", c.name, t.bonus_out.size(), tv,
+               pass_fail(tv < 0.015 && t.fallbacks == 0));
+    }
+
+    // Edge cases on the sparse row (sorted and full path each):
+    //   px == 0: a draft the target cannot emit (dropped by min_p / top_k) is never accepted, the output is p
+    //   empty residual: q >= p on the whole support and x outside it, so every row rejects with r == 0 -> sample p
+    bench.set_rows({&sparse});
+    for (const SamplerParams& sp : {SamplerParams{0.7f, 5, 1.0f, 0.0f, 1}, SamplerParams{0.8f, 0, 1.0f, 0.3f, 1}}) {
+        SparseDist p;
+        build_target_dist(sparse.data(), V, sp, p);
+        const int32_t outside = static_cast<int32_t>(std::min_element(sparse.begin(), sparse.end()) - sparse.begin());
+        SparseDist q_out;
+        q_out.ids = {outside};
+        q_out.probs = {1.0f};
+        const SpecVerifyTrials a = spec_verify_trials(bench, r64, sp, q_out, d, 400, true, &p);
+        const double tva = spec_verify_tv(p, a.draft_out);
+        SparseDist q_cover = p;
+        for (float& v : q_cover.probs) v = std::min(1.0f, 2.0f * v);
+        q_cover.ids.push_back(outside);
+        q_cover.probs.push_back(1.0f); // x is always drawn from the last, p = 0 candidate
+        SpecVerifyTrials b;
+        for (int it = 0; it < 400; ++it) {
+            for (int r = 0; r < d; ++r) {
+                bench.req.draft_tok[r] = outside;
+                bench.req.q_len[r] = static_cast<int32_t>(q_cover.ids.size());
+                std::copy(q_cover.ids.begin(), q_cover.ids.end(), bench.req.q_ids[r]);
+                std::copy(q_cover.probs.begin(), q_cover.probs.end(), bench.req.q_probs[r]);
+            }
+            for (int r = 0; r <= d; ++r) bench.req.row_seeds[r] = r64();
+            bench.run(d, sp, false);
+            for (int r = 0; r < d; ++r) {
+                b.accepted += bench.res.accepted_flag[r];
+                b.fallbacks += bench.res.fallback[r];
+                b.draft_out.push_back(bench.res.sample_tok[r]);
+            }
+        }
+        const double tvb = spec_verify_tv(p, b.draft_out);
+        const char* path = sp.top_k > 0 ? "sorted k5" : "full minp0.3";
+        printf("[Test GPU speculative verify px==0 guard %s] support=%zu accepted=%d tv=%.4f %s\n", path, p.ids.size(),
+               a.accepted, tva, pass_fail(a.accepted == 0 && a.fallbacks == 0 && a.bad == 0 && tva < 0.02));
+        printf("[Test GPU speculative verify empty residual %s] accepted=%d tv=%.4f %s\n", path, b.accepted, tvb,
+               pass_fail(b.accepted == 0 && b.fallbacks == 0 && tvb < 0.02));
+    }
+
+    // Rows the candidate set cannot cut exactly report fallback (and nothing else); the full path never does.
+    bench.set_rows({&flat});
+    {
+        int fb_sorted = 0, fb_full = 0;
+        for (int r = 0; r <= d; ++r) {
+            bench.req.row_seeds[r] = r64();
+            bench.req.q_len[r] = 0;
+        }
+        for (const SamplerParams& sp : {SamplerParams{5.0f, 0, 0.9f, 0.0f, 1}, SamplerParams{2.0f, 8000, 0.9f, 0.0f, 1}}) {
+            bench.run(d, sp, true);
+            for (int r = 0; r <= d; ++r) fb_sorted += bench.res.fallback[r] == 1;
+        }
+        bench.run(d, SamplerParams{5.0f, 0, 1.0f, 0.0f, 1}, true);
+        for (int r = 0; r <= d; ++r) fb_full += bench.res.fallback[r];
+        // the scratch re-arms: the next sorted launch on a peaked row cuts on the GPU again
+        bench.set_rows({&sparse});
+        bench.run(d, cases[0].sp, true);
+        int fb_after = 0;
+        for (int r = 0; r <= d; ++r) fb_after += bench.res.fallback[r];
+        printf("[Test GPU speculative verify flat-row fallback] sorted=%d/%d full=%d after=%d %s\n", fb_sorted, 2 * (d + 1),
+               fb_full, fb_after, pass_fail(fb_sorted == 2 * (d + 1) && fb_full == 0 && fb_after == 0));
+    }
+
+    // Given argmax and the in-kernel max give the same verdicts; kernel time of one B = 8 block
+    {
+        bench.set_rows({&sparse, &fat});
+        bool same = true;
+        for (const Case& c : cases) {
+            for (int r = 0; r < d; ++r) {
+                bench.req.draft_tok[r] = bench.req.q_ids[r][0] = (r * 7919) % V;
+                bench.req.q_len[r] = 1;
+                bench.req.q_probs[r][0] = 0.5f;
+            }
+            for (int r = 0; r <= d; ++r) bench.req.row_seeds[r] = r64();
+            bench.run(d, c.sp, true);
+            const cuda::SpecVerifyResult a = bench.res;
+            bench.run(d, c.sp, false);
+            same &= std::memcmp(&a, &bench.res, sizeof(a)) == 0;
+        }
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        const int NT = 200, d8 = 7;
+        printf("[Test GPU speculative verify argmax given == in-kernel] %s\n", pass_fail(same));
+        for (const Case& c : cases) {
+            cudaEventRecord(e0);
+            for (int it = 0; it < NT; ++it) {
+                cuda::launch_speculative_verify(bench.dl, V, B::kStride, bench.darg, d8, c.sp.temperature, c.sp.top_k,
+                                                c.sp.top_p, c.sp.min_p, bench.dreq, bench.dres, bench.dscr, nullptr);
+            }
+            cudaEventRecord(e1);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, e0, e1);
+            const double us = 1000.0 * ms / NT;
+            printf("[Test GPU speculative verify microbench B=8 %s] %.1f us/block %s\n", c.name, us, pass_fail(us < 1000.0));
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    }
+}
+
 // Exact speculative sampling: x ~ q, accept/residual must reproduce p (tokens with p > 0, q = 0 and q > 0, p = 0)
 static void test_speculative_rejection_sampling() {
     SparseDist p, q;
@@ -4175,6 +4459,137 @@ static void test_verify_tokens_logits(const RealModel& m, InklingEngine& eng) {
     eng.reset();
 }
 
+// verify_speculative_slot on the real model, graphed slot 0 and paged slot 1 of 2:
+//   temperature 1e-6 with one-hot drafts is the greedy verify (verify_tokens_slot's n and next)
+//   flat rows (t5 p0.95: every row falls back to the host) equal the host walk over verify_tokens_logits_slot's rows
+//     (build_target_dist + speculative_accept_token, std::mt19937_64(row_seeds[r]) per row), token for token
+//   t0.7 p0.9 / t0.9 repeat to the same verdicts for the same seeds
+// and the flattest real verify row through the kernel reproduces p (TV) on the sorted and the full path.
+static void test_verify_speculative_slot(const RealModel& m, InklingEngine& eng) {
+    const std::vector<int32_t> prompt(m.toks.begin(), m.toks.begin() + std::min<size_t>(m.toks.size(), 200));
+    std::vector<float> verify_rows;
+    auto check = [&](InklingEngine& en, int slot, const char* name) {
+        std::vector<float> lg;
+        auto start = [&]() {
+            if (slot == 0) { en.reset(); en.prefill(prompt, &lg); }
+            else { en.reset_slot(slot); en.prefill_slot(slot, prompt, &lg); }
+        };
+        start();
+        const int32_t anchor = static_cast<int32_t>(argmax(lg));
+        std::vector<int32_t> blk{anchor, 1000, 2000, 3000, 4000};
+        const std::vector<int32_t> tgt = en.verify_tokens_slot(slot, blk);
+        en.accept_verified_slot(slot, 1);
+        blk = {anchor, tgt[0], 1500, 2500, 3500}; // accepted once, then rejected
+        const int d = static_cast<int>(blk.size()) - 1;
+        auto spec = [&](const SamplerParams& sp, int K, const std::vector<int32_t>& ids, const std::vector<float>& qp,
+                        const uint64_t* seeds, int32_t* next) {
+            start();
+            const int n = en.verify_speculative_slot(slot, blk, K, ids.data(), qp.data(), sp, seeds, next);
+            en.accept_verified_slot(slot, n + 1);
+            return n;
+        };
+        uint64_t seeds[InklingEngine::kMaxVerify];
+        std::mt19937_64 sr(99);
+        for (uint64_t& s : seeds) s = sr();
+
+        start();
+        const std::vector<int32_t> g = en.verify_tokens_slot(slot, blk);
+        int n_ref = 0;
+        while (n_ref < d && blk[1 + n_ref] == g[n_ref]) ++n_ref;
+        en.accept_verified_slot(slot, n_ref + 1);
+        std::vector<int32_t> ids1(blk.begin() + 1, blk.end());
+        const std::vector<float> one(d, 1.0f);
+        SamplerParams cold;
+        cold.temperature = 1e-6f;
+        int32_t next_cold = -1;
+        const int n_cold = spec(cold, 1, ids1, one, seeds, &next_cold);
+        const bool greedy_ok = n_cold == n_ref && next_cold == g[n_ref] && n_ref >= 1;
+
+        // K = 4: the draft token plus three others
+        const int K = 4;
+        std::vector<int32_t> ids4;
+        std::vector<float> q4;
+        for (int r = 0; r < d; ++r) {
+            for (int32_t id : {blk[1 + r], 7, 8, 9}) ids4.push_back(id);
+            for (float v : {0.4f, 0.2f, 0.2f, 0.2f}) q4.push_back(v);
+        }
+        int fb_mismatch = 0;
+        const SamplerParams flat{5.0f, 0, 0.95f, 0.0f, 1};
+        for (int rep = 0; rep < 3; ++rep) {
+            for (uint64_t& s : seeds) s = sr();
+            start();
+            std::vector<float> rows;
+            en.verify_tokens_logits_slot(slot, blk, rows);
+            en.accept_verified_slot(slot, 1);
+            if (rep == 0 && slot == 0) verify_rows = rows;
+            int n_h = d;
+            int32_t next_h = -1;
+            SparseDist p, q;
+            for (int r = 0; r <= d; ++r) {
+                build_target_dist(rows.data() + static_cast<size_t>(r) * m.nv, m.nv, flat, p);
+                std::mt19937_64 rng(seeds[r]);
+                if (r == d) { next_h = p.sample(std::uniform_real_distribution<double>(0.0, 1.0)(rng)); break; }
+                q.ids.assign(ids4.begin() + r * K, ids4.begin() + (r + 1) * K);
+                q.probs.assign(q4.begin() + r * K, q4.begin() + (r + 1) * K);
+                if (!speculative_accept_token(p, q, blk[1 + r], rng, &next_h)) { n_h = r; break; }
+            }
+            int32_t next_s = -1;
+            const int n_s = spec(flat, K, ids4, q4, seeds, &next_s);
+            fb_mismatch += n_s != n_h || next_s != next_h;
+        }
+        int repeat_mismatch = 0;
+        for (const SamplerParams& sp : {SamplerParams{0.7f, 0, 0.9f, 0.0f, 1}, SamplerParams{0.9f, 0, 1.0f, 0.0f, 1}}) {
+            int32_t a = -1, b = -1;
+            const int na = spec(sp, K, ids4, q4, seeds, &a), nb = spec(sp, K, ids4, q4, seeds, &b);
+            repeat_mismatch += na != nb || a != b || a < 0 || a >= m.nv;
+        }
+        printf("[Test verify_speculative_slot %s] greedy n=%d next=%d (ref %d %d) flat-fallback mismatches=%d/3 "
+               "repeat mismatches=%d %s\n", name, n_cold, next_cold, n_ref, g[n_ref], fb_mismatch, repeat_mismatch,
+               pass_fail(greedy_ok && fb_mismatch == 0 && repeat_mismatch == 0));
+    };
+    check(eng, 0, "graphed slot 0");
+    {
+        EngineOptions eo;
+        eo.max_context = 1024;
+        eo.max_batch = 2;
+        eo.paged_kv = true;
+        eo.kv_pool_mb = 512;
+        eo.enable_speculative = true;
+        InklingEngine en(m.mw, eo);
+        check(en, 1, "paged slot 1 of 2");
+    }
+    eng.reset();
+
+    if (m.nv != SpecVerifyBench::kV) return;
+    // the verify row with the widest t0.8 / p0.9 support
+    std::vector<float> row0;
+    size_t widest = 0;
+    for (size_t r = 0; r * m.nv < verify_rows.size(); ++r) {
+        SparseDist p;
+        build_target_dist(verify_rows.data() + r * m.nv, m.nv, SamplerParams{0.8f, 0, 0.9f, 0.0f, 1}, p);
+        if (row0.empty() || p.ids.size() > widest) {
+            widest = p.ids.size();
+            row0.assign(verify_rows.begin() + r * m.nv, verify_rows.begin() + (r + 1) * m.nv);
+        }
+    }
+    SpecVerifyBench bench;
+    bench.set_rows({&row0});
+    std::mt19937_64 r64(5);
+    for (const SamplerParams& sp : {SamplerParams{0.8f, 0, 0.9f, 0.0f, 1}, SamplerParams{1.0f, 0, 1.0f, 0.0f, 1}}) {
+        SparseDist p;
+        build_target_dist(row0.data(), m.nv, sp, p);
+        const SparseDist q = spec_verify_q(p, row0, 16, 4);
+        double exp_acc = 0.0;
+        for (size_t i = 0; i < q.ids.size(); ++i) exp_acc += std::min<double>(q.probs[i], p.prob_of(q.ids[i]));
+        const SpecVerifyTrials t = spec_verify_trials(bench, r64, sp, q, 15, 4000, true, &p);
+        const double tv = spec_verify_tv(p, t.draft_out);
+        const double acc = static_cast<double>(t.accepted) / static_cast<double>(t.draft_out.size());
+        printf("[Test GPU speculative verify real row t%.1f p%.1f] support=%zu N=%zu tv=%.4f accept=%.4f (expected %.4f) "
+               "fallbacks=%d %s\n", sp.temperature, sp.top_p, p.ids.size(), t.draft_out.size(), tv, acc, exp_acc, t.fallbacks,
+               pass_fail(tv < 0.015 && std::fabs(acc - exp_acc) < 0.01 && t.fallbacks == 0 && t.bad == 0));
+    }
+}
+
 // (c) DSpark CUDA Graph ON vs OFF: identical drafted tokens / candidates (greedy and sampled)
 static void test_dspark_graph_on_off(const RealModel& m, InklingEngine& eng) {
     const std::vector<int32_t>& toks = m.toks;
@@ -4216,8 +4631,8 @@ static void test_dspark_graph_on_off(const RealModel& m, InklingEngine& eng) {
     }
 }
 
-// The speed gate falls back on wall-clock rates, so with it on the step counts (and, at temp > 0, the sampled
-// tokens) change from run to run. Only the json_schema greedy parity test keeps it on, to cover the fallback.
+// Without the fallback every step drafts, so the step counts these tests compare do not depend on the gate (SpecGate,
+// tested on the host). Only the json_schema greedy parity test keeps it on, to cover the fallback.
 static DSparkOptions dspark_without_speed_gate() {
     DSparkOptions o;
     o.probe_interval = 0;
@@ -5941,6 +6356,7 @@ static const TestCase kTests[] = {
     {"build_target_dist", [](RealModelFixture&) { test_build_target_dist(); }, false},
     {"vectorized_dequant", [](RealModelFixture&) { test_vectorized_dequant(); }, false},
     {"gpu_stochastic_sampler", [](RealModelFixture&) { test_gpu_stochastic_sampler(); }, false},
+    {"gpu_speculative_verify", [](RealModelFixture&) { test_gpu_speculative_verify(); }, false},
     {"speculative_rejection_sampling", [](RealModelFixture&) { test_speculative_rejection_sampling(); }, false},
     {"masked_speculative_rejection", [](RealModelFixture&) { test_masked_speculative_rejection(); }, false},
     {"penalty_kernels", [](RealModelFixture&) { test_penalty_kernels(); }, false},
@@ -5961,6 +6377,7 @@ static const TestCase kTests[] = {
      [](RealModelFixture& f) { test_dflash2_context_checkpoint(f.model(), f.engine()); }, true},
     {"load_draft_model", [](RealModelFixture& f) { test_load_draft_model(f.model(), f.engine()); }, true},
     {"verify_tokens_logits", [](RealModelFixture& f) { test_verify_tokens_logits(f.model(), f.engine()); }, true},
+    {"verify_speculative_slot", [](RealModelFixture& f) { test_verify_speculative_slot(f.model(), f.engine()); }, true},
     {"dspark_graph_on_off", [](RealModelFixture& f) { test_dspark_graph_on_off(f.model(), f.engine()); }, true},
     {"dspark_host_rows", [](RealModelFixture& f) { test_dspark_host_rows(f.model(), f.engine()); }, true},
     {"multimodal_prefill", [](RealModelFixture& f) { test_multimodal_prefill(f.model()); }, true},

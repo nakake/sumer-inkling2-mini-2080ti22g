@@ -17,8 +17,8 @@
 
 - **DSpark 投機的デコード**（`--draft-model`、`run` / `serve` 両対応）:
   - greedy は非投機と **100% トークン一致**（KV / short-conv 状態の正確なロールバック付き）。
-  - `temp > 0` は厳密な投機的棄却サンプリング（Leviathan et al.）。ターゲット分布 `p` は `sample_host` と同じ `temperature → top_k → min_p → top_p`、ドラフト分布 `q` は候補 64 個上の同条件の分布、棄却時は全語彙の `max(0, p - q)` から再サンプル（[sampling.hpp](../include/inkling/sampling.hpp)）。
-  - **適応ドラフト長**: スロット毎の確信度（候補上の softmax 最大値）の累積積が `--draft-conf` 未満になった所で打ち切り、確信できる接頭辞だけを検証。さらに実測 t/s の EWMA で「投機 < 0.9 × 通常デコード」が続く区間は通常デコードへ退避し、8 ステップ毎に 4 ステップ試行して自動復帰。
+  - `temp > 0` は厳密な投機的棄却サンプリング（Leviathan et al.）。ターゲット分布 `p` は `sample_host` と同じ `temperature → top_k → min_p → top_p`、ドラフト分布 `q` は候補 64 個上の同条件の分布、棄却時は全語彙の `max(0, p - q)` から再サンプル（[sampling.hpp](../include/inkling/sampling.hpp)）。host 側の行処理（penalty・logprobs・TokenPolicy）が無いときは判定を GPU で行い（`InklingEngine::verify_speculative_slot`、[spec_verify.cu](../src/kernels/spec_verify.cu)）、行ごとの判定結果（約 200 B）だけを戻す。`top_k` / `top_p` は候補の圧縮＋ソートで同じカットを double で作り、候補が収まらない行だけ host の `build_target_dist` に戻す。`temperature` / `min_p` だけなら語彙を 64 チャンクに分けた部分和からの逆 CDF で、フォールバックは無い。
+  - **適応ドラフト長**: スロット毎の確信度（候補上の softmax 最大値）の累積積が `--draft-conf` 未満になった所で打ち切り、確信できる接頭辞だけを検証。さらに「1 ステップの出力トークン数の EWMA < 0.9 × ステップコスト見積もり（通常デコード比 `1.38 + 0.19·d`、ドラフト 0 本なら 1.26）の EWMA」が続く区間は通常デコードへ退避し、8 ステップ毎に 6 ステップ試行して自動復帰（`SpecGate`）。実測時間を見ないので、同じ seed なら退避も含めて毎回同じ出力になる。
   - **ドラフト高速化**（4.11 → 2.5 ms/step, D=3）: QKV / Gate+Up / K_ctx+V_ctx の重み縦積み（追加 VRAM なし）、Q/K 正規化＋RoPE＋KV 書込の融合、残差加算＋RMSNorm＋Q8_1 の融合、注意出力の Q8_1 融合、最終層は予測行（D 行）だけ計算、draft / 小 inject の CUDA Graph 化（位置・アンカーはデバイス側 `DraftCtl` から読む）。`k_draft_attn_dev` は 16 バイトベクトルロード・3 ヘッド GQA 共有・CUDA Graph 安全な固定 4 分割 Split-K に対応し、長文脈（10.6k）の draft を `3.54 → 2.80 ms/step`（−21%）へ短縮。
   - **低ランク Markov ヘッド**: `P = LM · W_ho`（201k × 256, Q8_0 51 MB）をロード時に事前計算し、スロット毎の 463 MB LM ヘッド再計算を 51 MB の GEMV に置換。全語彙・厳密なまま（受理率は従来の厳密版と同等）。
 

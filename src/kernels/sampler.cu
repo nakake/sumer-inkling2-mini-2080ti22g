@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "kernels.cuh"
+#include "sampler_common.cuh"
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -218,7 +219,7 @@ __global__ void k_softcap_argmax_p1(
         int n_vocab, float softcap,
         float* __restrict__ out_vals,
         int32_t* __restrict__ out_ids,
-        bool compute_argmax, int64_t row_stride = 0) {
+        bool compute_argmax, int64_t row_stride) {
     logits += blockIdx.y * row_stride;
     out_vals += blockIdx.y * gridDim.x;
     out_ids += blockIdx.y * gridDim.x;
@@ -332,10 +333,6 @@ __global__ void k_argmax_p2(
 namespace {
 
 constexpr int kSampBlocks = 64;
-constexpr int kSampMaxCand = 4096;
-constexpr int kSampP3Threads = 1024;
-// Weight floor (relative to the top token) of the compacted candidates when min_p does not bound the kept set.
-constexpr float kSampWeightFloor = 1e-5f;
 
 struct SampScratch {
     float bmax[kSampBlocks];
@@ -375,24 +372,6 @@ __device__ __forceinline__ float samp_global_max(const SampScratch* s) {
 
 // Plain (non-Gumbel) mode: the kept set needs top_k or top_p, i.e. a sorted prefix.
 __device__ __forceinline__ bool samp_needs_sort(int top_k, float top_p) { return top_k > 0 || top_p < 1.0f; }
-
-// Candidates must contain the whole min_p set when min_p bounds it, else everything above kSampWeightFloor.
-__device__ __forceinline__ bool samp_min_p_bounds(float min_p) { return min_p >= kSampWeightFloor; }
-
-// Block-wide (sum over all threads) reduction; every thread gets the result. s_red needs 32 slots.
-template <typename T>
-__device__ __forceinline__ T samp_block_sum(T v, T* s_red) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off);
-    __syncthreads();
-    if (lane == 0) s_red[warp] = v;
-    __syncthreads();
-    T t = (lane < nw) ? s_red[lane] : T(0);
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) t += __shfl_xor_sync(0xffffffff, t, off);
-    return t;
-}
 
 __global__ void __launch_bounds__(256) k_samp_p2(
         const float* __restrict__ logits, int n_vocab, float temperature, int top_k, float top_p, float min_p,
@@ -461,19 +440,6 @@ __global__ void __launch_bounds__(256) k_samp_p2(
     }
 }
 
-__device__ __forceinline__ uint64_t samp_key(float v, int32_t id) {
-    // ascending key == descending logit, then ascending id (build_target_dist's by_logit order)
-    uint32_t u = __float_as_uint(v);
-    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-    return (static_cast<uint64_t>(~u) << 32) | static_cast<uint32_t>(id);
-}
-
-__device__ __forceinline__ float samp_key_val(uint64_t k) {
-    uint32_t u = ~static_cast<uint32_t>(k >> 32);
-    u = (u & 0x80000000u) ? (u & 0x7fffffffu) : ~u;
-    return __uint_as_float(u);
-}
-
 __device__ __forceinline__ void samp_finish(int32_t tok, int32_t* d_out_token, int32_t* d_pos, bool advance_pos) {
     if (d_out_token) *d_out_token = tok;
     if (advance_pos && d_pos) *d_pos += 1;
@@ -527,25 +493,7 @@ __global__ void __launch_bounds__(kSampP3Threads) k_samp_p3(
         return;
     }
 
-    int n2 = 1;
-    while (n2 < cnt) n2 <<= 1;
-    for (int i = tid; i < n2; i += blockDim.x) {
-        s_key[i] = (i < cnt) ? samp_key(s->cand_vals[i], s->cand_ids[i]) : ~0ULL;
-    }
-    __syncthreads();
-    for (int k = 2; k <= n2; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = tid; i < n2; i += blockDim.x) {
-                const int ixj = i ^ j;
-                if (ixj > i) {
-                    const uint64_t a = s_key[i], b = s_key[ixj];
-                    const bool up = (i & k) == 0;
-                    if ((a > b) == up) { s_key[i] = b; s_key[ixj] = a; }
-                }
-            }
-            __syncthreads();
-        }
-    }
+    samp_sort_candidates(s_key, s->cand_vals, s->cand_ids, cnt);
 
     const int kk = (top_k > 0) ? min(top_k, cnt) : cnt;
     const float inv_t = 1.0f / temperature;
@@ -568,27 +516,8 @@ __global__ void __launch_bounds__(kSampP3Threads) k_samp_p3(
         run += wj;
         cum[e] = run;
     }
-    // exclusive block scan of the per-thread totals
-    float incl = run;
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const float o = __shfl_up_sync(0xffffffff, incl, off);
-        if (lane >= off) incl += o;
-    }
-    if (lane == 31) s_scan[warp] = incl;
     if (tid == 0) { s_cut_topp = kk; s_pick = 0x7fffffff; }
-    __syncthreads();
-    if (warp == 0) {
-        float t = s_scan[lane];
-#pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const float o = __shfl_up_sync(0xffffffff, t, off);
-            if (lane >= off) t += o;
-        }
-        s_scan[lane] = t; // inclusive warp totals
-    }
-    __syncthreads();
-    const float base = (incl - run) + (warp > 0 ? s_scan[warp - 1] : 0.0f);
+    const float base = samp_block_excl_scan(run, s_scan);
 #pragma unroll
     for (int e = 0; e < kPer; ++e) cum[e] += base;
 
@@ -627,7 +556,7 @@ __global__ void __launch_bounds__(kSampP3Threads) k_samp_p3(
     __syncthreads();
     if (tid == 0) {
         const int j = (s_pick == 0x7fffffff) ? cut - 1 : s_pick;
-        samp_finish(static_cast<int32_t>(static_cast<uint32_t>(s_key[j])), d_out_token, d_pos, advance_pos);
+        samp_finish(samp_key_id(s_key[j]), d_out_token, d_pos, advance_pos);
     }
 }
 
