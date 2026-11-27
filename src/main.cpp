@@ -40,9 +40,15 @@ ChatMessage user_message(const std::string& text) {
     return m;
 }
 
+#ifndef INKLING_ENGINE_VERSION
+#define INKLING_ENGINE_VERSION "dev"
+#endif
+
 void print_usage(const char* prog) {
     std::printf(
         "Usage: %s [options]\n"
+        "  -v / --version            Print version and exit\n"
+        "  -h / --help               Print this help and exit\n"
         "  --model <path>            Mainline / Unsloth / Custom Inkling 2 GGUF path\n"
         "  --mode <run|bench|bench-batch|verify-logits|compare-models|dspark-eval|ngram-eval|nll|serve>\n"
         "  --host <addr>             HTTP server bind host (default: 127.0.0.1)\n"
@@ -198,6 +204,10 @@ CliArgs parse_args(int argc, char** argv) {
             return argv[++i];
         };
         if (k == "--help" || k == "-h") { print_usage(argv[0]); std::exit(0); }
+        else if (k == "--version" || k == "-v") {
+            std::printf("sumer-inkling2-mini-2080ti22g %s\n", INKLING_ENGINE_VERSION);
+            std::exit(0);
+        }
         else if (k == "--model" || k == "-m") a.model = next();
         else if (k == "--model2") a.model2 = next();
         else if (k == "--mode") a.mode = next();

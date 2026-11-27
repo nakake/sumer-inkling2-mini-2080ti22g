@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cmake ninja-build libssl-dev python3 git ca-certificates tar gzip
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="75;89" \
+            -DINKLING_NATIVE_ARCH=OFF
+
+      - name: Build
+        run: cmake --build build --target sumer-inkling2-mini-2080ti22g test_server_api -j"$(nproc)"
+
+      - name: Run host tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: ctest --test-dir build -L host --output-on-failure
+
+      - name: Verify version matches tag
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          EXPECTED="${TAG#v}"
+          ACTUAL="$(./build/sumer-inkling2-mini-2080ti22g --version)"
+          echo "Binary reports: ${ACTUAL}"
+          echo "${ACTUAL}" | grep -Fq "${EXPECTED}"
+
+      - name: Package release archive
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="sumer-inkling2-mini-2080ti22g-${TAG}-linux-x86_64-cuda12.6"
+          mkdir -p "dist/${PKG}/tools"
+          cp build/sumer-inkling2-mini-2080ti22g "dist/${PKG}/"
+          cp LICENSE README.md README.en.md "dist/${PKG}/"
+          cp tools/hf_to_inkling_gguf.py tools/requant_nvfp4.py "dist/${PKG}/tools/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

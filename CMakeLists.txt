@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(sumer_inkling2_mini_2080ti22g LANGUAGES CXX CUDA)
+project(sumer_inkling2_mini_2080ti22g VERSION 0.1.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -123,7 +123,13 @@ endif()
 
 add_executable(sumer-inkling2-mini-2080ti22g src/main.cpp)
 target_link_libraries(sumer-inkling2-mini-2080ti22g PRIVATE inkling_base)
+target_compile_definitions(sumer-inkling2-mini-2080ti22g PRIVATE "INKLING_ENGINE_VERSION=\"${PROJECT_VERSION}\"")
 
 # The speculative sampler exps the whole vocabulary per verified row; let the compiler vectorize it
 # (sampling.cpp avoids infinities, so -ffast-math is safe there).
-set_source_files_properties(src/sampling.cpp PROPERTIES COMPILE_OPTIONS "-ffast-math;-march=native")
+option(INKLING_NATIVE_ARCH "Optimize sampling.cpp for the build host CPU (-march=native)" ON)
+if(INKLING_NATIVE_ARCH)
+    set_source_files_properties(src/sampling.cpp PROPERTIES COMPILE_OPTIONS "-ffast-math;-march=native")
+else()
+    set_source_files_properties(src/sampling.cpp PROPERTIES COMPILE_OPTIONS "-ffast-math")
+endif()

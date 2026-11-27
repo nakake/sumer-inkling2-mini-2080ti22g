@@ -1,6 +1,6 @@
 # sumer-inkling2-mini-2080ti22g
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) | [日本語](README.md) / **English**
+[![CI](https://github.com/nakake/sumer-inkling2-mini-2080ti22g/actions/workflows/ci.yml/badge.svg)](https://github.com/nakake/sumer-inkling2-mini-2080ti22g/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) | [日本語](README.md) / **English**
 
 **A high-throughput CUDA inference engine built from scratch (C++20 + CUDA), dedicated to Inkling 2 Mini and specifically tuned for NVIDIA GeForce RTX 2080 Ti (22GB / Turing `sm_75`).**
 

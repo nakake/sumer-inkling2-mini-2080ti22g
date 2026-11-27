@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests:
+    name: Python Tool Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run HF -> GGUF converter tests (stdlib only)
+        run: python3 -m unittest -v tests/test_hf_to_inkling_gguf.py
+
+      - name: Install numpy for NVFP4 re-quantizer tests
+        run: python3 -m pip install --no-cache-dir numpy
+
+      - name: Run NVFP4 re-quantizer tests
+        run: python3 -m unittest -v tests/test_requant_nvfp4.py
+
+  build-and-host-tests:
+    name: CUDA Build & Host Tests
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cmake ninja-build libssl-dev python3 git ca-certificates
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="75;89" \
+            -DINKLING_NATIVE_ARCH=OFF
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Verify CLI version
+        run: ./build/sumer-inkling2-mini-2080ti22g --version
+
+      - name: Run host tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: ctest --test-dir build -L host --output-on-failure
