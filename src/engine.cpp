@@ -935,8 +935,10 @@ void InklingEngine::run_layer(
         hist_fp = hist_ap + kMaxVerify * n_embd;
     }
     const int64_t nb_embd = (n_embd + 31) / 32;
-    // decode_batch rows take the GEMV / per-row kernels of decode until the measured GEMM crossovers.
-    const bool use_cublas = B > 8 && (!slots || B >= slot_cublas_min_b_);
+    // decode_batch rows take the GEMV / per-row kernels of decode until the measured GEMM crossovers. Verify
+    // (recording_, B <= kMaxVerify) never takes cuBLAS: its rows must equal decode's dp4a GEMV bit for bit, and the
+    // FP16 GEMM at B = 9..16 does not. That also nulls scratch_for, so wo_q8 keeps the Q8_1 copy the fused Wo reads.
+    const bool use_cublas = B > 8 && !recording_ && (!slots || B >= slot_cublas_min_b_);
     void* dq_scratch = use_cublas ? d_scratch_dequant_ : nullptr;
     cublasHandle_t cb = use_cublas ? cublas_ : nullptr;
 
@@ -1252,7 +1254,7 @@ void InklingEngine::run_layer(
     }
     const bool wo_fused = slots || packed || ((B <= 16) &&
         cuda::launch_linear_conv_residual(lw.wo, d_wo_in_q8_, d_ffn_inp_, B, lw.attn_post_conv, cp.attn_post,
-                                          attn_residual, cfg.n_shortconv_l_cache, stream_, hist_ap));
+                                          attn_residual, cfg.n_shortconv_l_cache, stream_, hist_ap, recording_));
     if (!wo_fused) {
         if (recording_) throw std::runtime_error("verify: Wo layout has no recording path");
         cuda::launch_linear(lw.wo, d_wo_in_f32_, d_wo_in_q8_, d_wo_out_, B, scratch_for(lw.wo), cb, stream_, g16(lw.wo));
@@ -1519,9 +1521,10 @@ void InklingEngine::run_forward_internal(
             weights_.output_norm, d_attn_inp_q8_,
             cfg.n_embd, 1, B, cfg.f_norm_rms_eps, stream_);
 
-        // decode_batch: one launch_linear over all rows (the K-tiled SoA GEMV takes up to 32 per launch; per-row
-        // arithmetic is that of the 8-row pieces, only the weight re-reads drop).
-        const int64_t lm_rows = slot_mode_ ? B : 8;
+        // decode_batch and verify: one launch_linear over all rows (the K-tiled SoA GEMV takes up to 32 per launch,
+        // the LM head gemv_soa_max_rows = 16; per-row arithmetic is that of the 8-row pieces, only the weight re-reads
+        // drop: verify B = 9..16 otherwise streams the LM head twice).
+        const int64_t lm_rows = (slot_mode_ || recording_) ? B : 8;
         for (int64_t b0 = 0; b0 < B; b0 += lm_rows) {
             int64_t chunk = std::min<int64_t>(lm_rows, B - b0);
             cuda::launch_linear(

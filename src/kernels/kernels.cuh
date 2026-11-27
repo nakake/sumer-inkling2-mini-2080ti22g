@@ -50,9 +50,11 @@ void launch_linear(const PackedWeight& W,
 
 // dst[B, M] = residual + post_conv(W * x) with the conv state advanced per token (Wo + attn post-conv).
 // Returns false if W/B are unsupported (caller runs launch_linear + launch_conv_residual_add).
+// allow_tiled also takes batches whose x does not fit 48 KB in one stage (K-tiled; verify passes it, since the
+// unfused route cannot record `hist`). Without it those batches stay on the caller's cuBLAS prefill route.
 bool launch_linear_conv_residual(const PackedWeight& W, const block_q8_1* x_q8_1, float* dst, int64_t B,
                                  const float* conv_w, float* conv_state, const float* residual, int n_conv,
-                                 cudaStream_t stream, float* hist = nullptr);
+                                 cudaStream_t stream, float* hist = nullptr, bool allow_tiled = false);
 // Multi-sequence decode form: row b belongs to sequence slot_ids[b], whose conv state is
 // conv_state + slot_ids[b] * slot_stride (one step per row, no recurrence across rows; slots must be distinct).
 bool launch_linear_conv_residual_slots(const PackedWeight& W, const block_q8_1* x_q8_1, float* dst, int64_t B,

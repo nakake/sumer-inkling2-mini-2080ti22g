@@ -712,12 +712,13 @@ static void dispatch_q8_0_conv_any(const PackedWeight& W, const block_q8_1* x, f
 
 bool launch_linear_conv_residual(const PackedWeight& W, const block_q8_1* x_q8_1, float* dst, int64_t B,
                                  const float* conv_w, float* conv_state, const float* residual, int n_conv,
-                                 cudaStream_t stream, float* hist) {
-    // Eligibility stays "all of K fits 48 KB" even though the kernel could tile: a caller that gets false takes the
-    // unfused cuBLAS route for prefill chunks (B = 15, 16 at K = 3072), and moving those onto the GEMV would change
-    // their numerics.
+                                 cudaStream_t stream, float* hist, bool allow_tiled) {
+    // Without allow_tiled, eligibility stays "all of K fits 48 KB" even though the kernel tiles K (gemv_soa_kt): a
+    // caller that gets false takes the unfused cuBLAS route for prefill chunks (B = 15, 16 at K = 3072), and moving
+    // those onto the GEMV would change their numerics. Verify passes allow_tiled: it must match decode's GEMV per
+    // row, and the K tiles keep every lane's chunk order, so B = 15, 16 there are the same arithmetic as B <= 14.
     if (W.type != QuantType::SOA_Q8_0 || (W.K % 32) != 0 || B > 16 || n_conv < 1 || n_conv > 8 ||
-        gemv_soa_smem_bytes(B, W.K) > 48 * 1024) {
+        (!allow_tiled && gemv_soa_smem_bytes(B, W.K) > 48 * 1024)) {
         return false;
     }
     RowConvEpilogue ep;

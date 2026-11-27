@@ -720,6 +720,66 @@ static void test_k_tiled_soa_q8_0_gemv() {
     printf("[Test K-tiled SoA_Q8_0 GEMV + conv slots B=2..32] bitwise vs B=1 rows=%d %s\n", (int)all_ok, pass_fail(all_ok));
 }
 
+// 1c. Verify's fused Wo + attn post-conv (launch_linear_conv_residual, one sequence: the conv recurs across rows)
+//     at Wo's K = 3072 for B = 1..16: with allow_tiled, B = 15, 16 (x past 48 KB) are taken and K-tiled, and every
+//     row's output, recorded conv input (hist) and the final conv state equal B one-row launches bit for bit.
+//     Without allow_tiled those two are refused, so prefill keeps its cuBLAS route.
+static void test_wo_conv_residual_verify16() {
+    std::mt19937 rg(131);
+    std::uniform_int_distribution<int> dq(-127, 127);
+    std::uniform_real_distribution<float> du(-1.0f, 1.0f);
+    const int M = 2304, K = 3072, nb = K / 32, n_conv = 4, n_past = n_conv - 1, kRows = 16;
+    const int64_t qs_rb = K, d_rb = align_up(nb * 2, 4);
+    std::vector<int8_t> hq(static_cast<size_t>(M) * qs_rb);
+    std::vector<half> hd(static_cast<size_t>(M) * d_rb / 2);
+    for (auto& v : hq) v = static_cast<int8_t>(dq(rg));
+    for (auto& v : hd) v = __float2half(0.02f * (du(rg) + 1.5f));
+    std::vector<float> hx(kRows * K), hres(kRows * M), hcw(M * n_conv), hst(M * n_past);
+    for (auto* v : {&hx, &hres, &hcw, &hst}) for (auto& x : *v) x = du(rg);
+    int8_t* d_q = dev_upload(hq);
+    half* d_d = dev_upload(hd);
+    float *d_x = dev_upload(hx), *d_res = dev_upload(hres), *d_cw = dev_upload(hcw);
+    float *d_st0 = dev_upload(hst), *d_st1 = dev_upload(hst);
+    const std::vector<float> zeros(static_cast<size_t>(kRows) * M);
+    float *d_y0 = dev_upload(zeros), *d_y1 = dev_upload(zeros), *d_h0 = dev_upload(zeros), *d_h1 = dev_upload(zeros);
+    block_q8_1* d_xq;
+    CUDA_CHECK(cudaMalloc(&d_xq, kRows * nb * sizeof(block_q8_1)));
+    cuda::launch_quantize_q8_1(d_x, d_xq, K, kRows, 0);
+    PackedWeight pw;
+    pw.type = QuantType::SOA_Q8_0;
+    pw.K = K; pw.M = M; pw.E = 1;
+    pw.qs = d_q; pw.scales = d_d;
+    pw.qs_row_bytes = qs_rb; pw.d_row_bytes = d_rb;
+    bool all_ok = true, gate_ok = true;
+    for (int B = 1; B <= kRows; ++B) {
+        CUDA_CHECK(cudaMemcpy(d_st0, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_st1, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice));
+        // The prefill gate: refused exactly when x of all B rows does not fit 48 KB (B = 15, 16 at K = 3072).
+        const bool fits = static_cast<int64_t>(B) * (K + nb * 4) <= 48 * 1024;
+        float* d_tmp_st = dev_upload(hst);
+        const bool plain = cuda::launch_linear_conv_residual(pw, d_xq, d_y0, B, d_cw, d_tmp_st, d_res, n_conv, 0);
+        cudaFree(d_tmp_st);
+        gate_ok &= plain == fits;
+        bool ok = cuda::launch_linear_conv_residual(pw, d_xq, d_y0, B, d_cw, d_st0, d_res, n_conv, 0, d_h0, true);
+        for (int b = 0; b < B; ++b) {
+            ok &= cuda::launch_linear_conv_residual(pw, d_xq + b * nb, d_y1 + static_cast<int64_t>(b) * M, 1, d_cw, d_st1,
+                                                    d_res + static_cast<int64_t>(b) * M, n_conv, 0,
+                                                    d_h1 + static_cast<int64_t>(b) * M, true);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const size_t n = static_cast<size_t>(B) * M;
+        ok &= std::memcmp(dev_download(d_y0, n).data(), dev_download(d_y1, n).data(), n * 4) == 0;
+        ok &= std::memcmp(dev_download(d_h0, n).data(), dev_download(d_h1, n).data(), n * 4) == 0;
+        ok &= dev_download(d_st0, hst.size()) == dev_download(d_st1, hst.size());
+        if (!ok) printf("  mismatch B=%d\n", B);
+        all_ok &= ok;
+    }
+    for (void* p : {(void*)d_q, (void*)d_d, (void*)d_x, (void*)d_res, (void*)d_cw, (void*)d_st0, (void*)d_st1,
+                    (void*)d_y0, (void*)d_y1, (void*)d_h0, (void*)d_h1, (void*)d_xq}) cudaFree(p);
+    printf("[Test verify Wo + conv K=3072 B=1..16 allow_tiled] bitwise vs B=1 rows=%d prefill gate=%d %s\n",
+           (int)all_ok, (int)gate_ok, pass_fail(all_ok && gate_ok));
+}
+
 // 2. Test SoA_NVFP4 GEMV accuracy + bandwidth
 static void test_soa_nvfp4_gemv(std::mt19937& rng, std::uniform_real_distribution<float>& dist) {
     const int M = 2304, K = 2304;
@@ -4361,7 +4421,7 @@ static void test_verify_tokens_logits(const RealModel& m, InklingEngine& eng) {
     }
     printf("[Test verify_tokens_logits] argmax_match=%d row0_vs_decode=%.3e %s\n", (int)am, e, pass_fail(am && e == 0.0f));
 
-    // Every row of a B = 2..8 verify == the decode at that position, on a greedy chain (all accepted) and on one
+    // Every row of a B = 2..16 (kMaxVerify) verify == the decode at that position, on a greedy chain (all accepted) and on one
     // rejected half way, and after accept_verified(n_keep) for n_keep in {1, B/2, B} the next decode continues bit
     // for bit. Graphed slot 0, eager (CUDA Graph off), paged slot 0 and paged slot 1 of a two-slot engine.
     const std::vector<int32_t> prompt(toks.begin(), toks.begin() + std::min<size_t>(toks.size(), 256));
@@ -4382,13 +4442,13 @@ static void test_verify_tokens_logits(const RealModel& m, InklingEngine& eng) {
         std::vector<float> lg;
         start(&lg);
         std::vector<int32_t> greedy{static_cast<int32_t>(argmax(lg))};
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i + 1 < InklingEngine::kMaxVerify; ++i) {
             step(greedy.back(), lg);
             greedy.push_back(static_cast<int32_t>(argmax(lg)));
         }
         int checked = 0, bad = 0, shape_bad = 0;
         float worst = 0.0f;
-        for (int B = 2; B <= 8; ++B) {
+        for (int B = 2; B <= InklingEngine::kMaxVerify; ++B) {
             for (int kind = 0; kind < 2; ++kind) {
                 const int m = kind == 0 ? B : B / 2;  // leading greedy tokens; the rest are rejected
                 std::vector<int32_t> blk(greedy.begin(), greedy.begin() + m);
@@ -4426,7 +4486,7 @@ static void test_verify_tokens_logits(const RealModel& m, InklingEngine& eng) {
                 }
             }
         }
-        printf("[Test verify_tokens_logits B=2..8 vs sequential decode %s] %d verify+accept cases, all rows + next "
+        printf("[Test verify_tokens_logits B=2..16 vs sequential decode %s] %d verify+accept cases, all rows + next "
                "decode max_abs=%.3e mismatched=%d accept-shape errors=%d %s\n",
                name, checked, worst, bad, shape_bad, pass_fail(bad == 0 && shape_bad == 0 && checked > 0));
     };
@@ -4459,7 +4519,8 @@ static void test_verify_tokens_logits(const RealModel& m, InklingEngine& eng) {
     eng.reset();
 }
 
-// verify_speculative_slot on the real model, graphed slot 0 and paged slot 1 of 2:
+// verify_speculative_slot on the real model, graphed slot 0 and paged slot 1 of 2, with d = 4, 8, 12, 15 drafts
+// (B = 1 + d up to kMaxVerify):
 //   temperature 1e-6 with one-hot drafts is the greedy verify (verify_tokens_slot's n and next)
 //   flat rows (t5 p0.95: every row falls back to the host) equal the host walk over verify_tokens_logits_slot's rows
 //     (build_target_dist + speculative_accept_token, std::mt19937_64(row_seeds[r]) per row), token for token
@@ -4468,7 +4529,7 @@ static void test_verify_tokens_logits(const RealModel& m, InklingEngine& eng) {
 static void test_verify_speculative_slot(const RealModel& m, InklingEngine& eng) {
     const std::vector<int32_t> prompt(m.toks.begin(), m.toks.begin() + std::min<size_t>(m.toks.size(), 200));
     std::vector<float> verify_rows;
-    auto check = [&](InklingEngine& en, int slot, const char* name) {
+    auto check = [&](InklingEngine& en, int slot, const char* name, int d_draft) {
         std::vector<float> lg;
         auto start = [&]() {
             if (slot == 0) { en.reset(); en.prefill(prompt, &lg); }
@@ -4479,7 +4540,8 @@ static void test_verify_speculative_slot(const RealModel& m, InklingEngine& eng)
         std::vector<int32_t> blk{anchor, 1000, 2000, 3000, 4000};
         const std::vector<int32_t> tgt = en.verify_tokens_slot(slot, blk);
         en.accept_verified_slot(slot, 1);
-        blk = {anchor, tgt[0], 1500, 2500, 3500}; // accepted once, then rejected
+        blk = {anchor, tgt[0]}; // accepted once, then rejected
+        for (int j = 2; j <= d_draft; ++j) blk.push_back(500 + 1000 * j);
         const int d = static_cast<int>(blk.size()) - 1;
         auto spec = [&](const SamplerParams& sp, int K, const std::vector<int32_t>& ids, const std::vector<float>& qp,
                         const uint64_t* seeds, int32_t* next) {
@@ -4521,7 +4583,7 @@ static void test_verify_speculative_slot(const RealModel& m, InklingEngine& eng)
             std::vector<float> rows;
             en.verify_tokens_logits_slot(slot, blk, rows);
             en.accept_verified_slot(slot, 1);
-            if (rep == 0 && slot == 0) verify_rows = rows;
+            if (rep == 0 && slot == 0 && d == 4) verify_rows = rows;
             int n_h = d;
             int32_t next_h = -1;
             SparseDist p, q;
@@ -4543,11 +4605,11 @@ static void test_verify_speculative_slot(const RealModel& m, InklingEngine& eng)
             const int na = spec(sp, K, ids4, q4, seeds, &a), nb = spec(sp, K, ids4, q4, seeds, &b);
             repeat_mismatch += na != nb || a != b || a < 0 || a >= m.nv;
         }
-        printf("[Test verify_speculative_slot %s] greedy n=%d next=%d (ref %d %d) flat-fallback mismatches=%d/3 "
-               "repeat mismatches=%d %s\n", name, n_cold, next_cold, n_ref, g[n_ref], fb_mismatch, repeat_mismatch,
+        printf("[Test verify_speculative_slot %s d=%d] greedy n=%d next=%d (ref %d %d) flat-fallback mismatches=%d/3 "
+               "repeat mismatches=%d %s\n", name, d, n_cold, next_cold, n_ref, g[n_ref], fb_mismatch, repeat_mismatch,
                pass_fail(greedy_ok && fb_mismatch == 0 && repeat_mismatch == 0));
     };
-    check(eng, 0, "graphed slot 0");
+    for (int d : {4, 8, 12, 15}) check(eng, 0, "graphed slot 0", d);
     {
         EngineOptions eo;
         eo.max_context = 1024;
@@ -4556,7 +4618,7 @@ static void test_verify_speculative_slot(const RealModel& m, InklingEngine& eng)
         eo.kv_pool_mb = 512;
         eo.enable_speculative = true;
         InklingEngine en(m.mw, eo);
-        check(en, 1, "paged slot 1 of 2");
+        for (int d : {4, 8, 12, 15}) check(en, 1, "paged slot 1 of 2", d);
     }
     eng.reset();
 
@@ -6331,6 +6393,7 @@ struct TestCase {
 static const TestCase kTests[] = {
     {"soa_q8_0_gemv", [](RealModelFixture&) { Seeded s; test_soa_q8_0_gemv(s.rng, s.dist); }, false},
     {"k_tiled_soa_q8_0_gemv", [](RealModelFixture&) { test_k_tiled_soa_q8_0_gemv(); }, false},
+    {"wo_conv_residual_verify16", [](RealModelFixture&) { test_wo_conv_residual_verify16(); }, false},
     {"soa_nvfp4_gemv", [](RealModelFixture&) { Seeded s; test_soa_nvfp4_gemv(s.rng, s.dist); }, false},
     {"flash_attention_vs_cpu", [](RealModelFixture&) { Seeded s; test_flash_attention_vs_cpu(s.rng, s.dist); }, false},
     {"kv_row_readers", [](RealModelFixture&) { test_kv_row_readers(); }, false},

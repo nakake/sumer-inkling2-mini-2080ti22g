@@ -143,7 +143,8 @@ private:
     DraftBlock result_;
 
     cudaGraphExec_t draft_graphs_[8] = {};
-    cudaGraphExec_t inject_graphs_[9] = {};
+    // inject(n) after a verify of n = 1 + d <= kMaxVerify rows; larger n (prefill chunks) run eagerly.
+    cudaGraphExec_t inject_graphs_[InklingEngine::kMaxVerify + 1] = {};
 
     void load(const GGUFFile& g);
     void free_graphs();
