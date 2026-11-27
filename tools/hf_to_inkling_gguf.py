@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert a HuggingFace Inkling-2 checkpoint (safetensors) to an inkling-engine GGUF v3 file.
+"""Convert a HuggingFace Inkling-2 checkpoint (safetensors) to an sumer-inkling2-mini-2080ti22g GGUF v3 file.
 
 Standard library only (no numpy/torch). Tensor names, metadata keys and dimension order follow
 llama.cpp's conversion/inkling2.py, and the result is what src/config.cpp, src/weights.cpp and
@@ -725,7 +725,7 @@ def looks_special(tok: str) -> bool:
 def load_tokenizer(model_dir: Path, hp: dict):
     tj_path = model_dir / "tokenizer.json"
     if not tj_path.is_file():
-        raise FileNotFoundError(f"{tj_path} is required (inkling-engine reads the vocab from the GGUF)")
+        raise FileNotFoundError(f"{tj_path} is required (sumer-inkling2-mini-2080ti22g reads the vocab from the GGUF)")
     tj = json.loads(tj_path.read_text(encoding="utf-8"))
     model = tj.get("model", {})
     if model.get("type", "BPE") != "BPE":

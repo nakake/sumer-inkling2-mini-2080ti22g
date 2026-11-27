@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["numpy", "pillow"]
 # ///
-"""Multimodal logit comparison of inkling-engine against llama.cpp (libllama + libmtmd), plus a
+"""Multimodal logit comparison of sumer-inkling2-mini-2080ti22g against llama.cpp (libllama + libmtmd), plus a
 real-model check of JPEG EXIF Orientation handling.
 
 The llama.cpp side is a small C++ probe embedded below and compiled on first use against the
@@ -36,7 +36,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 MODELS = Path(os.environ.get("INKLING_TEST_MODEL_DIR", Path.home() / "models" / "Inkling-2-Mini"))
 LLAMA_DIR = Path(os.environ.get("LLAMA_CPP_DIR", Path.home() / "project" / "llama.cpp"))
-ENGINE = Path(__file__).resolve().parent.parent / "build" / "inkling-engine"
+ENGINE = Path(__file__).resolve().parent.parent / "build" / "sumer-inkling2-mini-2080ti22g"
 IMAGE_TOKEN = "<|unused_200054|>"
 # Mirrors render_chat_impl + encode_chat_multimodal (src/tokenizer.cpp) for one user message whose
 # parts are [image, text] with default ChatFormatOptions (effort 0.9, generation prompt on). mtmd
@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
     const float* lg = llama_get_logits_ith(lctx, -1);
     out.write(reinterpret_cast<const char*>(lg), sizeof(float) * n_vocab);
     std::string own = "[" + std::to_string(argmax(lg, n_vocab));
-    for (llama_token t : forced) {  // teacher-forced with inkling-engine's greedy tokens
+    for (llama_token t : forced) {  // teacher-forced with sumer-inkling2-mini-2080ti22g's greedy tokens
         llama_batch b = llama_batch_get_one(&t, 1);
         if (llama_decode(lctx, b) != 0) return 7;
         lg = llama_get_logits_ith(lctx, -1);
@@ -234,7 +234,7 @@ def run_engine(cfg, images: list[Path], prompt: str, out: Path, n_decode: int, e
         cmd += ["--prompt", prompt] + (["--chat"] if chat_prompt and not images else [])
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
-        raise RuntimeError(f"inkling-engine failed ({p.returncode}):\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
+        raise RuntimeError(f"sumer-inkling2-mini-2080ti22g failed ({p.returncode}):\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
     n_prompt = int(re.search(r"\[Prefill (\d+) tokens\]", p.stdout).group(1))
     vis = "\n".join(l for l in p.stdout.splitlines() if l.startswith("[Vision]"))
     flat = np.fromfile(out, dtype=np.float32)
@@ -286,7 +286,7 @@ def fmt(m: dict) -> str:
 # ---------------------------------------------------------------- task 1: inkling vs llama.cpp
 
 def verify_tokens(cfg, work: Path, llama_tokens: list[int], placeholder: int, prompt: str, n_mm: int) -> tuple[bool, str]:
-    """inkling-engine has no token dump, so prove token identity through it: the inkling-rendered chat
+    """sumer-inkling2-mini-2080ti22g has no token dump, so prove token identity through it: the inkling-rendered chat
     string (image span as placeholder tokens) and llama.cpp's ids fed via --raw-tokens must prefill to
     bit-identical logits, and the multimodal prompt length must match."""
     ids = [placeholder if t < 0 else t for t in llama_tokens]
@@ -375,7 +375,7 @@ def run_generate(cfg, image: Path, prompt: str) -> tuple[str, str]:
            "--ctrl-dtype", "fp16", "--temp", "0", "-n", "64", "--image", str(image), "--prompt", prompt]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
-        raise RuntimeError(f"inkling-engine run failed:\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
+        raise RuntimeError(f"sumer-inkling2-mini-2080ti22g run failed:\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
     vis = "\n".join(l for l in p.stdout.splitlines() if l.startswith("[Vision] image"))
     m = re.search(r"--- Prompt[^\n]*---\n(.*?)\n+--- Generated", p.stdout, re.S)
     if not m:
@@ -384,7 +384,7 @@ def run_generate(cfg, image: Path, prompt: str) -> tuple[str, str]:
 
 
 def exif_checks(cfg, work: Path) -> bool:
-    print("\n=== EXIF Orientation (real model, inkling-engine) ===", flush=True)
+    print("\n=== EXIF Orientation (real model, sumer-inkling2-mini-2080ti22g) ===", flush=True)
     imgs = make_exif_images(work)
     ok = True
     # Pixel-level sanity: PIL's exif_transpose of each file vs the upright JPEG.
@@ -474,7 +474,7 @@ def main() -> int:
             r_rgba = np.fromfile(work / "c_160x120_rgba_eng.bin", np.float32)
             r_twin = run_engine(cfg, [twin], cfg.prompt, work / "c_twin.bin", cfg.n_decode).logits.ravel()
             comp_ok = np.array_equal(r_rgba, r_twin)
-            print(f"\nRGBA checkerboard vs pre-composited RGB (inkling-engine logits bit-identical): {comp_ok}")
+            print(f"\nRGBA checkerboard vs pre-composited RGB (sumer-inkling2-mini-2080ti22g logits bit-identical): {comp_ok}")
             row, _, _ = compare_case(cfg, probe, work, "a_320x320_rgb+fp16acc", imgs["a_320x320_rgb"], cfg.prompt,
                                   ("--vision-fp16-accum",), check_tokens=False)
             rows.append(row)

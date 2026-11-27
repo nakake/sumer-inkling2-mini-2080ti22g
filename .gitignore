@@ -10,6 +10,7 @@ compile_commands.json
 .idea/
 __pycache__/
 *.pyc
+.pytest_cache/
 *.gguf
 *.gguf_file
 *.safetensors

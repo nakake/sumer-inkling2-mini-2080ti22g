@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline selective re-quantization of GGUF v3 tensors to inkling-engine's NVFP4 (GGML type 40).
+"""Offline selective re-quantization of GGUF v3 tensors to sumer-inkling2-mini-2080ti22g's NVFP4 (GGML type 40).
 
 Run: uv run --with numpy tools/requant_nvfp4.py --input in.gguf --output out.gguf --layers 20-23 --targets exps
 

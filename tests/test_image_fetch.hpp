@@ -342,7 +342,7 @@ inline void test_loopback_fetches(const Check& check) {
     const std::string host_line = "\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\n";
     check(contains(req, "GET /img.png HTTP/1.1\r\n") && contains(req, host_line.c_str()) &&
               contains(req, "\r\nConnection: close\r\n") && contains(req, "\r\nAccept: image/*\r\n") &&
-              contains(req, "\r\nUser-Agent: inkling-engine\r\n"),
+              contains(req, "\r\nUser-Agent: sumer-inkling2-mini-2080ti22g\r\n"),
           "fetch: request line and headers");
     got.clear();
     check(fetch_error(srv.url("/chunked.png"), cfg, &got).empty() && std::string(got.begin(), got.end()) == png,

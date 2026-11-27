@@ -7,7 +7,7 @@ The references here are literal scalar transcriptions of ggml-quants.c dequantiz
 engine's CUDA NVFP4 decode (gemm_prefill.cu k_dequant_generic_to_f16, common.cuh ue4m3_half_to_f32),
 so an indexing slip in the vectorized code shows up as a value mismatch.
 
-Real-GGUF tests skip when /home/ryota/models/Inkling-2-Mini is absent. The full 17.6 GB rewrite of
+Real-GGUF tests skip when INKLING_TEST_MODEL_DIR (default: ~/models/Inkling-2-Mini) is absent. The full 17.6 GB rewrite of
 the Q4_K_XL model writes ~15.6 GB under a TemporaryDirectory and runs only with INKLING_REQUANT_FULL=1.
 """
 
@@ -34,7 +34,7 @@ rq = importlib.util.module_from_spec(_spec)
 sys.modules["requant_nvfp4"] = rq  # worker processes unpickle rq._convert_chunk by module name
 _spec.loader.exec_module(rq)
 
-MODELS = Path("/home/ryota/models/Inkling-2-Mini")
+MODELS = Path(os.environ.get("INKLING_TEST_MODEL_DIR", str(Path.home() / "models" / "Inkling-2-Mini")))
 MAIN_GGUF = MODELS / "Inkling-2-Mini-UD-Q4_K_XL.gguf"
 DFLASH2_GGUF = MODELS / "dflash2-Inkling-2-Mini-Q8_0.gguf"
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(inkling_engine LANGUAGES CXX CUDA)
+project(sumer_inkling2_mini_2080ti22g LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -121,8 +121,8 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(test_hf_to_inkling_gguf PROPERTIES LABELS host TIMEOUT 300)
 endif()
 
-add_executable(inkling-engine src/main.cpp)
-target_link_libraries(inkling-engine PRIVATE inkling_base)
+add_executable(sumer-inkling2-mini-2080ti22g src/main.cpp)
+target_link_libraries(sumer-inkling2-mini-2080ti22g PRIVATE inkling_base)
 
 # The speculative sampler exps the whole vocabulary per verified row; let the compiler vectorize it
 # (sampling.cpp avoids infinities, so -ffast-math is safe there).

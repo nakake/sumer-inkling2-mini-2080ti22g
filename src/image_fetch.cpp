@@ -367,7 +367,7 @@ HopResult fetch_hop(const FetchUrl& u, const ImageFetchConfig& cfg, Clock::time_
     Conn c(connect_any(addrs, deadline));
     if (u.https) c.start_tls(u, deadline);
     c.write_all("GET " + u.target + " HTTP/1.1\r\nHost: " + host_header(u) +
-                    "\r\nUser-Agent: inkling-engine\r\nAccept: image/*\r\nAccept-Encoding: identity\r\n"
+                    "\r\nUser-Agent: sumer-inkling2-mini-2080ti22g\r\nAccept: image/*\r\nAccept-Encoding: identity\r\n"
                     "Connection: close\r\n\r\n",
                 deadline);
 
