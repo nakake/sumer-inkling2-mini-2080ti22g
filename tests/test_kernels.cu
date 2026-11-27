@@ -780,89 +780,6 @@ static void test_wo_conv_residual_verify16() {
            (int)all_ok, (int)gate_ok, pass_fail(all_ok && gate_ok));
 }
 
-// 1d. Mid-size matrices (Wo, draft wo/down, K/V) run the warp-row GEMV (k_gemv_soa_q8_0_rows). Its rows must be the
-//     row-tile kernel's bit for bit: the same weights viewed as the first M rows of an M_big-row matrix (>= 4 row tiles
-//     per SM, so that launch keeps the row-tile kernel) are the reference, for launch_linear and for the fused Wo
-//     post-conv (outputs, recorded conv inputs, final conv state), with and without allow_tiled.
-static void test_gemv_rows_vs_tile() {
-    std::mt19937 rg(173);
-    std::uniform_int_distribution<int> dq(-127, 127);
-    std::uniform_real_distribution<float> du(-1.0f, 1.0f);
-    int sms = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-    struct Shape { int M, K; bool conv; };
-    const Shape shapes[] = {{2304, 3072, true}, {2304, 4096, true}, {2304, 6912, true},
-                            {1024, 2304, false}, {384, 2304, false}, {1001, 2336, false}};
-    const int n_conv = 4, n_past = n_conv - 1, kRows = 16;
-    bool all_ok = true;
-    for (const Shape& sh : shapes) {
-        const int M = sh.M, K = sh.K, nb = K / 32;
-        const int M_big = 4 * sms * 32 + 32;
-        const int64_t qs_rb = K, d_rb = align_up(nb * 2, 4);
-        std::vector<int8_t> hq(static_cast<size_t>(M_big) * qs_rb);
-        std::vector<half> hd(static_cast<size_t>(M_big) * d_rb / 2);
-        for (auto& v : hq) v = static_cast<int8_t>(dq(rg));
-        for (auto& v : hd) v = __float2half(0.02f * (du(rg) + 1.5f));
-        std::vector<float> hx(kRows * K), hcw(static_cast<size_t>(M_big) * n_conv), hst(static_cast<size_t>(M_big) * n_past);
-        std::vector<float> hres_s(static_cast<size_t>(kRows) * M), hres_b(static_cast<size_t>(kRows) * M_big);
-        for (auto* v : {&hx, &hcw, &hst, &hres_b}) for (auto& x : *v) x = du(rg);
-        for (int b = 0; b < kRows; ++b)
-            for (int r = 0; r < M; ++r) hres_s[static_cast<size_t>(b) * M + r] = hres_b[static_cast<size_t>(b) * M_big + r];
-        int8_t* d_q = dev_upload(hq);
-        half* d_d = dev_upload(hd);
-        float *d_x = dev_upload(hx), *d_cw = dev_upload(hcw), *d_res_s = dev_upload(hres_s), *d_res_b = dev_upload(hres_b);
-        float *d_st_s = dev_upload(hst), *d_st_b = dev_upload(hst);
-        const std::vector<float> zeros(static_cast<size_t>(kRows) * M_big);
-        float *d_ys = dev_upload(zeros), *d_yb = dev_upload(zeros), *d_hs = dev_upload(zeros), *d_hb = dev_upload(zeros);
-        block_q8_1* d_xq;
-        CUDA_CHECK(cudaMalloc(&d_xq, kRows * nb * sizeof(block_q8_1)));
-        cuda::launch_quantize_q8_1(d_x, d_xq, K, kRows, 0);
-        PackedWeight ps;
-        ps.type = QuantType::SOA_Q8_0;
-        ps.K = K; ps.M = M; ps.E = 1;
-        ps.qs = d_q; ps.scales = d_d;
-        ps.qs_row_bytes = qs_rb; ps.d_row_bytes = d_rb;
-        PackedWeight pb = ps;
-        pb.M = M_big;
-        // Row r of output row b: [b * M + r] for the M-row view, [b * M_big + r] for the reference.
-        auto same_rows = [&](const float* small, const float* big, int B) {
-            const std::vector<float> s = dev_download(small, static_cast<size_t>(B) * M);
-            const std::vector<float> g = dev_download(big, static_cast<size_t>(B) * M_big);
-            for (int b = 0; b < B; ++b)
-                if (std::memcmp(s.data() + static_cast<size_t>(b) * M, g.data() + static_cast<size_t>(b) * M_big, M * 4) != 0) return false;
-            return true;
-        };
-        for (int B : {1, 2, 4, 8, 15, 16}) {
-            const int grid = cuda::gemv_soa_rows_grid_for(ps, B);
-            cuda::launch_linear(ps, nullptr, d_xq, d_ys, B, nullptr, nullptr, 0);
-            cuda::launch_linear(pb, nullptr, d_xq, d_yb, B, nullptr, nullptr, 0);
-            CUDA_CHECK(cudaDeviceSynchronize());
-            bool ok = same_rows(d_ys, d_yb, B);
-            if (sh.conv) {
-                for (bool tiled : {false, true}) {
-                    CUDA_CHECK(cudaMemcpy(d_st_s, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice));
-                    CUDA_CHECK(cudaMemcpy(d_st_b, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice));
-                    const bool rs = cuda::launch_linear_conv_residual(ps, d_xq, d_ys, B, d_cw, d_st_s, d_res_s, n_conv, 0, d_hs, tiled);
-                    const bool rb = cuda::launch_linear_conv_residual(pb, d_xq, d_yb, B, d_cw, d_st_b, d_res_b, n_conv, 0, d_hb, tiled);
-                    CUDA_CHECK(cudaDeviceSynchronize());
-                    ok &= rs == rb;
-                    if (rs && rb) {
-                        ok &= same_rows(d_ys, d_yb, B) && same_rows(d_hs, d_hb, B);
-                        const size_t ns = static_cast<size_t>(M) * n_past;
-                        ok &= std::memcmp(dev_download(d_st_s, ns).data(), dev_download(d_st_b, ns).data(), ns * 4) == 0;
-                    }
-                }
-            }
-            printf("  M=%d K=%d B=%d rows grid=%d %s\n", M, K, B, grid, ok ? "ok" : "MISMATCH");
-            all_ok &= ok;
-        }
-        for (void* p : {(void*)d_q, (void*)d_d, (void*)d_x, (void*)d_cw, (void*)d_res_s, (void*)d_res_b, (void*)d_st_s,
-                        (void*)d_st_b, (void*)d_ys, (void*)d_yb, (void*)d_hs, (void*)d_hb, (void*)d_xq}) cudaFree(p);
-    }
-    printf("[Test warp-row SoA_Q8_0 GEMV + Wo conv B=1..16] bitwise vs row-tile kernel=%d %s\n", (int)all_ok,
-           pass_fail(all_ok));
-}
-
 // 1e. launch_linear_multi3 (loop-controller Q/Rel/Gate + K + V in one launch, B = 1..16) against three separate
 //     launch_linear calls, bit for bit; the odd shapes leave partial row tiles in every segment.
 static void test_linear_multi3() {
@@ -6535,7 +6452,6 @@ static const TestCase kTests[] = {
     {"soa_q8_0_gemv", [](RealModelFixture&) { Seeded s; test_soa_q8_0_gemv(s.rng, s.dist); }, false},
     {"k_tiled_soa_q8_0_gemv", [](RealModelFixture&) { test_k_tiled_soa_q8_0_gemv(); }, false},
     {"wo_conv_residual_verify16", [](RealModelFixture&) { test_wo_conv_residual_verify16(); }, false},
-    {"gemv_rows_vs_tile", [](RealModelFixture&) { test_gemv_rows_vs_tile(); }, false},
     {"linear_multi3", [](RealModelFixture&) { test_linear_multi3(); }, false},
     {"soa_nvfp4_gemv", [](RealModelFixture&) { Seeded s; test_soa_nvfp4_gemv(s.rng, s.dist); }, false},
     {"flash_attention_vs_cpu", [](RealModelFixture&) { Seeded s; test_flash_attention_vs_cpu(s.rng, s.dist); }, false},

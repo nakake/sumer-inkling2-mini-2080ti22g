@@ -458,22 +458,18 @@ void launch_moe_router_topk(
         (gate_inp.type == QuantType::F32 || gate_inp.type == QuantType::F16)) {
         float* probs = scratch_router;
         float* scores = scratch_router + B * n_expert;
-        if (B >= 2 && B <= 16) {
+        if (B >= 2 && B <= 4) {
             const int nb = static_cast<int>(B);
             const unsigned int ge = static_cast<unsigned int>(n_expert);
-#define INK_ROUTER_MULTI(WT, BM) k_moe_router_topk_fused_multi<WT, BM><<<ge, 128, 0, stream>>>( \
-                reinterpret_cast<const WT*>(gate_inp.data), exp_probs_b, x_f32, probs, scores, counters, \
-                topk_ids, topk_weights, n_embd, n_expert, top_k, weights_scale, nb)
             if (gate_inp.type == QuantType::F32) {
-                if (nb <= 4) INK_ROUTER_MULTI(float, 4);
-                else if (nb <= 8) INK_ROUTER_MULTI(float, 8);
-                else INK_ROUTER_MULTI(float, 16);
+                k_moe_router_topk_fused_multi<float, 4><<<ge, 128, 0, stream>>>(
+                    reinterpret_cast<const float*>(gate_inp.data), exp_probs_b, x_f32, probs, scores, counters,
+                    topk_ids, topk_weights, n_embd, n_expert, top_k, weights_scale, nb);
             } else {
-                if (nb <= 4) INK_ROUTER_MULTI(half, 4);
-                else if (nb <= 8) INK_ROUTER_MULTI(half, 8);
-                else INK_ROUTER_MULTI(half, 16);
+                k_moe_router_topk_fused_multi<half, 4><<<ge, 128, 0, stream>>>(
+                    reinterpret_cast<const half*>(gate_inp.data), exp_probs_b, x_f32, probs, scores, counters,
+                    topk_ids, topk_weights, n_embd, n_expert, top_k, weights_scale, nb);
             }
-#undef INK_ROUTER_MULTI
             return;
         }
         dim3 grid(static_cast<unsigned int>(n_expert), static_cast<unsigned int>(B));

@@ -691,57 +691,6 @@ __global__ void __launch_bounds__(64 * RPC) k_loop_ctrl_down_small(
     }
 }
 
-// k_loop_ctrl_down_small for 2 <= n_tokens <= BM without the token grid dimension: each weight chunk is loaded
-// once and applied to all tokens. Token b keeps its own dot / ss accumulators, updated in the same order with the
-// same expressions as the one-token kernel, so every down_out row is bitwise equal to a B = 1 launch.
-template <typename T, int RPC, int BM>
-__global__ void __launch_bounds__(64 * RPC) k_loop_ctrl_down_small_multi(
-        const float* __restrict__ inp0, const float* __restrict__ inp1, const float* __restrict__ inp2,
-        const float* __restrict__ msg_out,  // [n_ctrl, n_tokens, n_embd]
-        const T* __restrict__ down0, const T* __restrict__ down1, const T* __restrict__ down2,
-        float* __restrict__ down_out,       // [n_ctrl, n_tokens, gate_rank]
-        int n_embd, int gate_rank, int n_tokens, float eps) {
-    const int c = blockIdx.y;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * RPC + (warp >> 1);
-    const int part = warp & 1;
-    const float* src = part == 0 ? (c == 0 ? inp0 : (c == 1 ? inp1 : inp2))
-                                 : msg_out + static_cast<int64_t>(c) * n_tokens * n_embd;
-    const T* w = (c == 0 ? down0 : (c == 1 ? down1 : down2)) + static_cast<int64_t>(row) * (2 * n_embd) + part * n_embd;
-    float dot[BM], ss[BM];
-#pragma unroll
-    for (int b = 0; b < BM; ++b) { dot[b] = 0.0f; ss[b] = 0.0f; }
-    if (row < gate_rank) {
-        for (int i = lane; i < n_embd / 4; i += 32) {
-            const float4 wv = ld_f4(w + 4 * i);
-#pragma unroll
-            for (int b = 0; b < BM; ++b) {
-                if (b < n_tokens) {
-                    const float4 v = reinterpret_cast<const float4*>(src + static_cast<int64_t>(b) * n_embd)[i];
-                    dot[b] += wv.x * v.x + wv.y * v.y + wv.z * v.z + wv.w * v.w;
-                    ss[b] += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-                }
-            }
-        }
-    }
-    __shared__ float2 s_part[2 * RPC][BM];
-#pragma unroll
-    for (int b = 0; b < BM; ++b) {
-        if (b < n_tokens) {
-            const float d = warp_reduce_sum(dot[b]);
-            const float s = warp_reduce_sum(ss[b]);
-            if (lane == 0) s_part[warp][b] = make_float2(d, s);
-        }
-    }
-    __syncthreads();
-    if (part == 0 && lane < n_tokens && row < gate_rank) {
-        const float2 px = s_part[warp][lane], pm = s_part[warp + 1][lane];
-        down_out[(static_cast<int64_t>(c) * n_tokens + lane) * gate_rank + row] =
-            px.x * rsqrtf(px.y / static_cast<float>(n_embd) + eps) + pm.x * rsqrtf(pm.y / static_cast<float>(n_embd) + eps);
-    }
-}
-
 __device__ __forceinline__ void norm_q8_1_row_f4(float* __restrict__ rowp, const float* __restrict__ nw,
                                                  block_q8_1* __restrict__ qrow, float inv, int n_embd);
 
@@ -852,24 +801,6 @@ void launch_loop_ctrl_stage1(const float* const* bank_ptrs_host, int n_bank,
         constexpr int RPC = 4;
         const float* i1 = inp1 ? inp1 : inp0;
         const float* i2 = inp2 ? inp2 : inp0;
-        if (n_tokens >= 2 && n_tokens <= 16) {
-            const dim3 gm(static_cast<unsigned int>((gate_rank + RPC - 1) / RPC), static_cast<unsigned int>(n_ctrl));
-            const half* h0 = reinterpret_cast<const half*>(d0);
-            const half* h1 = reinterpret_cast<const half*>(d1);
-            const half* h2 = reinterpret_cast<const half*>(d2);
-            const int nt = static_cast<int>(n_tokens);
-            if (nt <= 4) {
-                k_loop_ctrl_down_small_multi<half, RPC, 4><<<gm, 64 * RPC, 0, stream>>>(
-                    inp0, i1, i2, msg_out, h0, h1, h2, down_out, n_embd, gate_rank, nt, eps);
-            } else if (nt <= 8) {
-                k_loop_ctrl_down_small_multi<half, RPC, 8><<<gm, 64 * RPC, 0, stream>>>(
-                    inp0, i1, i2, msg_out, h0, h1, h2, down_out, n_embd, gate_rank, nt, eps);
-            } else {
-                k_loop_ctrl_down_small_multi<half, RPC, 16><<<gm, 64 * RPC, 0, stream>>>(
-                    inp0, i1, i2, msg_out, h0, h1, h2, down_out, n_embd, gate_rank, nt, eps);
-            }
-            return;
-        }
         dim3 g(static_cast<unsigned int>((gate_rank + RPC - 1) / RPC), static_cast<unsigned int>(n_ctrl), static_cast<unsigned int>(n_tokens));
         k_loop_ctrl_down_small<half, RPC><<<g, 64 * RPC, 0, stream>>>(inp0, i1, i2, msg_out,
             reinterpret_cast<const half*>(d0), reinterpret_cast<const half*>(d1), reinterpret_cast<const half*>(d2),
@@ -1147,150 +1078,6 @@ __global__ void __launch_bounds__(256) k_loop_ctrl_gf_norm_small(
     norm_q8_1_row_f4(out_f32 + row * n_embd, (c == 0 ? nw0 : (c == 1 ? nw1 : nw2)), out_q8 + row * (n_embd / 32), s_inv, n_embd);
 }
 
-// norm_q8_1_row_f4 over n_rows contiguous rows (row r scaled by inv[r]) with the float4 slots of all rows dealt
-// to the CTA as one flat range, so a multi-token tail does not pay one pass per row. Needs n_embd % 32 == 0: an
-// aligned group of 8 lanes then always holds one whole Q8_1 block of one row, and every element goes through
-// the same expressions as in norm_q8_1_row_f4.
-__device__ __forceinline__ void norm_q8_1_rows_f4(float* __restrict__ rowp, const float* __restrict__ nw,
-                                                  block_q8_1* __restrict__ qrow, const float* inv, int n_rows, int n_embd) {
-    const int n4 = n_embd >> 2;
-    const int total = n_rows * n4;
-    float4* row4 = reinterpret_cast<float4*>(rowp);
-    const int iters = (total + blockDim.x - 1) / blockDim.x;
-    for (int it = 0; it < iters; ++it) {
-        const int idx = it * blockDim.x + threadIdx.x;
-        const bool valid = idx < total;
-        const int r = valid ? idx / n4 : 0;
-        const int f4 = idx - r * n4;
-        const float rinv = inv[r];
-        float4 v = valid ? __ldcg(row4 + idx) : make_float4(0, 0, 0, 0);
-        const float4 w = (valid && nw) ? reinterpret_cast<const float4*>(nw)[f4] : make_float4(1, 1, 1, 1);
-        v.x *= rinv * w.x; v.y *= rinv * w.y; v.z *= rinv * w.z; v.w *= rinv * w.w;
-        if (valid) row4[idx] = v;
-        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 4));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
-        const float d = amax / 127.0f;
-        int8_t qv[4];
-        qv[0] = (amax == 0.0f) ? 0 : static_cast<int8_t>(roundf(v.x / d));
-        qv[1] = (amax == 0.0f) ? 0 : static_cast<int8_t>(roundf(v.y / d));
-        qv[2] = (amax == 0.0f) ? 0 : static_cast<int8_t>(roundf(v.z / d));
-        qv[3] = (amax == 0.0f) ? 0 : static_cast<int8_t>(roundf(v.w / d));
-        int sum = qv[0] + qv[1] + qv[2] + qv[3];
-        sum += __shfl_xor_sync(0xffffffff, sum, 4);
-        sum += __shfl_xor_sync(0xffffffff, sum, 2);
-        sum += __shfl_xor_sync(0xffffffff, sum, 1);
-        if (valid) {
-            block_q8_1* blk = qrow + (idx >> 3);
-            *reinterpret_cast<int*>(blk->qs + (idx & 7) * 4) = *reinterpret_cast<const int*>(qv);
-            if ((idx & 7) == 0) blk->ds = make_half2(__float2half(d), __float2half(d * static_cast<float>(sum)));
-        }
-    }
-}
-
-// k_loop_ctrl_gf_norm_small for 2 <= n_tokens <= BM without the token grid dimension: each gain/forget weight
-// pair is loaded once per k and applied to every token's down vector, with per-token float2 accumulators in
-// registers. The cross-warp combine then runs token by token through the one-token kernel's shared buffers, so
-// all sums keep their B = 1 order. Every CTA posts the partial sums of all its rows before its single ticket on
-// counters[c * n_tokens] (the other counters of the row block stay 0), and the last CTA normalizes all rows.
-template <typename T, int BM>
-__global__ void __launch_bounds__(256) k_loop_ctrl_gf_norm_small_multi(
-        const float* __restrict__ inp0, const float* __restrict__ inp1, const float* __restrict__ inp2,
-        const float* __restrict__ msg_out, const float* __restrict__ down_out,
-        const T* __restrict__ gf0, const T* __restrict__ gf1, const T* __restrict__ gf2,
-        const float* __restrict__ nw0, const float* __restrict__ nw1, const float* __restrict__ nw2,
-        float* __restrict__ out_f32, block_q8_1* __restrict__ out_q8,
-        float* __restrict__ partial_ss, unsigned int* __restrict__ counters,
-        int n_embd, int gate_rank, int n_tokens, float eps) {
-    constexpr int NW = 8;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int c = blockIdx.y;
-    const int64_t row0 = static_cast<int64_t>(c) * n_tokens;
-    const int col0 = blockIdx.x * 64;
-
-    __shared__ float s_down[BM][256];
-    __shared__ float2 s_g[NW][32];
-    __shared__ float2 s_f[NW][32];
-    for (int i = tid; i < n_tokens * gate_rank; i += blockDim.x) {
-        const int b = i / gate_rank;
-        s_down[b][i - b * gate_rank] = down_out[row0 * gate_rank + i];
-    }
-    __syncthreads();
-
-    const T* wg = (c == 0 ? gf0 : (c == 1 ? gf1 : gf2)) + col0 + 2 * lane;
-    const T* wf = wg + static_cast<int64_t>(gate_rank) * n_embd;
-    float2 g[BM], f[BM];
-#pragma unroll
-    for (int b = 0; b < BM; ++b) { g[b] = make_float2(0.0f, 0.0f); f[b] = make_float2(0.0f, 0.0f); }
-    for (int k = warp; k < gate_rank; k += NW) {
-        const float2 a = ld_f2(wg + static_cast<int64_t>(k) * n_embd);
-        const float2 bw = ld_f2(wf + static_cast<int64_t>(k) * n_embd);
-#pragma unroll
-        for (int b = 0; b < BM; ++b) {
-            if (b < n_tokens) {
-                const float dv = s_down[b][k];
-                g[b].x += a.x * dv; g[b].y += a.y * dv;
-                f[b].x += bw.x * dv; f[b].y += bw.y * dv;
-            }
-        }
-    }
-
-    __shared__ float s_red[BM][2];
-    const float* xin = (c == 0 ? inp0 : (c == 1 ? inp1 : inp2));
-#pragma unroll
-    for (int b = 0; b < BM; ++b) {
-        if (b < n_tokens) {
-            s_g[warp][lane] = g[b];
-            s_f[warp][lane] = f[b];
-            __syncthreads();
-            if (tid < 64) {
-                float gg = 0.0f, ff = 0.0f;
-#pragma unroll
-                for (int w = 0; w < NW; ++w) {
-                    const float2 a = s_g[w][tid >> 1];
-                    const float2 bw = s_f[w][tid >> 1];
-                    gg += (tid & 1) ? a.y : a.x;
-                    ff += (tid & 1) ? bw.y : bw.x;
-                }
-                const int64_t row = row0 + b;
-                const int col = col0 + tid;
-                const float xi = xin[static_cast<int64_t>(b) * n_embd + col];
-                const float mi = msg_out[row * n_embd + col];
-                const float outv = (xi - __fmul_rn(tanhf(ff), xi)) + __fmul_rn(tanhf(gg), mi);
-                out_f32[row * n_embd + col] = outv;
-                const float ss = warp_reduce_sum(outv * outv);
-                if (lane == 0) s_red[b][warp] = ss;
-            }
-            __syncthreads();
-        }
-    }
-
-    __shared__ float s_inv[BM];
-    __shared__ bool s_last;
-    if (tid == 0) {
-        for (int b = 0; b < n_tokens; ++b) partial_ss[(row0 + b) * gridDim.x + blockIdx.x] = s_red[b][0] + s_red[b][1];
-        __threadfence();
-        const unsigned int ticket = atomicAdd(&counters[row0], 1u);
-        s_last = (ticket == gridDim.x - 1);
-        if (s_last) counters[row0] = 0u;
-    }
-    __syncthreads();
-    if (!s_last) return;
-    __threadfence();
-    if (tid < n_tokens) {
-        const int64_t row = row0 + tid;
-        float tot = 0.0f;
-        for (unsigned int i = 0; i < gridDim.x; ++i) tot += __ldcg(partial_ss + row * gridDim.x + i);
-        s_inv[tid] = rsqrtf(tot / static_cast<float>(n_embd) + eps);
-    }
-    __syncthreads();
-    norm_q8_1_rows_f4(out_f32 + row0 * n_embd, (c == 0 ? nw0 : (c == 1 ? nw1 : nw2)), out_q8 + row0 * (n_embd / 32),
-                      s_inv, n_tokens, n_embd);
-}
-
 // Batched norm + q8_1 for n_ctrl vectors with potentially distinct norm weights
 __global__ void k_norm_q8_1_multi(
         const float* __restrict__ x_multi, // [n_ctrl, n_tokens, n_embd]
@@ -1399,20 +1186,6 @@ void launch_loop_ctrl_stage2_norm_q8_1(
         const float* w2n = norm_w2 ? norm_w2 : norm_w0;
         const float* i1 = inp1 ? inp1 : inp0;
         const float* i2 = inp2 ? inp2 : inp0;
-        if (n_tokens >= 2 && n_tokens <= 16) {
-            const dim3 gm(static_cast<unsigned int>(n_embd / 64), static_cast<unsigned int>(n_ctrl));
-            const half* h0 = reinterpret_cast<const half*>(g0);
-            const half* h1 = reinterpret_cast<const half*>(g1);
-            const half* h2 = reinterpret_cast<const half*>(g2);
-            const int nt = static_cast<int>(n_tokens);
-#define INK_GF_MULTI(BM) k_loop_ctrl_gf_norm_small_multi<half, BM><<<gm, 256, 0, stream>>>(inp0, i1, i2, msg_out, down_out, \
-                h0, h1, h2, norm_w0, w1n, w2n, out_f32, out_q8_1, partial_ss, counters, n_embd, gate_rank, nt, eps)
-            if (nt <= 4) INK_GF_MULTI(4);
-            else if (nt <= 8) INK_GF_MULTI(8);
-            else INK_GF_MULTI(16);
-#undef INK_GF_MULTI
-            return;
-        }
         dim3 g(static_cast<unsigned int>(n_embd / 64), static_cast<unsigned int>(n_ctrl), static_cast<unsigned int>(n_tokens));
         k_loop_ctrl_gf_norm_small<half><<<g, 256, 0, stream>>>(inp0, i1, i2, msg_out, down_out,
             reinterpret_cast<const half*>(g0), reinterpret_cast<const half*>(g1), reinterpret_cast<const half*>(g2),
