@@ -4434,17 +4434,30 @@ static void test_load_draft_model(const RealModel& m, InklingEngine& eng) {
         auto d = load_draft_model(m.draft_path, eng, o);
         ok &= dynamic_cast<DSparkDraft*>(d.get()) != nullptr && d->max_draft() == 3;
     }
+    const bool has_q8_head = eng.weights().output.type == QuantType::SOA_Q8_0;
     {
         auto d = load_draft_model(m.dflash2_path, eng, o);
         auto* f = dynamic_cast<DFlash2Draft*>(d.get());
         ok &= f && d->max_draft() == 7 && d->adaptive() && d->conf_threshold() == 0.45f && f->ring_len() == 4096 &&
-              f->sliding_window() == 2048 && f->block_size() == 8 && f->target_layers() == std::vector<int>{5, 23, 41, 48};
+              f->sliding_window() == 2048 && f->block_size() == 8 &&
+              f->target_layers() == std::vector<int>{5, 23, 41, 48} && !f->lm_nvfp4();
     }
     {
         o.max_draft = 4;
         o.conf_threshold = 0.3f;
         auto d = load_draft_model(m.dflash2_path, eng, o, true);
-        ok &= d->max_draft() == 4 && d->conf_threshold() == 0.3f;
+        auto* f = dynamic_cast<DFlash2Draft*>(d.get());
+        ok &= f && d->max_draft() == 4 && d->conf_threshold() == 0.3f && (!has_q8_head || f->lm_nvfp4());
+    }
+    {
+        auto d = load_draft_model(m.dflash2_path, eng, o, DFlash2Options{0}, true);
+        auto* f = dynamic_cast<DFlash2Draft*>(d.get());
+        ok &= f && d->max_draft() == 4 && !f->lm_nvfp4();
+    }
+    {
+        auto d = load_draft_model(m.dflash2_path, eng, DSparkOptions{}, DFlash2Options{1}, false);
+        auto* f = dynamic_cast<DFlash2Draft*>(d.get());
+        ok &= f && d->max_draft() == 7 && (!has_q8_head || f->lm_nvfp4());
     }
     bool refused = false;
     try {

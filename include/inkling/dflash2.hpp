@@ -18,10 +18,12 @@ struct DraftCtl;
 // DFlash2-only switches (DSparkOptions carries the options shared with DSpark).
 struct DFlash2Options {
     // Shortlist the top-K candidates with an SoA_NVFP4 copy of the target LM head (quantized from the SoA_Q8_0 head on
-    // the GPU at load, ~260 MB), then rescore the K candidates of each slot with the exact Q8_0 rows. The full-vocab
-    // pass reads about half the bytes; the unary logits stay those of the Q8_0 head. Skipped (Q8_0 head only) when the
-    // head is not SoA_Q8_0 with K % 64 == 0 or the free VRAM does not hold the copy.
-    bool lm_nvfp4 = true;
+    // the GPU at load, ~250 MiB), then rescore the K candidates of each slot with the exact Q8_0 rows. The full-vocab
+    // pass reads about half the bytes; the unary logits stay those of the Q8_0 head.
+    // Tri-state: -1 = auto (enabled when max_draft <= 4, where NVFP4 beats Q8_0 on Turing; at D > 4 full Q8_0 is
+    // faster and avoids the shadow VRAM), 0 = off, 1 = force on. Still skipped with a warning when the head is not
+    // SoA_Q8_0 with K % 64 == 0 or free VRAM is insufficient.
+    int lm_nvfp4 = -1;
 };
 
 // load_draft_model (draft_provider.hpp) with the DFlash2-only switches; a DSpark draft ignores d2.

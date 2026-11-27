@@ -199,7 +199,7 @@ void DFlash2Draft::load(const GGUFFile& g, const DFlash2Options& d2) {
         CUDA_CHECK(cudaMemset(L.v_cache, 0, kv_bytes));
     }
     arena_.drop_staging();
-    if (d2.lm_nvfp4) build_lm_shadow();
+    if (d2.lm_nvfp4 > 0 || (d2.lm_nvfp4 < 0 && opts_.max_draft <= 4)) build_lm_shadow();
 
     const int bs = block_size_, R = max_rows_, nb_e = n_embd_ / 32;
     d_feat_q8_ = arena_.alloc_n<block_q8_1>(static_cast<size_t>(R) * 4 * nb_e);

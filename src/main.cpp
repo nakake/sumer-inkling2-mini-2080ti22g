@@ -108,7 +108,8 @@ void print_usage(const char* prog) {
         "                            falls back. The fallback follows acceptance counts, not timing\n"
         "  --draft-lm-nvfp4          DFlash2: shortlist the top-16 candidates with an NVFP4 copy of the LM head\n"
         "                            (+~250 MiB VRAM, built at load), unary logits from the exact Q8_0 rows\n"
-        "                            (default: on; skipped with a warning when the VRAM is not free)\n"
+        "                            (default: auto, on for --draft-n <= 4; pass --draft-lm-nvfp4 to force on for\n"
+        "                            larger D; skipped with a warning when the VRAM is not free)\n"
         "  --no-draft-lm-nvfp4       DFlash2: run the full Q8_0 LM head per block (no extra VRAM)\n"
         "  --dspark-rescore <int>    Top-K approximate Markov rescoring (default: 0 = exact full-vocab head)\n"
         "  --dspark-no-lowrank       rescore 0: run the full LM head per slot instead of the precomputed\n"
@@ -272,8 +273,8 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--no-draft-adaptive") a.dspark.adaptive = false;
         else if (k == "--draft-conf") a.dspark.conf_threshold = std::stof(next());
         else if (k == "--draft-probe") a.dspark.probe_interval = std::stoi(next());
-        else if (k == "--draft-lm-nvfp4") a.dflash2.lm_nvfp4 = true;
-        else if (k == "--no-draft-lm-nvfp4") a.dflash2.lm_nvfp4 = false;
+        else if (k == "--draft-lm-nvfp4") a.dflash2.lm_nvfp4 = 1;
+        else if (k == "--no-draft-lm-nvfp4") a.dflash2.lm_nvfp4 = 0;
         else if (k == "--host") a.host = next();
         else if (k == "--port") a.port = std::stoi(next());
         else if (k == "--mmproj") a.mmproj = next();
