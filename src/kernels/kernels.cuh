@@ -48,6 +48,10 @@ void launch_linear(const PackedWeight& W,
                    cudaStream_t stream,
                    bool fp16_accum = false); // cublas prefill: FP16 accumulation (scratch also holds B * M halves)
 
+// Grid of the warp-row SoA_Q8_0 GEMV (k_gemv_soa_q8_0_rows) that launch_linear runs for one <= 16-row piece of W at
+// B rows, or 0 when it runs the row-tile kernel. For tests and tuning; results are bitwise equal either way.
+int gemv_soa_rows_grid_for(const PackedWeight& W, int64_t B);
+
 // dst[B, M] = residual + post_conv(W * x) with the conv state advanced per token (Wo + attn post-conv).
 // Returns false if W/B are unsupported (caller runs launch_linear + launch_conv_residual_add).
 // allow_tiled also takes batches whose x does not fit 48 KB in one stage (K-tiled; verify passes it, since the
@@ -61,10 +65,14 @@ bool launch_linear_conv_residual_slots(const PackedWeight& W, const block_q8_1* 
                                        const float* conv_w, float* conv_state, const float* residual, int n_conv,
                                        const int32_t* slot_ids, int64_t slot_stride, cudaStream_t stream);
 
-// B=1 only: dsts[i][M_i] = Ws[i] * xs[i] for up to 3 SoA_Q8_0 matrices sharing K, in a single launch.
-// Bitwise equal to separate launch_linear calls. Returns false when unsupported.
-bool launch_linear_multi3_b1(const PackedWeight* const* Ws, const block_q8_1* const* xs, float* const* dsts, int n,
-                             cudaStream_t stream);
+// dsts[i][B, M_i] = Ws[i] * xs[i][B, K] for up to 3 SoA_Q8_0 matrices sharing K, B <= 16, in a single launch.
+// Bitwise equal to separate GEMV launch_linear calls (no cuBLAS). Returns false when unsupported.
+bool launch_linear_multi3(const PackedWeight* const* Ws, const block_q8_1* const* xs, float* const* dsts, int n,
+                          int64_t B, cudaStream_t stream);
+inline bool launch_linear_multi3_b1(const PackedWeight* const* Ws, const block_q8_1* const* xs, float* const* dsts,
+                                    int n, cudaStream_t stream) {
+    return launch_linear_multi3(Ws, xs, dsts, n, 1, stream);
+}
 
 // Dequantize embedding row(s) token_ids[B] -> dst[B, n_embd] (F32)
 void launch_embedding_lookup(const PackedWeight& tok_embd,

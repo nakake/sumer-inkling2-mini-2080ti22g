@@ -1075,8 +1075,10 @@ void InklingEngine::run_layer(
         const PackedWeight* mw[3] = {&lw.attn_qrg, &lw.wk, &lw.wv};
         const block_q8_1* mx[3] = {x_q8[0], x_q8[1], x_q8[2]};
         float* md[3] = {d_qrgkv_buf_, d_k_, d_v_};
-        const bool multi = B == 1 && lw.attn_qrg.is_valid() && lw.wk.is_valid() && lw.wv.is_valid() &&
-                           cuda::launch_linear_multi3_b1(mw, mx, md, 3, stream_);
+        // Without cuBLAS (decode, verify, small prefill chunks) launch_linear is the same GEMV per matrix, so one
+        // launch is bitwise equal; at B > 1 it also spares K and V their 32-CTA launches.
+        const bool multi = cb == nullptr && B <= 16 && lw.attn_qrg.is_valid() && lw.wk.is_valid() && lw.wv.is_valid() &&
+                           cuda::launch_linear_multi3(mw, mx, md, 3, B, stream_);
         if (multi) {
             const int64_t sqrg = 2 * q_dim + r_dim;
             q_in = d_qrgkv_buf_;

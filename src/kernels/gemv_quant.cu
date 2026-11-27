@@ -2,7 +2,10 @@
 #include "kernels.cuh"
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <tuple>
 
 namespace inkling {
 namespace cuda {
@@ -206,9 +209,99 @@ __global__ void __launch_bounds__(NT) k_gemv_soa_q8_0(
     }
 }
 
-// Up to 3 independent SoA_Q8_0 matrices with their own B=1 inputs in one launch (loop-controller layers
-// project Q/Rel/Gate, K and V from three different normalized inputs). Per-row math is identical to
-// k_gemv_soa_q8_0<1, 16, 256>, so results are bitwise equal to three separate launches.
+// One row's contribution over n_chunks 16-byte chunks of a staged x slice (row stride xs, scale stride ds): lane
+// k_lane visits ch = k_lane, k_lane + TPR, ... exactly as k_gemv_soa_q8_0 does, with the same expression into the same
+// accumulator, so the sums are bitwise equal. Only the loads move: up to U weight chunks are in flight before the
+// first is consumed (k_gemv_soa_q8_0 waits on one LDG.128 per chunk, which leaves a 2304-row matrix latency bound).
+template <int B_MAX, int TPR, int U>
+__device__ __forceinline__ void soa_q8_0_row_dot(const int4* __restrict__ rq, const half* __restrict__ rd,
+                                                 const int8_t* s_qs, const float* s_d, int xs, int ds, int n_chunks,
+                                                 int k_lane, int B, float* acc) {
+    for (int c = k_lane; c < n_chunks; c += U * TPR) {
+        int4 w[U];
+        float dw[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int cc = c + u * TPR;
+            w[u] = cc < n_chunks ? __ldg(rq + cc) : make_int4(0, 0, 0, 0);
+            dw[u] = cc < n_chunks ? __half2float(rd[cc >> 1]) : 0.0f;
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int cc = c + u * TPR;
+            if (cc < n_chunks) {
+#pragma unroll
+                for (int b = 0; b < B_MAX; ++b) {
+                    if (b < B) {
+                        const int4 xv = *reinterpret_cast<const int4*>(s_qs + b * xs + cc * 16);
+                        int s = dp4a(w[u].x, xv.x, 0);
+                        s = dp4a(w[u].y, xv.y, s);
+                        s = dp4a(w[u].z, xv.z, s);
+                        s = dp4a(w[u].w, xv.w, s);
+                        acc[b] += dw[u] * s_d[b * ds + (cc >> 1)] * static_cast<float>(s);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// k_gemv_soa_q8_0 for a matrix whose row tiles all fit one resident wave (Wo and the draft wo: M = 2304 is 144 CTAs at
+// B = 1 and 72 at B > 1 on 68 SMs, so 8 resp. 4 SMs carry an extra CTA while every other SM sits half idle). x is staged
+// whole once per CTA and nothing synchronizes after that, so the unit of work is a warp's RPW = 32 / TPR rows rather
+// than a CTA's row tile: unit u goes to CTA u % grid, so every CTA, and with a grid of c CTAs per SM every SM, gets
+// the same number of rows give or take one unit. Per-row arithmetic, reduction and epilogue are k_gemv_soa_q8_0's.
+template <int B_MAX, int TPR, int NT, bool EPI = false, bool SLOTS = false>
+__global__ void __launch_bounds__(NT) k_gemv_soa_q8_0_rows(
+        const int8_t* __restrict__ w_qs,
+        const half* __restrict__ w_d,
+        const block_q8_1* __restrict__ x_q8,
+        float* __restrict__ dst,
+        int M, int K, int64_t qs_row_bytes, int64_t d_row_elems, int B,
+        RowConvEpilogue ep = {}) {
+    constexpr int RPW = WARP_SIZE / TPR;
+    constexpr int NW = NT / WARP_SIZE;
+    extern __shared__ int4 smem_gemv[];
+    int8_t* s_qs = reinterpret_cast<int8_t*>(smem_gemv);
+    const int nb = K >> 5;
+    float* s_d = reinterpret_cast<float*>(s_qs + B * K);
+    stage_x_q8_1_soa(x_q8, s_qs, s_d, B * nb);
+    __syncthreads();
+
+    const int tid = threadIdx.x;
+    const int k_lane = tid % TPR;
+    const int n_units = (M + RPW - 1) / RPW;
+    for (int unit = (tid / WARP_SIZE) * gridDim.x + blockIdx.x; unit < n_units; unit += gridDim.x * NW) {
+        const int row = unit * RPW + (tid % WARP_SIZE) / TPR;
+        const bool active = row < M;
+        float acc[B_MAX];
+#pragma unroll
+        for (int b = 0; b < B_MAX; ++b) acc[b] = 0.0f;
+        if (active) {
+            soa_q8_0_row_dot<B_MAX, TPR, 4>(reinterpret_cast<const int4*>(w_qs + row * qs_row_bytes),
+                                            w_d + row * d_row_elems, s_qs, s_d, K, nb, K >> 4, k_lane, B, acc);
+        }
+#pragma unroll
+        for (int b = 0; b < B_MAX; ++b) {
+            if (b < B) {
+                const float v = subwarp_reduce_sum<TPR>(acc[b]);
+                if constexpr (EPI) acc[b] = v;
+                else if (k_lane == 0 && active) dst[static_cast<int64_t>(b) * M + row] = v;
+            }
+        }
+        if constexpr (EPI && SLOTS) {
+            if (active) apply_row_conv_epilogue_slots<B_MAX, TPR>(ep, acc, dst, row, M, B, k_lane);
+        } else if constexpr (EPI) {
+            if (k_lane == 0 && active) apply_row_conv_epilogue<B_MAX>(ep, acc, dst, row, M, B);
+        }
+    }
+}
+
+// Up to 3 independent SoA_Q8_0 matrices sharing K, each with its own [B][K] input, in one launch (loop-controller
+// layers project Q/Rel/Gate, K and V from three different normalized inputs; on their own K and V are 32 CTAs each at
+// B > 1). Every segment gets its own ceil(M / RPC) row tiles, so a CTA reads one segment and stages only its x, which
+// keeps smem at one segment's (K-tiled like k_gemv_soa_q8_0 when B * K is large). Per-row math is
+// soa_q8_0_row_dot, so results are bitwise equal to three separate launch_linear calls.
 struct GemvSeg {
     const int8_t* qs;
     const half* d;
@@ -223,40 +316,49 @@ struct GemvSegs3 {
     int n;
 };
 
-template <int TPR, int NT>
-__global__ void __launch_bounds__(NT) k_gemv_soa_q8_0_multi(GemvSegs3 segs, int K) {
+template <int B_MAX, int TPR, int NT>
+__global__ void __launch_bounds__(NT) k_gemv_soa_q8_0_multi(GemvSegs3 segs, int K, int B, int kt) {
+    constexpr int RPC = NT / TPR;
     extern __shared__ int4 smem_gemv[];
-    const int nb = K >> 5;
     int8_t* s_qs = reinterpret_cast<int8_t*>(smem_gemv);
-    float* s_d = reinterpret_cast<float*>(s_qs + 3 * K);
-    for (int i = 0; i < segs.n; ++i) stage_x_q8_1_soa(segs.s[i].x, s_qs + i * K, s_d + i * nb, nb);
-    __syncthreads();
+    if constexpr (B_MAX == 1) kt = K;
+    const int nb = K >> 5;
+    const int nbt = kt >> 5;
+    float* s_d = reinterpret_cast<float*>(s_qs + B * kt);
+    int tile = blockIdx.x, seg = 0;
+    while (seg < segs.n && tile >= (segs.s[seg].M + RPC - 1) / RPC) {
+        tile -= (segs.s[seg].M + RPC - 1) / RPC;
+        ++seg;
+    }
+    if (seg >= segs.n) return;
+    const GemvSeg& g = segs.s[seg];
 
     const int tid = threadIdx.x;
     const int k_lane = tid % TPR;
-    const int n_chunks = K >> 4;
-    int row = blockIdx.x * (NT / TPR) + tid / TPR;
-    int seg = 0;
-    while (seg < segs.n && row >= segs.s[seg].M) { row -= segs.s[seg].M; ++seg; }
-    if (seg >= segs.n) return;
-    const GemvSeg& g = segs.s[seg];
-    const int8_t* xq = s_qs + seg * K;
-    const float* xd = s_d + seg * nb;
+    const int row = tile * RPC + tid / TPR;
+    const bool active = row < g.M;
     const int4* rq = reinterpret_cast<const int4*>(g.qs + row * g.qs_row_bytes);
     const half* rd = g.d + row * g.d_row_elems;
-    float acc = 0.0f;
-    for (int ch = k_lane; ch < n_chunks; ch += TPR) {
-        const int4 w = __ldg(rq + ch);
-        const float dw = __half2float(rd[ch >> 1]);
-        const int4 xv = *reinterpret_cast<const int4*>(xq + ch * 16);
-        int sumi = dp4a(w.x, xv.x, 0);
-        sumi = dp4a(w.y, xv.y, sumi);
-        sumi = dp4a(w.z, xv.z, sumi);
-        sumi = dp4a(w.w, xv.w, sumi);
-        acc += dw * xd[ch >> 1] * static_cast<float>(sumi);
+    float acc[B_MAX];
+#pragma unroll
+    for (int b = 0; b < B_MAX; ++b) acc[b] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += kt) {
+        const int klen = min(kt, K - k0);
+        if (k0 > 0) __syncthreads();
+        if (kt == K) stage_x_q8_1_soa(g.x, s_qs, s_d, B * nb);
+        else stage_x_q8_1_soa_tile(g.x, nb, k0 >> 5, klen >> 5, B, kt, s_qs, s_d);
+        __syncthreads();
+        // Tiles start on a multiple of 256 elements, so chunk c of the tile is chunk (k0 >> 4) + c of the row and its
+        // scale is (k0 >> 5) + (c >> 1): the same chunk -> lane assignment as an untiled pass.
+        if (active) soa_q8_0_row_dot<B_MAX, TPR, 4>(rq + (k0 >> 4), rd + (k0 >> 5), s_qs, s_d, kt, nbt, klen >> 4, k_lane, B, acc);
     }
-    const float v = subwarp_reduce_sum<TPR>(acc);
-    if (k_lane == 0) g.dst[row] = v;
+#pragma unroll
+    for (int b = 0; b < B_MAX; ++b) {
+        if (b < B) {
+            const float v = subwarp_reduce_sum<TPR>(acc[b]);
+            if (k_lane == 0 && active) g.dst[static_cast<int64_t>(b) * g.M + row] = v;
+        }
+    }
 }
 
 // SoA_NVFP4: one int4 = 32 FP4 weights = exactly one Q8_1 block, two UE4M3 scales (one per 16).
@@ -651,12 +753,65 @@ static int64_t gemv_soa_max_rows(const PackedWeight& W) {
 // K tile (elements) staged per pass for B activation rows: all of K when it fits, else the fewest equal tiles
 // rounded up to a multiple of TPR * 16 = 256 (tiles then start on a multiple of TPR chunks, which keeps every lane's
 // chunk order; the last tile may be any multiple of 32). B <= 32 rows of a 256-element tile always fit.
-static int gemv_soa_kt(int64_t B, int64_t K, int64_t M) {
-    const size_t budget = (M + 31) / 32 > num_sms() && !gemv_reuses_x(M) ? 24 * 1024 : 48 * 1024;
+static int gemv_soa_kt_budget(int64_t B, int64_t K, size_t budget) {
     if (gemv_soa_smem_bytes(B, K) <= budget) return static_cast<int>(K);
     for (int64_t n = 2;; ++n) {
         const int64_t kt = ((K + n - 1) / n + 255) / 256 * 256;
         if (kt <= 256 || gemv_soa_smem_bytes(B, kt) <= budget) return static_cast<int>(std::max<int64_t>(kt, 256));
+    }
+}
+
+static int gemv_soa_kt(int64_t B, int64_t K, int64_t M) {
+    return gemv_soa_kt_budget(B, K, (M + 31) / 32 > num_sms() && !gemv_reuses_x(M) ? 24 * 1024 : 48 * 1024);
+}
+
+// Resident CTAs per SM of `kernel` at (nt, smem); cached because dispatch asks on every launch_linear call.
+template <typename F>
+static int gemv_blocks_per_sm(F kernel, int nt, size_t smem) {
+    static std::mutex mu;
+    static std::map<std::tuple<const void*, int, size_t>, int> cache;
+    const auto key = std::make_tuple(reinterpret_cast<const void*>(kernel), nt, smem);
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    int n = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, nt, smem) != cudaSuccess) {
+        (void)cudaGetLastError();
+        n = 0;
+    }
+    cache.emplace(key, n);
+    return n;
+}
+
+constexpr int kGemvRowsNT = 256;
+
+// Grid for k_gemv_soa_q8_0_rows, or 0 to keep the row-tile kernel (nt_tile threads, K tile kt_tile). Only a matrix
+// whose row tiles fit one resident wave and whose x fits whole qualifies: there the busiest SM holds
+// ceil(tiles / SMs) tiles (M = 2304 on 68 SMs: 3 x 16 rows at B = 1, 2 x 32 at B > 1, against 33.9 on average), while
+// warp-sized units over c = min(occupancy, ceil(units / (SMs * warps))) CTAs per SM leave at most
+// c * ceil(units / grid) units on one SM (M = 2304: 36 rows at B = 1..8). Matrices with several waves of tiles (QKV,
+// the LM head) and perfectly divided ones (2 x 68 tiles) keep their measured launches.
+template <int B_MAX, int NT_TILE, bool EPI, bool SLOTS>
+static int gemv_soa_rows_grid(const PackedWeight& W, int64_t B, int kt_tile) {
+    if constexpr (B_MAX > 16) {
+        return 0;
+    } else {
+        constexpr int TPR = 16, RPW = WARP_SIZE / TPR, NW = kGemvRowsNT / WARP_SIZE;
+        const size_t smem = gemv_soa_smem_bytes(B, W.K);
+        if (gemv_reuses_x(W.M) || smem > 48 * 1024) return 0;
+        const int64_t sms = num_sms();
+        const int64_t rpc = NT_TILE / TPR;
+        const int64_t tiles = (W.M + rpc - 1) / rpc;
+        const int64_t occ_tile = gemv_blocks_per_sm(k_gemv_soa_q8_0<B_MAX, TPR, NT_TILE, EPI, SLOTS>, NT_TILE,
+                                                    gemv_soa_smem_bytes(B, kt_tile));
+        if (occ_tile < 1 || tiles > occ_tile * sms) return 0;
+        const int64_t occ = gemv_blocks_per_sm(k_gemv_soa_q8_0_rows<B_MAX, TPR, kGemvRowsNT, EPI, SLOTS>, kGemvRowsNT, smem);
+        if (occ < 1) return 0;
+        const int64_t units = (W.M + RPW - 1) / RPW;
+        const int64_t per_sm = std::min(occ, std::max<int64_t>(1, (units + sms * NW - 1) / (sms * NW)));
+        const int64_t grid = std::min(per_sm * sms, units);
+        const int64_t busiest_rows = per_sm * ((units + grid - 1) / grid) * RPW;
+        return busiest_rows < (tiles + sms - 1) / sms * rpc ? static_cast<int>(grid) : 0;
     }
 }
 
@@ -669,6 +824,15 @@ static void dispatch_soa(const PackedWeight& W, const block_q8_1* x_q8, float* d
     int grid = static_cast<int>((W.M + NT / TPR - 1) / (NT / TPR));
     if (W.type == QuantType::SOA_Q8_0) {
         const int kt = gemv_soa_kt(B, W.K, W.M);
+        if constexpr (B_MAX <= 16) {
+            if (const int rg = gemv_soa_rows_grid<B_MAX, NT, false, false>(W, B, kt)) {
+                k_gemv_soa_q8_0_rows<B_MAX, TPR, kGemvRowsNT><<<rg, kGemvRowsNT, gemv_soa_smem_bytes(B, W.K), stream>>>(
+                    reinterpret_cast<const int8_t*>(W.qs), reinterpret_cast<const half*>(W.scales),
+                    x_q8, dst, static_cast<int>(W.M), static_cast<int>(W.K), W.qs_row_bytes, W.d_row_bytes / 2,
+                    static_cast<int>(B));
+                return;
+            }
+        }
         // Cap only when there are many row tiles per resident CTA: capping a 144-tile matrix to 72 CTAs halved
         // occupancy, while the 6282-tile LM head gains ~25% from reusing the staged x.
         if (B_MAX > 1 && grid >= 4 * num_sms() && kt == W.K) grid = 2 * num_sms();
@@ -691,6 +855,15 @@ static void dispatch_q8_0_conv(const PackedWeight& W, const block_q8_1* x_q8, fl
     constexpr int TPR = 16;
     constexpr int NT = (B_MAX == 1) ? 256 : 512;
     const int kt = gemv_soa_kt(B, W.K, W.M);
+    if constexpr (B_MAX <= 16) {
+        if (const int rg = gemv_soa_rows_grid<B_MAX, NT, true, SLOTS>(W, B, kt)) {
+            k_gemv_soa_q8_0_rows<B_MAX, TPR, kGemvRowsNT, true, SLOTS><<<rg, kGemvRowsNT, gemv_soa_smem_bytes(B, W.K), stream>>>(
+                reinterpret_cast<const int8_t*>(W.qs), reinterpret_cast<const half*>(W.scales),
+                x_q8, dst, static_cast<int>(W.M), static_cast<int>(W.K), W.qs_row_bytes, W.d_row_bytes / 2,
+                static_cast<int>(B), ep);
+            return;
+        }
+    }
     int grid = static_cast<int>((W.M + NT / TPR - 1) / (NT / TPR));
     if (B_MAX > 1 && grid >= 4 * num_sms() && kt == W.K) grid = 2 * num_sms();
     k_gemv_soa_q8_0<B_MAX, TPR, NT, true, SLOTS><<<grid, NT, gemv_soa_smem_bytes(B, kt), stream>>>(
@@ -754,26 +927,49 @@ bool launch_linear_conv_residual_slots(const PackedWeight& W, const block_q8_1* 
     return true;
 }
 
-bool launch_linear_multi3_b1(const PackedWeight* const* Ws, const block_q8_1* const* xs, float* const* dsts, int n,
-                             cudaStream_t stream) {
-    if (n < 1 || n > 3) return false;
+template <int B_MAX>
+static void launch_multi3_b(const GemvSegs3& segs, int64_t K, int64_t B, int64_t total_tiles, cudaStream_t stream) {
+    constexpr int TPR = 16, NT = (B_MAX == 1) ? 256 : 512;
+    // Same K-tile budget rule as gemv_soa_kt for a matrix with this many 32-row tiles (B > 1 only; B = 1 stages all K).
+    const int kt = B_MAX == 1 ? static_cast<int>(K)
+                              : gemv_soa_kt_budget(B, K, total_tiles > num_sms() ? 24 * 1024 : 48 * 1024);
+    k_gemv_soa_q8_0_multi<B_MAX, TPR, NT><<<static_cast<unsigned int>(total_tiles), NT, gemv_soa_smem_bytes(B, kt), stream>>>(
+        segs, static_cast<int>(K), static_cast<int>(B), kt);
+}
+
+bool launch_linear_multi3(const PackedWeight* const* Ws, const block_q8_1* const* xs, float* const* dsts, int n,
+                          int64_t B, cudaStream_t stream) {
+    if (n < 1 || n > 3 || B < 1 || B > 16) return false;
     const int64_t K = Ws[0]->K;
+    if ((K % 32) != 0 || (B == 1 && gemv_soa_smem_bytes(1, K) > 48 * 1024)) return false;
     GemvSegs3 segs{};
     segs.n = n;
-    int64_t total_rows = 0;
+    const int64_t rpc = B == 1 ? 16 : 32; // NT / TPR of launch_multi3_b
+    int64_t total_tiles = 0;
     for (int i = 0; i < n; ++i) {
         const PackedWeight& W = *Ws[i];
-        if (W.type != QuantType::SOA_Q8_0 || W.K != K || (K % 32) != 0) return false;
+        if (W.type != QuantType::SOA_Q8_0 || W.K != K) return false;
         segs.s[i] = GemvSeg{reinterpret_cast<const int8_t*>(W.qs), reinterpret_cast<const half*>(W.scales),
                             W.qs_row_bytes, W.d_row_bytes / 2, xs[i], dsts[i], static_cast<int>(W.M)};
-        total_rows += W.M;
+        total_tiles += (W.M + rpc - 1) / rpc;
     }
-    const size_t smem = static_cast<size_t>(3 * K) + static_cast<size_t>(3 * (K / 32)) * sizeof(float);
-    if (smem > 48 * 1024) return false;
-    constexpr int TPR = 16, NT = 256;
-    const int grid = static_cast<int>((total_rows + NT / TPR - 1) / (NT / TPR));
-    k_gemv_soa_q8_0_multi<TPR, NT><<<grid, NT, smem, stream>>>(segs, static_cast<int>(K));
+    if (B == 1) launch_multi3_b<1>(segs, K, B, total_tiles, stream);
+    else if (B == 2) launch_multi3_b<2>(segs, K, B, total_tiles, stream);
+    else if (B <= 4) launch_multi3_b<4>(segs, K, B, total_tiles, stream);
+    else if (B <= 8) launch_multi3_b<8>(segs, K, B, total_tiles, stream);
+    else launch_multi3_b<16>(segs, K, B, total_tiles, stream);
     return true;
+}
+
+int gemv_soa_rows_grid_for(const PackedWeight& W, int64_t B) {
+    if (W.type != QuantType::SOA_Q8_0 || (W.K % 32) != 0) return 0;
+    const int kt = gemv_soa_kt(B, W.K, W.M);
+    if (B == 1) return gemv_soa_rows_grid<1, 256, false, false>(W, B, kt);
+    if (B == 2) return gemv_soa_rows_grid<2, 512, false, false>(W, B, kt);
+    if (B <= 4) return gemv_soa_rows_grid<4, 512, false, false>(W, B, kt);
+    if (B <= 8) return gemv_soa_rows_grid<8, 512, false, false>(W, B, kt);
+    if (B <= 16) return gemv_soa_rows_grid<16, 512, false, false>(W, B, kt);
+    return 0;
 }
 
 static void dispatch_soa_any(const PackedWeight& W, const block_q8_1* x_q8, float* dst, int64_t B, cudaStream_t stream) {
