@@ -34,5 +34,18 @@ void launch_topk16_rows(const float* logits, int64_t row_stride, int n_rows, int
 void launch_selector_scores(const half* pred, const half* succ, const float* hp, int R, const int32_t* prev,
                             const int32_t* cand_i, const float* cand_v, int K, float* scores, cudaStream_t stream);
 
+// dst <- SoA_NVFP4 of rows [0, dst.M) of the SoA_Q8_0 src (src.K == dst.K, K % 64 == 0, dst.M <= src.M; dst's qs /
+// scales allocated with the weights.cpp SoA_NVFP4 strides). Per 16 weights the UE4M3 scale nearest amax / 6 and its
+// +-2 grid neighbours are each tried with round-to-nearest E2M1, keeping the lowest squared error (the
+// tools/requant_nvfp4.py encoder); codes stay in 0x00..0x7E (0x7F decodes to 0).
+void launch_quantize_soa_q8_0_to_nvfp4(const PackedWeight& src, const PackedWeight& dst, cudaStream_t stream);
+
+// For each of n_rows slots d: top_v[d][k] <- the exact SoA_Q8_0 logit lm[top_i[d][k]] . x[d] (k_gemv_soa_q8_0's
+// per-row arithmetic, so equal to the full-head logit of that row), then the K pairs re-sorted value-descending with
+// ties to the lower id (launch_topk16_rows order). An id outside [0, lm.M) scores -inf. x: [n_rows][lm.K / 32].
+// K <= 16.
+void launch_rescore_soa_q8_0_topk(const PackedWeight& lm, const block_q8_1* x, int32_t* top_i, float* top_v, int n_rows,
+                                  int K, cudaStream_t stream);
+
 } // namespace cuda
 } // namespace inkling

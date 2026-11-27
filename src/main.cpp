@@ -106,6 +106,10 @@ void print_usage(const char* prog) {
         "  --draft-conf <float>      Adaptive: keep slot i while prod(conf_0..i) >= this (default: 0.45)\n"
         "  --draft-probe <int>       Adaptive: plain-decode steps between drafting probes (default: 8). 0 never\n"
         "                            falls back. The fallback follows acceptance counts, not timing\n"
+        "  --draft-lm-nvfp4          DFlash2: shortlist the top-16 candidates with an NVFP4 copy of the LM head\n"
+        "                            (+~250 MiB VRAM, built at load), unary logits from the exact Q8_0 rows\n"
+        "                            (default: on; skipped with a warning when the VRAM is not free)\n"
+        "  --no-draft-lm-nvfp4       DFlash2: run the full Q8_0 LM head per block (no extra VRAM)\n"
         "  --dspark-rescore <int>    Top-K approximate Markov rescoring (default: 0 = exact full-vocab head)\n"
         "  --dspark-no-lowrank       rescore 0: run the full LM head per slot instead of the precomputed\n"
         "                            low-rank P = LM . W_ho projection\n"
@@ -171,6 +175,7 @@ struct CliArgs {
     std::string draft_model;
     DSparkOptions dspark;
     bool draft_n_set = false; // --draft-n given: overrides the DFlash2 default too
+    DFlash2Options dflash2;
     std::string eval_dump;
     std::string ngram_dump;
     std::string dump_out;
@@ -267,6 +272,8 @@ CliArgs parse_args(int argc, char** argv) {
         else if (k == "--no-draft-adaptive") a.dspark.adaptive = false;
         else if (k == "--draft-conf") a.dspark.conf_threshold = std::stof(next());
         else if (k == "--draft-probe") a.dspark.probe_interval = std::stoi(next());
+        else if (k == "--draft-lm-nvfp4") a.dflash2.lm_nvfp4 = true;
+        else if (k == "--no-draft-lm-nvfp4") a.dflash2.lm_nvfp4 = false;
         else if (k == "--host") a.host = next();
         else if (k == "--port") a.port = std::stoi(next());
         else if (k == "--mmproj") a.mmproj = next();
@@ -541,7 +548,8 @@ void json_escape_into(std::string& out, const std::string& s) {
 // Works with any draft model (load_draft_model); the --eval-dump lines carry the drafted tokens and their
 // confidences before any adaptive cut (DFlash2 parity against the PyTorch reference dumps).
 int run_dspark_eval(LoadedModel& m, InklingEngine& engine, const CliArgs& args) {
-    const std::unique_ptr<DraftModel> draft = load_draft_model(args.draft_model, engine, args.dspark, args.draft_n_set);
+    const std::unique_ptr<DraftModel> draft =
+        load_draft_model(args.draft_model, engine, args.dspark, args.dflash2, args.draft_n_set);
     DraftModel& dsp = *draft;
     std::printf("[DSpark] %s\n", dsp.summary().c_str());
     std::ofstream dump;
@@ -881,7 +889,7 @@ int run_serve(const ModeContext& c) {
     std::string mname = m.cfg.model_name.empty() ? "Inkling-2-Mini" : m.cfg.model_name;
     std::unique_ptr<DraftModel> draft;
     if (!args.draft_model.empty()) {
-        draft = load_draft_model(args.draft_model, engine, args.dspark, args.draft_n_set);
+        draft = load_draft_model(args.draft_model, engine, args.dspark, args.dflash2, args.draft_n_set);
         if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
     }
     if (args.image_fetch.enabled && !vision) {
@@ -1309,7 +1317,7 @@ int run_generate(const ModeContext& c) {
 
     std::unique_ptr<DraftModel> draft;
     if (!args.draft_model.empty()) {
-        draft = load_draft_model(args.draft_model, engine, args.dspark, args.draft_n_set);
+        draft = load_draft_model(args.draft_model, engine, args.dspark, args.dflash2, args.draft_n_set);
         if (!args.quiet) std::printf("[DSpark] %s\n", draft->summary().c_str());
         DraftModel* dp = draft.get();
         engine.set_chunk_callback([dp](int pos0, int n) { dp->inject(pos0, 0, n); });

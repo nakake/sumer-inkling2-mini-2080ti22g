@@ -3,6 +3,7 @@
 #include "kernels.cuh"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <sstream>
@@ -30,17 +31,23 @@ DraftArch draft_arch(const std::string& path) {
 }
 
 std::unique_ptr<DraftModel> load_draft_model(const std::string& path, InklingEngine& target, const DSparkOptions& opts,
-                                             bool max_draft_explicit) {
+                                             const DFlash2Options& d2, bool max_draft_explicit) {
     if (draft_arch(path) == DraftArch::DSpark) return std::make_unique<DSparkDraft>(path, target, opts);
     DSparkOptions o = opts;
     if (!max_draft_explicit) o.max_draft = DFlash2Draft::kDefaultMaxDraft;
-    return std::make_unique<DFlash2Draft>(path, target, o);
+    return std::make_unique<DFlash2Draft>(path, target, o, d2);
 }
 
-DFlash2Draft::DFlash2Draft(const std::string& path, InklingEngine& target, const DSparkOptions& opts)
+std::unique_ptr<DraftModel> load_draft_model(const std::string& path, InklingEngine& target, const DSparkOptions& opts,
+                                             bool max_draft_explicit) {
+    return load_draft_model(path, target, opts, DFlash2Options{}, max_draft_explicit);
+}
+
+DFlash2Draft::DFlash2Draft(const std::string& path, InklingEngine& target, const DSparkOptions& opts,
+                           const DFlash2Options& d2)
     : tgt_(target), opts_(opts), stream_(target.stream()), arena_("DFlash2", target.stream()) {
     GGUFFile g(path);
-    load(g);
+    load(g, d2);
     // As DSparkDraft: the engine writes prefill final hiddens only while its tap is on; turn it off only if we turned it on.
     for (int k = 0; k < static_cast<int>(target_layers_.size()); ++k) {
         if (uses_final_hidden(k)) {
@@ -81,11 +88,11 @@ std::string DFlash2Draft::summary() const {
        << " selector=top" << n_cand_ << "/rank" << sel_rank_ << " target_layers=[";
     for (size_t i = 0; i < target_layers_.size(); ++i) os << (i ? "," : "") << target_layers_[i];
     os << "] D=" << opts_.max_draft << " graph=" << (opts_.use_graph ? 1 : 0) << " adaptive=" << (opts_.adaptive ? 1 : 0)
-       << " conf=" << opts_.conf_threshold << " probe=" << opts_.probe_interval;
+       << " conf=" << opts_.conf_threshold << " probe=" << opts_.probe_interval << " lm_nvfp4=" << (lm_nvfp4_ ? 1 : 0);
     return os.str();
 }
 
-void DFlash2Draft::load(const GGUFFile& g) {
+void DFlash2Draft::load(const GGUFFile& g, const DFlash2Options& d2) {
     const std::string arch = g.get_str("general.architecture");
     if (arch != "dflash2") throw std::runtime_error("DFlash2: expected a dflash2 GGUF (got arch '" + arch + "')");
     const auto& tcfg = tgt_.config();
@@ -192,6 +199,7 @@ void DFlash2Draft::load(const GGUFFile& g) {
         CUDA_CHECK(cudaMemset(L.v_cache, 0, kv_bytes));
     }
     arena_.drop_staging();
+    if (d2.lm_nvfp4) build_lm_shadow();
 
     const int bs = block_size_, R = max_rows_, nb_e = n_embd_ / 32;
     d_feat_q8_ = arena_.alloc_n<block_q8_1>(static_cast<size_t>(R) * 4 * nb_e);
@@ -234,6 +242,44 @@ void DFlash2Draft::load(const GGUFFile& g) {
     cuda::launch_embedding_lookup(tw.tok_embd, d_mask_tok_, mask_embd_, 1, stream_);
     cuda::launch_rms_norm(mask_embd_, tw.tok_norm, mask_embd_, n_embd_, 1, tcfg.f_norm_rms_eps, stream_);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void DFlash2Draft::build_lm_shadow() {
+    const PackedWeight& lm = tgt_.weights().output;
+    // k_gemv_soa_nvfp4 gives each half-warp its own row but reduces with full-warp shuffles, so M must be even (a
+    // warp never straddles row M); the extra row past valid_vocab_ is the head's own padding row, never ranked.
+    const int64_t M = align_up(static_cast<size_t>(valid_vocab_), 2);
+    if (lm.type != QuantType::SOA_Q8_0 || lm.K != n_embd_ || lm.K % 64 != 0 || lm.E != 1 || lm.M < M) {
+        std::fprintf(stderr, "[DFlash2] lm_nvfp4: the target LM head is not SoA_Q8_0 with K %% 64 == 0; using it directly\n");
+        return;
+    }
+    PackedWeight w;
+    w.type = QuantType::SOA_NVFP4;
+    w.K = lm.K;
+    w.M = M;
+    w.E = 1;
+    w.qs_row_bytes = static_cast<int64_t>(align_up(static_cast<size_t>(w.K / 2), 16)); // weights.cpp SoA_NVFP4 strides
+    w.d_row_bytes = static_cast<int64_t>(align_up(static_cast<size_t>(w.K / 16), 4));
+    w.qs_slice_bytes = static_cast<size_t>(w.qs_row_bytes) * static_cast<size_t>(w.M);
+    w.d_slice_bytes = static_cast<size_t>(w.d_row_bytes) * static_cast<size_t>(w.M);
+    // The draft loads after the engine sized its K/V pool (serve reserves kv_pool_extra_reserve_bytes, main.cpp, for
+    // it): a copy that does not fit leaves the Q8_0 head in use rather than failing the load. The margin covers the
+    // workspaces allocated after this (~20 MB) and the graphs.
+    constexpr size_t kMargin = 128ull << 20;
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    const size_t need = w.qs_slice_bytes + w.d_slice_bytes;
+    if (free_b < need + kMargin) {
+        std::fprintf(stderr, "[DFlash2] lm_nvfp4: %.1f MiB free < %.1f MiB needed; using the Q8_0 LM head\n",
+                     free_b / 1048576.0, (need + kMargin) / 1048576.0);
+        return;
+    }
+    w.qs = arena_.alloc(w.qs_slice_bytes);
+    w.scales = arena_.alloc(w.d_slice_bytes);
+    cuda::launch_quantize_soa_q8_0_to_nvfp4(lm, w, stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    lm_shadow_ = w;
+    lm_nvfp4_ = true;
 }
 
 void DFlash2Draft::mark_written(int pos0, int n, bool context) {
@@ -347,9 +393,12 @@ void DFlash2Draft::draft_body(int D) {
     cuda::launch_broadcast_rows(mask_embd_, d_x_ + n_embd_, block_size_ - 1, n_embd_, stream_);
     run_layers();
 
-    // rows 1..D predict; unary = the raw (pre-softcap) LM logits of the top-K candidates
-    cuda::launch_linear(tw.output, d_h_ + n_embd_, d_hq_ + nb_e, d_logits_, D, nullptr, nullptr, stream_);
-    cuda::launch_topk16_rows(d_logits_, tcfg.n_vocab, D, valid_vocab_, K, d_cand_v_, d_cand_i_, d_top_i_, d_top_v_, stream_);
+    // rows 1..D predict; unary = the raw (pre-softcap) LM logits of the top-K candidates. With lm_nvfp4 the NVFP4
+    // head only shortlists them; their unary values are then the Q8_0 head's own.
+    const PackedWeight& lm = lm_nvfp4_ ? lm_shadow_ : tw.output;
+    cuda::launch_linear(lm, d_h_ + n_embd_, d_hq_ + nb_e, d_logits_, D, nullptr, nullptr, stream_);
+    cuda::launch_topk16_rows(d_logits_, lm.M, D, valid_vocab_, K, d_cand_v_, d_cand_i_, d_top_i_, d_top_v_, stream_);
+    if (lm_nvfp4_) cuda::launch_rescore_soa_q8_0_topk(tw.output, d_hq_ + nb_e, d_top_i_, d_top_v_, D, K, stream_);
     cuda::launch_linear(hidden_proj_, d_h_ + n_embd_, d_hq_ + nb_e, d_hp_, D, nullptr, nullptr, stream_);
     for (int i = 0; i < D; ++i) {
         const int32_t* prev = i == 0 ? d_anchor : out_tok() + i - 1;

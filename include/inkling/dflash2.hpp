@@ -15,6 +15,19 @@ namespace cuda {
 struct DraftCtl;
 }
 
+// DFlash2-only switches (DSparkOptions carries the options shared with DSpark).
+struct DFlash2Options {
+    // Shortlist the top-K candidates with an SoA_NVFP4 copy of the target LM head (quantized from the SoA_Q8_0 head on
+    // the GPU at load, ~260 MB), then rescore the K candidates of each slot with the exact Q8_0 rows. The full-vocab
+    // pass reads about half the bytes; the unary logits stay those of the Q8_0 head. Skipped (Q8_0 head only) when the
+    // head is not SoA_Q8_0 with K % 64 == 0 or the free VRAM does not hold the copy.
+    bool lm_nvfp4 = true;
+};
+
+// load_draft_model (draft_provider.hpp) with the DFlash2-only switches; a DSpark draft ignores d2.
+std::unique_ptr<DraftModel> load_draft_model(const std::string& path, InklingEngine& target, const DSparkOptions& opts,
+                                             const DFlash2Options& d2, bool max_draft_explicit = false);
+
 // DFlash2 block-diffusion draft for Inkling-2 (GGUF architecture "dflash2", tools/hf_to_inkling_gguf.py --arch
 // dflash2; HF incoai/Inkling-2-Mini-DFlash2 with the z-lab/dflash DFlash2DraftModel forward):
 //   * context: ctx = hidden_norm(fc(cat[f_l for l in target_layer_ids])) per committed position (48 == the target's
@@ -37,7 +50,8 @@ public:
 
     // Of opts only max_draft, use_graph, adaptive, conf_threshold and probe_interval apply (the rest are DSpark
     // variant switches).
-    DFlash2Draft(const std::string& path, InklingEngine& target, const DSparkOptions& opts = {});
+    DFlash2Draft(const std::string& path, InklingEngine& target, const DSparkOptions& opts = {},
+                 const DFlash2Options& d2 = {});
     ~DFlash2Draft() override;
     DFlash2Draft(const DFlash2Draft&) = delete;
     DFlash2Draft& operator=(const DFlash2Draft&) = delete;
@@ -50,6 +64,8 @@ public:
     float conf_threshold() const override { return opts_.conf_threshold; }
     int probe_interval() const override { return opts_.probe_interval; }
     const DSparkOptions& options() const { return opts_; }
+    // Whether the NVFP4 shortlist head is in use (DFlash2Options::lm_nvfp4 and the load-time checks passed).
+    bool lm_nvfp4() const { return lm_nvfp4_; }
     void set_options(const DSparkOptions& o);
 
     void inject(int pos0, int row0, int n) override;
@@ -101,6 +117,10 @@ private:
     bool uses_final_hidden(int k) const { return target_layers_[k] == tgt_.config().n_layer_logical; }
 
     PackedWeight fc_, hidden_proj_;
+    // SoA_NVFP4 copy of rows [0, valid_vocab_ rounded up to even) of the target LM head: top-K never reads the
+    // padding rows past valid_vocab_.
+    PackedWeight lm_shadow_;
+    bool lm_nvfp4_ = false;
     float* hidden_norm_ = nullptr;
     float* output_norm_ = nullptr;
     half* pred_cb_ = nullptr; // [n_vocab][rank]
@@ -146,7 +166,8 @@ private:
     // inject(n) after a verify of n = 1 + d <= kMaxVerify rows; larger n (prefill chunks) run eagerly.
     cudaGraphExec_t inject_graphs_[InklingEngine::kMaxVerify + 1] = {};
 
-    void load(const GGUFFile& g);
+    void load(const GGUFFile& g, const DFlash2Options& d2);
+    void build_lm_shadow();
     void free_graphs();
     void run_layers();
     void draft_body(int D);
