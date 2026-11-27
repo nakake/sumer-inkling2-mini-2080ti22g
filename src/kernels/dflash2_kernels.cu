@@ -300,11 +300,11 @@ __global__ void __launch_bounds__(kRescoreThreads) k_rescore_soa_q8_0_topk(
         for (int c = lane; c < (n_embd >> 4); c += 16) {
             const int4 w = __ldg(rq + c);
             const float dw = __half2float(rd[c >> 1]);
-            const int4 xv = *reinterpret_cast<const int4*>(xs[c >> 1].qs + (c & 1) * 16);
-            int sm = dp4a(w.x, xv.x, 0);
-            sm = dp4a(w.y, xv.y, sm);
-            sm = dp4a(w.z, xv.z, sm);
-            sm = dp4a(w.w, xv.w, sm);
+            const int* xp = reinterpret_cast<const int*>(xs[c >> 1].qs + (c & 1) * 16);
+            int sm = dp4a(w.x, xp[0], 0);
+            sm = dp4a(w.y, xp[1], sm);
+            sm = dp4a(w.z, xp[2], sm);
+            sm = dp4a(w.w, xp[3], sm);
             acc += dw * __low2float(xs[c >> 1].ds) * static_cast<float>(sm);
         }
     }
