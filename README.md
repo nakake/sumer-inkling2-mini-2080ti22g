@@ -1,6 +1,6 @@
 # sumer-inkling2-mini-2080ti22g
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) | **日本語** / [English](README.en.md)
 
 **Inkling 2 Mini 専用・NVIDIA GeForce RTX 2080 Ti (22GB / Turing `sm_75`) に特化して設計・チューニングした高速 CUDA 推論エンジン**です（C++20 + CUDA、スクラッチ実装）。
 
